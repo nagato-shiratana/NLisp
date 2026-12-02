@@ -1162,6 +1162,100 @@ inductive CounterPreservingBindings (macros : List String) : List Tree → Prop 
       (tail : List Tree) (tailSafe : CounterPreservingBindings macros tail) :
       CounterPreservingBindings macros (.list [.list [name, type], value] :: tail)
 
+/-- Counter preservation for binding initializers at one fixed hole
+environment. This is weaker than `CounterPreservingBindings`, whose initializer
+property must hold for every hole environment, but is sufficient for a single
+accepted C binding-copy run. -/
+def CounterPreservingInitializerAt (macros : List String) (holes : Holes)
+    (value : Tree) : Prop :=
+  ∀ (fuel origin : Nat) (renames : Renames) (fresh : Nat) (copied : Tree)
+    (final : Nat),
+    copyWithMacros macros fuel origin holes renames fresh value = some (copied, final) →
+      final = fresh
+
+/-- A fixed-hole initializer may advance the fresh counter by a known amount.
+This relation records that amount without requiring the initializer to be
+counter-neutral, so nested allocating forms can compose with binding copies. -/
+def CounterAdvancingInitializerAt (macros : List String) (holes : Holes)
+    (value : Tree) (advance : Nat) : Prop :=
+  ∀ (fuel origin : Nat) (renames : Renames) (fresh : Nat) (copied : Tree)
+    (final : Nat),
+    copyWithMacros macros fuel origin holes renames fresh value = some (copied, final) →
+      final = fresh + advance
+
+inductive CounterAdvancingTreesAt (macros : List String) (holes : Holes) :
+    List Tree → Nat → Prop where
+  | nil : CounterAdvancingTreesAt macros holes [] 0
+  | cons (tree : Tree) (tail : List Tree) (headAdvance tailAdvance : Nat)
+      (headAdvances : CounterAdvancingInitializerAt macros holes tree headAdvance)
+      (tailAdvances : CounterAdvancingTreesAt macros holes tail tailAdvance) :
+      CounterAdvancingTreesAt macros holes (tree :: tail) (headAdvance + tailAdvance)
+
+inductive CounterAdvancingBindingsAt (macros : List String) (holes : Holes) :
+    List Tree → Nat → Prop where
+  | nil : CounterAdvancingBindingsAt macros holes [] 0
+  | cons (name type value : Tree) (tail : List Tree) (advance tailAdvance : Nat)
+      (valueAdvances : CounterAdvancingInitializerAt macros holes value advance)
+      (tailAdvances : CounterAdvancingBindingsAt macros holes tail tailAdvance) :
+      CounterAdvancingBindingsAt macros holes
+        (.list [.list [name, type], value] :: tail) (advance + 1 + tailAdvance)
+
+/-- The per-binding initializer advances, in source order. -/
+inductive CounterAdvancingBindingSchedule (macros : List String) (holes : Holes) :
+    List Tree → List Nat → Prop where
+  | nil : CounterAdvancingBindingSchedule macros holes [] []
+  | cons (name type value : Tree) (tail : List Tree) (advance : Nat)
+      (valueAdvances : CounterAdvancingInitializerAt macros holes value advance)
+      (advances : List Nat)
+      (tailSchedule : CounterAdvancingBindingSchedule macros holes tail advances) :
+      CounterAdvancingBindingSchedule macros holes
+        (.list [.list [name, type], value] :: tail) (advance :: advances)
+
+def advancingBindingTokens (fresh : Nat) : List Nat → List Nat
+  | [] => []
+  | advance :: tail => (3 * (fresh + 1) + 2) ::
+      advancingBindingTokens (fresh + 1 + advance) tail
+
+def bindingAdvanceTotal : List Nat → Nat
+  | [] => 0
+  | advance :: tail => advance + 1 + bindingAdvanceTotal tail
+
+inductive CounterAdvancingCasesAt (macros : List String) (holes : Holes) :
+    List Tree → Nat → Prop where
+  | nil : CounterAdvancingCasesAt macros holes [] 0
+  | emptyPattern (body : Tree) (tail : List Tree) (bodyAdvance tailAdvance : Nat)
+      (bodyAdvances : CounterAdvancingInitializerAt macros holes body bodyAdvance)
+      (tailAdvances : CounterAdvancingCasesAt macros holes tail tailAdvance) :
+      CounterAdvancingCasesAt macros holes (.list [.list [], body] :: tail)
+        (bodyAdvance + tailAdvance)
+  | boundPattern (constructor : Tree) (parameters : List Tree) (body : Tree)
+      (tail : List Tree) (bodyAdvance tailAdvance : Nat)
+      (bodyAdvances : CounterAdvancingInitializerAt macros holes body bodyAdvance)
+      (tailAdvances : CounterAdvancingCasesAt macros holes tail tailAdvance) :
+      CounterAdvancingCasesAt macros holes
+        (.list [.list (constructor :: parameters), body] :: tail)
+        (parameters.length + bodyAdvance + tailAdvance)
+
+inductive CounterPreservingBindingsAt (macros : List String) (holes : Holes) :
+    List Tree → Prop where
+  | nil : CounterPreservingBindingsAt macros holes []
+  | cons (name type value : Tree) (tail : List Tree)
+      (preserves : CounterPreservingInitializerAt macros holes value)
+      (tailSafe : CounterPreservingBindingsAt macros holes tail) :
+      CounterPreservingBindingsAt macros holes (.list [.list [name, type], value] :: tail)
+
+inductive CounterPreservingCasesAt (macros : List String) (holes : Holes) :
+    List Tree → Prop where
+  | nil : CounterPreservingCasesAt macros holes []
+  | emptyPattern (body : Tree) (bodySafe : CounterPreservingInitializerAt macros holes body)
+      (tail : List Tree) (tailSafe : CounterPreservingCasesAt macros holes tail) :
+      CounterPreservingCasesAt macros holes (.list [.list [], body] :: tail)
+  | boundPattern (constructor : Tree) (parameters : List Tree) (body : Tree)
+      (bodySafe : CounterPreservingInitializerAt macros holes body) (tail : List Tree)
+      (tailSafe : CounterPreservingCasesAt macros holes tail) :
+      CounterPreservingCasesAt macros holes
+        (.list [.list (constructor :: parameters), body] :: tail)
+
 def counterPreservingCaseCount : List Tree → Nat
   | [] => 0
   | .list [.list [], _] :: tail => counterPreservingCaseCount tail
@@ -1374,6 +1468,48 @@ theorem copyNeutralList_uses_copyMany (macros : List String) (fuel origin : Nat)
                           simp only [operations] at *
                           cases second <;> simp_all [named, counterNeutralListHead]
                       | cons fifth tail => simp only [operations] at *; simp_all [named, counterNeutralListHead]
+
+/-- A two-element list headed by the literal `match` token has no case rows,
+so it cannot enter any of the dedicated match-copy patterns. When `match` is
+neither a macro nor a substituted hole, the C copier therefore uses the
+ordinary `copyMany` path even though `counterNeutralListHead` conservatively
+rejects that head name. -/
+theorem copyWithMacros_empty_match_uses_copyMany (macros : List String)
+    (fuel origin : Nat) (holes : Holes) (renames : Renames) (fresh : Nat)
+    (matchHead : Atom) (scrutinee : Tree)
+    (matchForm : matchHead.name = "match")
+    (matchNotMacro : macros.contains matchHead.name = false)
+    (matchNotHole : (lookup matchHead.name holes).isNone = true) :
+    (operations macros (fuel + 1)).copy origin holes renames fresh
+      (.list [.atom matchHead, scrutinee]) = (do
+        let (copies, final) ← (operations macros fuel).copyMany origin holes renames fresh
+          [.atom matchHead, scrutinee]
+        pure (.list copies, final)) := by
+  have notMacro : macros.contains "match" = false := by
+    simpa [matchForm] using matchNotMacro
+  have notHole : (lookup "match" holes).isNone = true := by
+    simpa [matchForm] using matchNotHole
+  simp [operations, matchForm, notMacro, notHole]
+
+/-- If the same short `match` head is a substituted hole, the macro-call
+guard is also bypassed and the two-item list follows the ordinary `copyMany`
+path. -/
+theorem copyWithMacros_substituted_empty_match_uses_copyMany
+    (macros : List String) (fuel origin : Nat) (holes : Holes)
+    (renames : Renames) (fresh : Nat) (matchHead : Atom) (scrutinee : Tree)
+    (replacement : Tree) (matchForm : matchHead.name = "match")
+    (matchHole : lookup matchHead.name holes = some replacement) :
+    (operations macros (fuel + 1)).copy origin holes renames fresh
+      (.list [.atom matchHead, scrutinee]) = (do
+        let (copies, final) ← (operations macros fuel).copyMany origin holes renames fresh
+          [.atom matchHead, scrutinee]
+        pure (.list copies, final)) := by
+  have matchHole' : lookup "match" holes = some replacement := by
+    simpa [matchForm] using matchHole
+  have holeNotNone : (lookup "match" holes).isNone = false := by
+    rw [matchHole']
+    rfl
+  simp [operations, matchForm, matchHole', holeNotNone]
 
 mutual
   inductive CounterNeutralTree (macros : List String) : Tree → Prop where
@@ -2337,6 +2473,218 @@ theorem copyBindingsWithMacros_preserving_token_sequence (macros : List String)
                       simp [bindingTokens, atomShape, tokenEq, counterTokens, valueCounter,
                         nextEq, tailSequence]
 
+/-- Token sequence and final-counter equations using initializer preservation
+at the concrete hole environment of this successful copy. -/
+theorem copyBindingsWithMacros_preservingAt_token_sequence_and_counter
+    (macros : List String) (fuel origin : Nat) (holes : Holes)
+    (outside names : Renames) (fresh : Nat) (bindings outputs : List Tree)
+    (finalNames : Renames) (final : Nat)
+    (safe : CounterPreservingBindingsAt macros holes bindings)
+    (accepted : copyBindingsWithMacros macros fuel origin holes outside names fresh bindings =
+      some (outputs, finalNames, final)) :
+    bindingTokens outputs = counterTokens fresh bindings.length ∧
+      final = fresh + bindings.length := by
+  induction safe generalizing fuel origin outside names fresh outputs finalNames final with
+  | nil =>
+      cases fuel with
+      | zero => simp [copyBindingsWithMacros, operations] at accepted
+      | succ fuel =>
+          simp only [copyBindingsWithMacros, operations] at accepted
+          have tupleEq := Option.some.inj accepted
+          have copiedEmpty : outputs = [] := by
+            simpa using (congrArg Prod.fst tupleEq).symm
+          have finalEq := congrArg (fun result : List Tree × Renames × Nat => result.2.2) tupleEq
+          subst outputs
+          constructor
+          · rfl
+          · simpa using finalEq.symm
+  | @cons name type value tail preserves _tailSafe ih =>
+      cases fuel with
+      | zero => simp [copyBindingsWithMacros, operations] at accepted
+      | succ fuel =>
+          simp only [copyBindingsWithMacros, operations] at accepted
+          generalize binderResult : binder holes names fresh name = binderOption at accepted
+          cases binderOption with
+          | none => simp [binderResult] at accepted
+          | some binderOutput =>
+              rcases binderOutput with ⟨nameCopy, names', next⟩
+              generalize valueResult : (operations macros fuel).copy origin holes outside next
+                value = valueOption at accepted
+              cases valueOption with
+              | none => simp [binderResult, valueResult] at accepted
+              | some valueOutput =>
+                  rcases valueOutput with ⟨valueCopy, afterValue⟩
+                  generalize tailResult : (operations macros fuel).copyBindings origin holes
+                    outside names' afterValue tail = tailOption at accepted
+                  cases tailOption with
+                  | none => simp [binderResult, valueResult, tailResult] at accepted
+                  | some tailOutput =>
+                      rcases tailOutput with ⟨tailCopies, endNames, endCounter⟩
+                      have acceptedParts := accepted
+                      simp [binderResult, valueResult, tailResult] at acceptedParts
+                      have copiedShape : outputs =
+                        .list [.list [nameCopy, type], valueCopy] :: tailCopies :=
+                        acceptedParts.1.symm
+                      have finalEq : endCounter = final := acceptedParts.2.2
+                      have binderFacts := binder_success_counter holes names fresh name
+                        nameCopy names' next (by simp [binderResult])
+                      rcases binderFacts with ⟨freshAtom, atomShape, nextEq, tokenEq⟩
+                      have valueCounter := preserves fuel origin outside next valueCopy
+                        afterValue valueResult
+                      have tailFacts := ih fuel origin outside names' afterValue tailCopies
+                        endNames endCounter (by
+                          change (operations macros fuel).copyBindings origin holes outside names'
+                            afterValue tail = some (tailCopies, endNames, endCounter)
+                          exact tailResult)
+                      subst outputs
+                      constructor
+                      · simp [bindingTokens, atomShape, tokenEq, counterTokens, valueCounter,
+                          nextEq, tailFacts.1]
+                      · rw [← finalEq, tailFacts.2, valueCounter, nextEq]
+                        simp only [List.length_cons]
+                        omega
+
+/-- Exact counter threading for let bindings whose initializers may themselves
+allocate fresh names. Each initializer's advance is composed after its binder,
+and the tail starts at the initializer's actual returned counter. -/
+theorem copyBindingsWithMacros_advancingAt_counter
+    (macros : List String) (fuel origin : Nat) (holes : Holes)
+    (outside names : Renames) (fresh : Nat) (bindings outputs : List Tree)
+    (finalNames : Renames) (final advance : Nat)
+    (profile : CounterAdvancingBindingsAt macros holes bindings advance)
+    (accepted : copyBindingsWithMacros macros fuel origin holes outside names fresh bindings =
+      some (outputs, finalNames, final)) :
+    final = fresh + advance := by
+  induction profile generalizing fuel origin outside names fresh outputs finalNames final with
+  | nil =>
+      cases fuel with
+      | zero => simp [copyBindingsWithMacros, operations] at accepted
+      | succ fuel =>
+          simp only [copyBindingsWithMacros, operations] at accepted
+          have tupleEq := Option.some.inj accepted
+          have finalEq := congrArg (fun result : List Tree × Renames × Nat => result.2.2) tupleEq
+          simpa using finalEq.symm
+  | cons binderName typeTree initTree tail initAdvance tailAdvance valueProfile tailProfile ih =>
+      cases fuel with
+      | zero => simp [copyBindingsWithMacros, operations] at accepted
+      | succ fuel =>
+          simp only [copyBindingsWithMacros, operations] at accepted
+          generalize binderResult : binder holes names fresh binderName = binderOption at accepted
+          cases binderOption with
+          | none => simp [binderResult] at accepted
+          | some binderOutput =>
+              rcases binderOutput with ⟨nameCopy, names', next⟩
+              generalize valueResult : (operations macros fuel).copy origin holes outside next
+                initTree = valueOption at accepted
+              cases valueOption with
+              | none => simp [binderResult, valueResult] at accepted
+              | some valueOutput =>
+                  rcases valueOutput with ⟨valueCopy, afterValue⟩
+                  generalize tailResult : (operations macros fuel).copyBindings origin holes
+                    outside names' afterValue tail = tailOption at accepted
+                  cases tailOption with
+                  | none => simp [binderResult, valueResult, tailResult] at accepted
+                  | some tailOutput =>
+                      rcases tailOutput with ⟨tailCopies, endNames, endCounter⟩
+                      have acceptedParts := accepted
+                      simp [binderResult, valueResult, tailResult] at acceptedParts
+                      have finalEq : endCounter = final := acceptedParts.2.2
+                      have binderFacts := binder_success_counter holes names fresh binderName
+                        nameCopy names' next (by simp [binderResult])
+                      rcases binderFacts with ⟨_freshAtom, _shape, nextEq, _tokenEq⟩
+                      have valueCounter := valueProfile fuel origin outside next valueCopy
+                        afterValue valueResult
+                      have tailCounter := ih fuel origin outside names' afterValue tailCopies
+                        endNames endCounter (by
+                          change (operations macros fuel).copyBindings origin holes outside names'
+                            afterValue tail = some (tailCopies, endNames, endCounter)
+                          exact tailResult)
+                      rw [← finalEq, tailCounter, valueCounter, nextEq]
+                      omega
+
+theorem CounterAdvancingBindingsAt.toSchedule
+    {macros : List String} {holes : Holes} {bindings : List Tree} {advance : Nat}
+    (profile : CounterAdvancingBindingsAt macros holes bindings advance) :
+    ∃ schedule, CounterAdvancingBindingSchedule macros holes bindings schedule ∧
+      bindingAdvanceTotal schedule = advance := by
+  induction profile with
+  | nil => exact ⟨[], .nil, rfl⟩
+  | @cons name type value tail initAdvance tailAdvance initProfile tailProfile ih =>
+      obtain ⟨schedule, tailSchedule, totalEq⟩ := ih
+      refine ⟨initAdvance :: schedule, .cons name type value tail initAdvance initProfile
+        schedule tailSchedule, ?_⟩
+      simp [bindingAdvanceTotal, totalEq]
+
+/-- The exact sequence of binder tokens when initializers can allocate names.
+The tail starts after both the current binder and its initializer. -/
+theorem copyBindingsWithMacros_advancingAt_token_sequence
+    (macros : List String) (fuel origin : Nat) (holes : Holes)
+    (outside names : Renames) (fresh : Nat) (bindings outputs : List Tree)
+    (finalNames : Renames) (final advance : Nat)
+    (profile : CounterAdvancingBindingsAt macros holes bindings advance)
+    (accepted : copyBindingsWithMacros macros fuel origin holes outside names fresh bindings =
+      some (outputs, finalNames, final)) :
+    ∃ schedule, CounterAdvancingBindingSchedule macros holes bindings schedule ∧
+      bindingTokens outputs = advancingBindingTokens fresh schedule ∧
+      bindingAdvanceTotal schedule = advance := by
+  induction profile generalizing fuel origin outside names fresh outputs finalNames final with
+  | nil =>
+      cases fuel with
+      | zero => simp [copyBindingsWithMacros, operations] at accepted
+      | succ fuel =>
+          simp only [copyBindingsWithMacros, operations] at accepted
+          have tupleEq := Option.some.inj accepted
+          have copiedEmpty : outputs = [] := by
+            simpa using (congrArg Prod.fst tupleEq).symm
+          subst outputs
+          exact ⟨[], .nil, rfl, by rfl⟩
+  | @cons name type value tail initAdvance tailAdvance initProfile tailProfile ih =>
+      cases fuel with
+      | zero => simp [copyBindingsWithMacros, operations] at accepted
+      | succ fuel =>
+          simp only [copyBindingsWithMacros, operations] at accepted
+          generalize binderResult : binder holes names fresh name = binderOption at accepted
+          cases binderOption with
+          | none => simp [binderResult] at accepted
+          | some binderOutput =>
+              rcases binderOutput with ⟨nameCopy, names', next⟩
+              generalize valueResult : (operations macros fuel).copy origin holes outside next
+                value = valueOption at accepted
+              cases valueOption with
+              | none => simp [binderResult, valueResult] at accepted
+              | some valueOutput =>
+                  rcases valueOutput with ⟨valueCopy, afterValue⟩
+                  generalize tailResult : (operations macros fuel).copyBindings origin holes
+                    outside names' afterValue tail = tailOption at accepted
+                  cases tailOption with
+                  | none => simp [binderResult, valueResult, tailResult] at accepted
+                  | some tailOutput =>
+                      rcases tailOutput with ⟨tailCopies, endNames, endCounter⟩
+                      have acceptedParts := accepted
+                      simp [binderResult, valueResult, tailResult] at acceptedParts
+                      have copiedShape : outputs =
+                        .list [.list [nameCopy, type], valueCopy] :: tailCopies :=
+                        acceptedParts.1.symm
+                      have binderFacts := binder_success_counter holes names fresh name nameCopy
+                        names' next (by simp [binderResult])
+                      rcases binderFacts with ⟨freshAtom, atomShape, nextEq, tokenEq⟩
+                      have initCounter := initProfile fuel origin outside next valueCopy
+                        afterValue valueResult
+                      have tailSequence := ih fuel origin outside names' afterValue tailCopies
+                        endNames endCounter (by
+                          change (operations macros fuel).copyBindings origin holes outside names'
+                            afterValue tail = some (tailCopies, endNames, endCounter)
+                          exact tailResult)
+                      rcases tailSequence with ⟨tailSchedule, tailScheduleProof,
+                        tailTokenSequence, tailTotal⟩
+                      rw [copiedShape]
+                      refine ⟨initAdvance :: tailSchedule, ?_, ?_, ?_⟩
+                      · exact .cons name type value tail initAdvance initProfile
+                          tailSchedule tailScheduleProof
+                      · simp [bindingTokens, atomShape, tokenEq, advancingBindingTokens,
+                          initCounter, nextEq, tailTokenSequence]
+                      · simp [bindingAdvanceTotal, tailTotal]
+
 theorem copyBindings_atomic_token_sequence (fuel origin : Nat) (holes : Holes)
     (outside names : Renames) (fresh : Nat) (bindings outputs : List Tree)
     (finalNames : Renames) (final : Nat) (atomic : AtomicBindingInputs bindings)
@@ -2566,6 +2914,36 @@ def Unique (values : List Nat) : Prop :=
   match values with
   | [] => True
   | head :: tail => head ∉ tail ∧ Unique tail
+
+theorem advancingBindingTokens_within (fresh : Nat) (advances : List Nat) (token : Nat)
+    (member : token ∈ advancingBindingTokens fresh advances) :
+    ∃ counter, fresh < counter ∧ counter ≤ fresh + bindingAdvanceTotal advances ∧
+      token = 3 * counter + 2 := by
+  induction advances generalizing fresh token with
+  | nil => simp [advancingBindingTokens] at member
+  | cons advance tail ih =>
+      simp only [advancingBindingTokens, List.mem_cons] at member
+      rcases member with head | later
+      · subst token
+        exact ⟨fresh + 1, by omega, by simp [bindingAdvanceTotal]; omega, by omega⟩
+      · obtain ⟨counter, lower, upper, tokenEq⟩ := ih (fresh + 1 + advance) token later
+        refine ⟨counter, by omega, ?_, tokenEq⟩
+        simp [bindingAdvanceTotal]
+        omega
+
+theorem advancingBindingTokens_unique (fresh : Nat) (advances : List Nat) :
+    Unique (advancingBindingTokens fresh advances) := by
+  induction advances generalizing fresh with
+  | nil => simp [Unique, advancingBindingTokens]
+  | cons advance tail ih =>
+      simp only [advancingBindingTokens, Unique]
+      constructor
+      · intro member
+        obtain ⟨counter, lower, _upper, tokenEq⟩ :=
+          advancingBindingTokens_within (fresh + 1 + advance) tail
+            (3 * (fresh + 1) + 2) member
+        omega
+      · exact ih (fresh + 1 + advance)
 
 theorem counterTokens_distinct (fresh count : Nat) :
     Unique (counterTokens fresh count) := by
@@ -3220,6 +3598,222 @@ theorem copyCasesWithMacros_preserving_token_sequence (macros : List String)
                           rw [bodyCounter, patternCounter]
                           rw [← counterTokens_add]
 
+/-- Match case binder tokens and final counter for initializer proofs that are
+valid at the one hole environment used by this accepted case copy. -/
+theorem copyCasesWithMacros_preservingAt_token_sequence_and_counter
+    (macros : List String) (fuel origin : Nat) (holes : Holes) (names : Renames)
+    (fresh : Nat) (cases outputs : List Tree) (final : Nat)
+    (safe : CounterPreservingCasesAt macros holes cases)
+    (accepted : copyCasesWithMacros macros fuel origin holes names fresh cases =
+      some (outputs, final)) :
+    counterPreservingCaseTokens outputs =
+        counterTokens fresh (counterPreservingCaseCount cases) ∧
+      final = fresh + counterPreservingCaseCount cases := by
+  induction safe generalizing fuel origin names fresh outputs final with
+  | nil =>
+      cases fuel with
+      | zero => simp [copyCasesWithMacros, operations] at accepted
+      | succ fuel =>
+          simp only [copyCasesWithMacros, operations] at accepted
+          have tupleEq := Option.some.inj accepted
+          have copiedEmpty : outputs = [] := by
+            simpa using (congrArg Prod.fst tupleEq).symm
+          have finalEq := congrArg Prod.snd tupleEq
+          subst outputs
+          constructor
+          · rfl
+          · simpa using finalEq.symm
+  | @emptyPattern body bodySafe tail _tailSafe ih =>
+      cases fuel with
+      | zero => simp [copyCasesWithMacros, operations] at accepted
+      | succ fuel =>
+          simp only [copyCasesWithMacros, operations] at accepted
+          generalize bodyResult : (operations macros fuel).copy origin holes names fresh body =
+            bodyOption at accepted
+          cases bodyOption with
+          | none => simp [bodyResult] at accepted
+          | some bodyOutput =>
+              rcases bodyOutput with ⟨bodyCopy, afterBody⟩
+              generalize tailResult : (operations macros fuel).copyCases origin holes names
+                afterBody tail = tailOption at accepted
+              cases tailOption with
+              | none => simp [bodyResult, tailResult] at accepted
+              | some tailOutput =>
+                  rcases tailOutput with ⟨tailCopies, endCounter⟩
+                  have acceptedParts := accepted
+                  simp [bodyResult, tailResult] at acceptedParts
+                  have copiedShape : outputs =
+                    .list [.list [], bodyCopy] :: tailCopies := acceptedParts.1.symm
+                  have finalEq : endCounter = final := acceptedParts.2
+                  have bodyCounter := bodySafe fuel origin names fresh bodyCopy afterBody bodyResult
+                  have tailFacts := ih fuel origin names afterBody tailCopies endCounter (by
+                    change (operations macros fuel).copyCases origin holes names afterBody tail =
+                      some (tailCopies, endCounter)
+                    exact tailResult)
+                  rw [copiedShape]
+                  constructor
+                  · simp [counterPreservingCaseTokens, counterPreservingCaseCount,
+                      bodyCounter, tailFacts.1]
+                  · rw [← finalEq, tailFacts.2, bodyCounter]
+                    simp [counterPreservingCaseCount]
+  | @boundPattern constructor parameters body bodySafe tail _tailSafe ih =>
+      cases fuel with
+      | zero => simp [copyCasesWithMacros, operations] at accepted
+      | succ fuel =>
+          simp only [copyCasesWithMacros, operations] at accepted
+          generalize namesResult : patternNames parameters = namesOption at accepted
+          cases namesOption with
+          | none => simp [namesResult] at accepted
+          | some originals =>
+              generalize distinctResult : Lexical.distinctNames originals = distinct at accepted
+              cases distinct <;> simp [namesResult, distinctResult] at accepted
+              generalize patternResult : (operations macros fuel).copyPattern holes names fresh
+                parameters = patternOption at accepted
+              cases patternOption with
+              | none => simp [namesResult, distinctResult, patternResult] at accepted
+              | some patternOutput =>
+                  rcases patternOutput with ⟨parameterCopies, localNames, afterPattern⟩
+                  generalize bodyResult : (operations macros fuel).copy origin holes localNames
+                    afterPattern body = bodyOption at accepted
+                  cases bodyOption with
+                  | none => simp [namesResult, distinctResult, patternResult, bodyResult] at accepted
+                  | some bodyOutput =>
+                      rcases bodyOutput with ⟨bodyCopy, afterBody⟩
+                      generalize tailResult : (operations macros fuel).copyCases origin holes names
+                        afterBody tail = tailOption at accepted
+                      cases tailOption with
+                      | none => simp [namesResult, distinctResult, patternResult, bodyResult,
+                          tailResult] at accepted
+                      | some tailOutput =>
+                          rcases tailOutput with ⟨tailCopies, endCounter⟩
+                          have acceptedParts := accepted
+                          simp [namesResult, distinctResult, patternResult, bodyResult, tailResult]
+                            at acceptedParts
+                          have copiedShape : outputs = .list
+                            [.list (constructor :: parameterCopies), bodyCopy] :: tailCopies :=
+                            acceptedParts.1.symm
+                          have finalEq : endCounter = final := acceptedParts.2
+                          have patternSequence := copyPatternWithMacros_token_sequence macros fuel
+                            holes names fresh parameters parameterCopies localNames afterPattern (by
+                              change (operations macros fuel).copyPattern holes names fresh parameters =
+                                some (parameterCopies, localNames, afterPattern)
+                              exact patternResult)
+                          have patternCounter := copyPatternWithMacros_counter macros fuel holes names
+                            fresh parameters parameterCopies localNames afterPattern (by
+                              change (operations macros fuel).copyPattern holes names fresh parameters =
+                                some (parameterCopies, localNames, afterPattern)
+                              exact patternResult)
+                          have bodyCounter := bodySafe fuel origin localNames afterPattern bodyCopy
+                            afterBody bodyResult
+                          have tailFacts := ih fuel origin names afterBody tailCopies endCounter (by
+                            change (operations macros fuel).copyCases origin holes names afterBody tail =
+                              some (tailCopies, endCounter)
+                            exact tailResult)
+                          rw [copiedShape]
+                          constructor
+                          · simp only [counterPreservingCaseTokens, patternSequence, tailFacts.1,
+                              counterPreservingCaseCount]
+                            rw [bodyCounter, patternCounter]
+                            rw [← counterTokens_add]
+                          · rw [← finalEq, tailFacts.2, bodyCounter, patternCounter]
+                            simp [counterPreservingCaseCount]
+                            omega
+
+/-- Exact match-case counter threading for bodies that may allocate. Pattern
+freshening, body copying, and later cases consume the returned counters in
+sequence, preserving the C dispatch order. -/
+theorem copyCasesWithMacros_advancingAt_counter
+    (macros : List String) (fuel origin : Nat) (holes : Holes) (names : Renames)
+    (fresh : Nat) (cases outputs : List Tree) (final advance : Nat)
+    (profile : CounterAdvancingCasesAt macros holes cases advance)
+    (accepted : copyCasesWithMacros macros fuel origin holes names fresh cases =
+      some (outputs, final)) :
+    final = fresh + advance := by
+  induction profile generalizing fuel origin names fresh outputs final with
+  | nil =>
+      cases fuel with
+      | zero => simp [copyCasesWithMacros, operations] at accepted
+      | succ fuel =>
+          simp only [copyCasesWithMacros, operations] at accepted
+          have tupleEq := Option.some.inj accepted
+          have finalEq := congrArg (fun result : List Tree × Nat => result.2) tupleEq
+          simpa using finalEq.symm
+  | emptyPattern body tail bodyAdvance tailAdvance bodyProfile tailProfile ih =>
+      cases fuel with
+      | zero => simp [copyCasesWithMacros, operations] at accepted
+      | succ fuel =>
+          simp only [copyCasesWithMacros, operations] at accepted
+          generalize bodyResult : (operations macros fuel).copy origin holes names fresh body =
+            bodyOption at accepted
+          cases bodyOption with
+          | none => simp [bodyResult] at accepted
+          | some bodyOutput =>
+              rcases bodyOutput with ⟨bodyCopy, afterBody⟩
+              generalize tailResult : (operations macros fuel).copyCases origin holes names
+                afterBody tail = tailOption at accepted
+              cases tailOption with
+              | none => simp [bodyResult, tailResult] at accepted
+              | some tailOutput =>
+                  rcases tailOutput with ⟨tailCopies, endCounter⟩
+                  have acceptedParts := accepted
+                  simp [bodyResult, tailResult] at acceptedParts
+                  have finalEq : endCounter = final := acceptedParts.2
+                  have bodyCounter := bodyProfile fuel origin names fresh bodyCopy afterBody bodyResult
+                  have tailCounter := ih fuel origin names afterBody tailCopies endCounter (by
+                    change (operations macros fuel).copyCases origin holes names afterBody tail =
+                      some (tailCopies, endCounter)
+                    exact tailResult)
+                  rw [← finalEq, tailCounter, bodyCounter]
+                  omega
+  | boundPattern constructor parameters body tail bodyAdvance tailAdvance
+      bodyProfile tailProfile ih =>
+      cases fuel with
+      | zero => simp [copyCasesWithMacros, operations] at accepted
+      | succ fuel =>
+          simp only [copyCasesWithMacros, operations] at accepted
+          generalize namesResult : patternNames parameters = namesOption at accepted
+          cases namesOption with
+          | none => simp [copyCasesWithMacros, operations, namesResult] at accepted
+          | some originals =>
+              generalize distinctResult : Lexical.distinctNames originals = distinct at accepted
+              cases distinct <;> simp [namesResult, distinctResult] at accepted
+              generalize patternResult : (operations macros fuel).copyPattern holes names fresh
+                parameters = patternOption at accepted
+              cases patternOption with
+              | none => simp [namesResult, distinctResult, patternResult] at accepted
+              | some patternOutput =>
+                  rcases patternOutput with ⟨parameterCopies, localNames, afterPattern⟩
+                  generalize bodyResult : (operations macros fuel).copy origin holes localNames
+                    afterPattern body = bodyOption at accepted
+                  cases bodyOption with
+                  | none => simp [namesResult, distinctResult, patternResult, bodyResult] at accepted
+                  | some bodyOutput =>
+                      rcases bodyOutput with ⟨bodyCopy, afterBody⟩
+                      generalize tailResult : (operations macros fuel).copyCases origin holes names
+                        afterBody tail = tailOption at accepted
+                      cases tailOption with
+                      | none => simp [namesResult, distinctResult, patternResult, bodyResult,
+                          tailResult] at accepted
+                      | some tailOutput =>
+                          rcases tailOutput with ⟨tailCopies, endCounter⟩
+                          have acceptedParts := accepted
+                          simp [namesResult, distinctResult, patternResult, bodyResult, tailResult]
+                            at acceptedParts
+                          have finalEq : endCounter = final := acceptedParts.2
+                          have patternCounter := copyPatternWithMacros_counter macros fuel holes names
+                            fresh parameters parameterCopies localNames afterPattern (by
+                              change (operations macros fuel).copyPattern holes names fresh parameters =
+                                some (parameterCopies, localNames, afterPattern)
+                              exact patternResult)
+                          have bodyCounter := bodyProfile fuel origin localNames afterPattern
+                            bodyCopy afterBody bodyResult
+                          have tailCounter := ih fuel origin names afterBody tailCopies endCounter (by
+                            change (operations macros fuel).copyCases origin holes names afterBody tail =
+                              some (tailCopies, endCounter)
+                            exact tailResult)
+                          rw [← finalEq, tailCounter, bodyCounter, patternCounter]
+                          omega
+
 theorem copyCasesWithMacros_preserving_tokens_unique (macros : List String)
     (fuel origin : Nat) (holes : Holes) (names : Renames) (fresh : Nat)
     (cases outputs : List Tree) (final : Nat) (safe : CounterPreservingCases macros cases)
@@ -3541,38 +4135,121 @@ theorem copyCasesWithMacros_preserves_length (macros : List String) (fuel origin
                                                     rw [← outputEq]
                                                     simp [tailLength]
 
+/-- Successor-fuel form of `copyManyWithMacros_cons_parts`. Recursive list
+    proofs usually know the parent fuel as `fuel + 1`; this API exposes the
+    exact child fuel directly and avoids carrying subtraction through each
+    fresh-counter step. -/
+theorem copyManyWithMacros_cons_parts_succ (macros : List String) (fuel origin : Nat)
+    (holes : Holes) (renames : Renames) (fresh : Nat) (head : Tree) (tail : List Tree)
+    (copied : List Tree) (final : Nat)
+    (accepted : copyManyWithMacros macros (fuel + 1) origin holes renames fresh
+      (head :: tail) = some (copied, final)) :
+    ∃ copiedHead copiedTail middle,
+      (operations macros fuel).copy origin holes renames fresh head =
+        some (copiedHead, middle) ∧
+      copyManyWithMacros macros fuel origin holes renames middle tail =
+        some (copiedTail, final) ∧ copied = copiedHead :: copiedTail := by
+  simp only [copyManyWithMacros, operations] at accepted
+  generalize headResult : (operations macros fuel).copy origin holes renames fresh head =
+    headOption at accepted
+  cases headOption with
+  | none => simp [headResult] at accepted
+  | some headPair =>
+      rcases headPair with ⟨copiedHead, middle⟩
+      generalize tailResult : (operations macros fuel).copyMany origin holes renames
+        middle tail = tailOption at accepted
+      cases tailOption with
+      | none => simp [headResult, tailResult] at accepted
+      | some tailPair =>
+          rcases tailPair with ⟨copiedTail, final'⟩
+          simp [headResult, tailResult] at accepted
+          rcases accepted with ⟨copiedEq, finalEq⟩
+          subst copied
+          subst final'
+          refine ⟨copiedHead, copiedTail, middle, ?_, ?_, rfl⟩
+          · simpa [headResult]
+          · simpa [copyManyWithMacros] using tailResult
+
+/-- Assemble a successor-fuel list copy from the head and tail runs at the
+    exact child fuel. This is the converse direction of
+    `copyManyWithMacros_cons_parts_succ`, so recursive proofs can keep fuel
+    symbolic without rewriting it through subtraction. -/
+theorem copyManyWithMacros_cons_build_succ (macros : List String) (fuel origin : Nat)
+    (holes : Holes) (renames : Renames) (fresh : Nat) (head : Tree) (tail : List Tree)
+    (copiedHead : Tree) (copiedTail : List Tree) (middle final : Nat)
+    (headCopy : (operations macros fuel).copy origin holes renames fresh head =
+      some (copiedHead, middle))
+    (tailCopy : copyManyWithMacros macros fuel origin holes renames middle tail =
+      some (copiedTail, final)) :
+    copyManyWithMacros macros (fuel + 1) origin holes renames fresh (head :: tail) =
+      some (copiedHead :: copiedTail, final) := by
+  simp only [copyManyWithMacros, operations]
+  change (operations macros fuel).copyMany origin holes renames middle tail =
+    some (copiedTail, final) at tailCopy
+  simp [headCopy, tailCopy]
+
+/-- A successful symbolic successor-fuel list copy is equivalent to the
+    sequential head/tail runs at its child fuel. The tail starts at the fresh
+    counter returned by the head, and the parent output is their concatenation. -/
+theorem copyManyWithMacros_cons_iff_parts_succ (macros : List String) (fuel origin : Nat)
+    (holes : Holes) (renames : Renames) (fresh : Nat) (head : Tree) (tail : List Tree)
+    (copied : List Tree) (final : Nat) :
+    copyManyWithMacros macros (fuel + 1) origin holes renames fresh (head :: tail) =
+        some (copied, final) ↔
+      ∃ copiedHead copiedTail middle,
+        (operations macros fuel).copy origin holes renames fresh head =
+          some (copiedHead, middle) ∧
+        copyManyWithMacros macros fuel origin holes renames middle tail =
+          some (copiedTail, final) ∧ copied = copiedHead :: copiedTail := by
+  constructor
+  · exact copyManyWithMacros_cons_parts_succ macros fuel origin holes renames fresh
+      head tail copied final
+  · rintro ⟨copiedHead, copiedTail, middle, headCopy, tailCopy, rfl⟩
+    exact copyManyWithMacros_cons_build_succ macros fuel origin holes renames fresh
+      head tail copiedHead copiedTail middle final headCopy tailCopy
+
+/-- Exact list-copy counter composition for recursively profiled elements.
+The tail profile starts at the counter returned by copying the head. -/
+theorem copyManyWithMacros_advancingAt_counter
+    (macros : List String) (fuel origin : Nat) (holes : Holes)
+    (renames : Renames) (fresh : Nat) (trees copied : List Tree) (final advance : Nat)
+    (profile : CounterAdvancingTreesAt macros holes trees advance)
+    (accepted : copyManyWithMacros macros fuel origin holes renames fresh trees =
+      some (copied, final)) :
+    final = fresh + advance := by
+  induction profile generalizing fuel renames fresh copied final with
+  | nil =>
+      cases fuel with
+      | zero => simp [copyManyWithMacros, operations] at accepted
+      | succ fuel =>
+          simp only [copyManyWithMacros, operations] at accepted
+          have tupleEq := Option.some.inj accepted
+          have finalEq := congrArg Prod.snd tupleEq
+          simpa using finalEq.symm
+  | cons tree tail headAdvance tailAdvance headProfile tailProfile ih =>
+      cases fuel with
+      | zero => simp [copyManyWithMacros, operations] at accepted
+      | succ childFuel =>
+          obtain ⟨copiedHead, copiedTail, middle, headCopy, tailCopy, _shape⟩ :=
+            copyManyWithMacros_cons_parts_succ macros childFuel origin holes renames fresh
+              tree tail copied final accepted
+          have headCounter := headProfile childFuel origin renames fresh copiedHead middle
+            (by simpa [copyWithMacros] using headCopy)
+          have tailCounter := ih childFuel renames middle copiedTail final tailCopy
+          omega
+
 theorem copyManyWithMacros_cons_parts (macros : List String) (fuel origin : Nat)
     (holes : Holes) (renames : Renames) (fresh : Nat) (head : Tree) (tail : List Tree)
     (copied : List Tree) (final : Nat)
-    (accepted : copyManyWithMacros macros fuel origin holes renames fresh (head :: tail) =
+    (accepted : copyManyWithMacros macros (fuel + 1) origin holes renames fresh (head :: tail) =
       some (copied, final)) :
     ∃ copiedHead copiedTail middle,
-      (operations macros (fuel - 1)).copy origin holes renames fresh head =
+      (operations macros fuel).copy origin holes renames fresh head =
         some (copiedHead, middle) ∧
-      copyManyWithMacros macros (fuel - 1) origin holes renames middle tail =
+      copyManyWithMacros macros fuel origin holes renames middle tail =
         some (copiedTail, final) ∧ copied = copiedHead :: copiedTail := by
-  cases fuel with
-  | zero => simp [copyManyWithMacros, operations] at accepted
-  | succ fuel =>
-      simp only [copyManyWithMacros, operations] at accepted
-      generalize headResult : (operations macros fuel).copy origin holes renames fresh head =
-        headOption at accepted
-      cases headOption with
-      | none => simp [headResult] at accepted
-      | some headPair =>
-          rcases headPair with ⟨copiedHead, middle⟩
-          generalize tailResult : (operations macros fuel).copyMany origin holes renames
-            middle tail = tailOption at accepted
-          cases tailOption with
-          | none => simp [headResult, tailResult] at accepted
-          | some tailPair =>
-              rcases tailPair with ⟨copiedTail, final'⟩
-              simp [headResult, tailResult] at accepted
-              rcases accepted with ⟨copiedEq, finalEq⟩
-              subst copied
-              subst final'
-              refine ⟨copiedHead, copiedTail, middle, headResult, ?_, rfl⟩
-              simpa [copyManyWithMacros] using tailResult
+  exact copyManyWithMacros_cons_parts_succ macros fuel origin holes renames fresh
+    head tail copied final accepted
 
 /-- Split a successful list copy around an element at any position. The fuel
 available to that element decreases once for each preceding sibling. -/
@@ -3589,7 +4266,7 @@ theorem copyManyWithMacros_extract_element (macros : List String)
       copied = copiedPrefix ++ copiedItem :: copiedSuffix := by
   induction beforeItems generalizing childFuel fresh copied final with
   | nil =>
-      have parts := copyManyWithMacros_cons_parts macros (childFuel + 1) origin holes
+      have parts := copyManyWithMacros_cons_parts_succ macros childFuel origin holes
         renames fresh item suffix copied final (by simpa using accepted)
       obtain ⟨copiedItem, copiedSuffix, middle, itemCopy, suffixCopy, outputEq⟩ := parts
       refine ⟨[], copiedItem, copiedSuffix, fresh, middle, itemCopy, suffixCopy, ?_⟩
@@ -3599,17 +4276,15 @@ theorem copyManyWithMacros_extract_element (macros : List String)
           origin holes renames fresh (head :: (beforeItems ++ item :: suffix)) =
           some (copied, final) := by
         simpa [List.length, Nat.add_assoc] using accepted
-      have headAndTail := copyManyWithMacros_cons_parts macros
-        (childFuel + beforeItems.length + 2) origin holes renames fresh head
+      have headAndTail := copyManyWithMacros_cons_parts_succ macros
+        (childFuel + beforeItems.length + 1) origin holes renames fresh head
         (beforeItems ++ item :: suffix) copied final accepted'
       obtain ⟨copiedHead, copiedRest, afterHead, _headCopy, restCopy, outputEq⟩ :=
         headAndTail
       have restAccepted : copyManyWithMacros macros
           (childFuel + beforeItems.length + 1) origin holes renames afterHead
           (beforeItems ++ item :: suffix) = some (copiedRest, final) := by
-        have fuelDecrease : childFuel + beforeItems.length + 2 - 1 =
-            childFuel + beforeItems.length + 1 := by omega
-        simpa [fuelDecrease, copyManyWithMacros] using restCopy
+        exact restCopy
       obtain ⟨copiedPrefix, copiedItem, copiedSuffix, before, middle,
         itemCopy, suffixCopy, restShape⟩ :=
         ih (childFuel := childFuel) (fresh := afterHead) (copied := copiedRest)
@@ -3672,7 +4347,7 @@ theorem copyManyWithMacros_preserves_literal_call_child (macros : List String)
         some (copiedTail, final) ∧
       copied = .list (.atom {head with origin := some origin} :: copiedArguments) :: copiedTail := by
   obtain ⟨copiedCall, copiedTail, middle, callCopy, tailCopy, outputEq⟩ :=
-    copyManyWithMacros_cons_parts macros (fuel + 2) origin holes renames fresh
+    copyManyWithMacros_cons_parts_succ macros (fuel + 1) origin holes renames fresh
       (.list (.atom head :: arguments)) tail copied final accepted
   have callCopy' : copyWithMacros macros (fuel + 1) origin holes renames fresh
       (.list (.atom head :: arguments)) = some (copiedCall, middle) := by
@@ -3742,5 +4417,57 @@ theorem hole_keeps_argument (name : String) (argument : Tree) (a : Atom)
     (same : a.name = name) :
     copy 1 origin [(name, argument)] [] fresh (.atom a) = some (argument, fresh) := by
   simp [copy, operations, lookup, same]
+
+/-- A successful ordinary `let` copy factors into freshening/copying its
+bindings with the outer rename environment, followed by copying the body with
+the extended local rename environment. This decomposition is the C-side
+boundary needed to generate binder-aware typed evidence for let templates. -/
+theorem copyWithMacros_let_decomposition
+    (macros : List String) (fuel origin : Nat) (holes : Holes)
+    (renames : Renames) (fresh final : Nat) (head : Atom)
+    (bindings : List Tree) (body output : Tree) (originalNames : List String)
+    (headIsLet : head.name = "let")
+    (headNotMacro : macros.contains head.name = false)
+    (headNotHole : lookup head.name holes = none)
+    (bindingNamesMatch : bindingNames bindings = some originalNames)
+    (bindingsDistinct : Lexical.distinctNames originalNames = true)
+    (accepted : copyWithMacros macros (fuel + 1) origin holes renames fresh
+      (.list [.atom head, .list bindings, body]) = some (output, final)) :
+    ∃ bindingCopies localNames middle bodyCopy,
+      copyBindingsWithMacros macros fuel origin holes renames renames fresh bindings =
+        some (bindingCopies, localNames, middle) ∧
+      copyWithMacros macros fuel origin holes localNames middle body =
+        some (bodyCopy, final) ∧
+      output = .list [.atom head, .list bindingCopies, bodyCopy] := by
+  rw [headIsLet] at headNotMacro headNotHole
+  simp [copyWithMacros, operations, named, headIsLet, headNotMacro, headNotHole,
+    bindingNamesMatch, bindingsDistinct] at accepted
+  generalize bindingResult :
+    (operations macros fuel).copyBindings origin holes renames renames fresh bindings =
+      bindingOption at accepted
+  cases bindingOption with
+  | none => simp [bindingResult] at accepted
+  | some copiedBindings =>
+      rcases copiedBindings with ⟨bindingCopies, localNames, middle⟩
+      generalize bodyResult : (operations macros fuel).copy origin holes localNames middle body =
+        bodyOption at accepted
+      cases bodyOption with
+      | none => simp [bindingResult, bodyResult] at accepted
+      | some copiedBody =>
+          rcases copiedBody with ⟨bodyCopy, actualFinal⟩
+          have resultFacts :
+              .list [.atom head, .list bindingCopies, bodyCopy] = output ∧
+                actualFinal = final := by
+            simpa [bindingResult, bodyResult] using accepted
+          have resultEq : actualFinal = final := resultFacts.2
+          refine ⟨bindingCopies, localNames, middle, bodyCopy, ?_, ?_, ?_⟩
+          · change (operations macros fuel).copyBindings origin holes renames renames
+              fresh bindings = some (bindingCopies, localNames, middle)
+            exact bindingResult
+          · change (operations macros fuel).copy origin holes localNames middle body =
+              some (bodyCopy, final)
+            rw [← resultEq]
+            exact bodyResult
+          · exact resultFacts.1.symm
 
 end NLisp.CMacroCopy

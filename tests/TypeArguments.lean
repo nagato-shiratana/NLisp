@@ -4,7 +4,8 @@ open NLisp.Surface NLisp.ExpansionLowering
 
 private def header (count : Nat) (parameters : List Ty) : Header :=
   ⟨10, (List.range count).map (fun i => "T" ++ toString i),
-    parameters.enum.map (fun (index, t) => (13 + 3 * index, t)), .integer, .list []⟩
+    parameters.enum.map (fun (index, t) => (13 + 3 * index, t)), .integer, .list [],
+    0, "header"⟩
 
 example : ((inferTypeArguments 60 0 (header 1 [.var 0]) [.integer]).map
     TypeArgumentSolution.arguments) = some [.integer] := by decide

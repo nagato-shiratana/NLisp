@@ -157,6 +157,16 @@ class Syntax(unittest.TestCase):
         self.assertEqual(self.process(recursive, limits=('--max-expansions', '1')).returncode, 7)
         self.assertEqual(self.process(recursive, limits=('--max-expansions', '2')).returncode, 0)
 
+    def test_macro_copy_depth_does_not_count_lambda_siblings(self):
+        names = [f'x{i}' for i in range(12)]
+        parameters = ' '.join(f'({name} Integer)' for name in names)
+        arguments = ' '.join('0' for _ in names)
+        source = macro('wide', f'((lambda ({parameters}) Integer 42) {arguments})')
+        source += '(defun main () Integer (wide))'
+        result = self.process(source, 'run', ('--max-expansion-depth', '12'))
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(result.stdout.strip(), '42')
+
     def test_invalid_limits_are_usage_errors(self):
         for value in ('-1', 'abc', '999999999999999999999999999999999999'):
             self.assertEqual(self.process('(defun main () Integer 42)', limits=('--max-expansions', value)).returncode, 2)

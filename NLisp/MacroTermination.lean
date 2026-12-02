@@ -379,6 +379,76 @@ inductive CaseRows : List Tree → Prop where
       CaseRows tail →
       CaseRows (.list [.list (constructor :: parameters), body] :: tail)
 
+/-- Every successful case scan has the exact row syntax accepted by `CaseRows`.
+For nonempty patterns, the scanner's own parser and distinct-name guard give
+the corresponding binder evidence. -/
+theorem copyCasesWithMacros_success_caseRows
+    (macros : List String) (fuel origin : Nat) (holes : Holes) (renames : Renames)
+    (fresh : Nat) (cases copied : List Tree) (final : Nat)
+    (accepted : copyCasesWithMacros macros fuel origin holes renames fresh cases =
+      some (copied, final)) :
+    CaseRows cases := by
+  induction cases generalizing fuel origin holes renames fresh copied final with
+  | nil =>
+      cases fuel with
+      | zero => simp [copyCasesWithMacros, operations] at accepted
+      | succ childFuel =>
+          simp [copyCasesWithMacros, operations] at accepted
+          exact .nil
+  | cons row tail ih =>
+      cases fuel with
+      | zero => simp [copyCasesWithMacros, operations] at accepted
+      | succ childFuel =>
+          cases row with
+          | atom atom => simp [copyCasesWithMacros, operations] at accepted
+          | list rowItems =>
+              cases rowItems with
+              | nil => simp [copyCasesWithMacros, operations] at accepted
+              | cons pattern rest =>
+                  cases pattern with
+                  | atom atom => simp [copyCasesWithMacros, operations] at accepted
+                  | list parameters =>
+                      cases rest with
+                      | nil => simp [copyCasesWithMacros, operations] at accepted
+                      | cons body rest =>
+                          cases rest with
+                          | cons extra rest =>
+                              simp [copyCasesWithMacros, operations] at accepted
+                          | nil =>
+                              cases parameters with
+                              | nil =>
+                                  obtain ⟨copiedBody, afterBody, copiedTail,
+                                    _bodyCopy, tailCopy, _shape⟩ :=
+                                    copyCasesWithMacros_default_parts macros childFuel origin
+                                      fresh final holes renames body tail copied accepted
+                                  have tailRows := ih childFuel origin holes renames afterBody
+                                    copiedTail final tailCopy
+                                  exact .default body tail tailRows
+                              | cons constructor patternParameters =>
+                                  have namesValid : ∃ names,
+                                      patternNames patternParameters = some names ∧
+                                        Lexical.distinctNames names = true := by
+                                    cases namesResult : patternNames patternParameters with
+                                    | none =>
+                                        simp [copyCasesWithMacros, operations, namesResult] at accepted
+                                    | some names =>
+                                        cases distinctResult : Lexical.distinctNames names with
+                                        | false =>
+                                            simp [copyCasesWithMacros, operations, namesResult,
+                                              distinctResult] at accepted
+                                        | true => exact ⟨names, rfl, distinctResult⟩
+                                  obtain ⟨names, namesMatch, namesDistinct⟩ := namesValid
+                                  obtain ⟨_copiedParameters, _localNames, _afterPattern,
+                                    _copiedBody, afterBody, copiedTail, _patternCopy, _bodyCopy,
+                                    tailCopy, _shape⟩ :=
+                                    copyCasesWithMacros_pattern_parts macros childFuel origin fresh
+                                      final holes renames constructor patternParameters body tail
+                                      copied names namesMatch namesDistinct accepted
+                                  have tailRows := ih childFuel origin holes renames afterBody
+                                    copiedTail final tailCopy
+                                  exact .pattern constructor patternParameters body tail names
+                                    namesMatch namesDistinct tailRows
+
 /-- Extract the body copy at any case index from a successful case scan.
 The prefix condition records exactly the case shapes and distinct binders
 accepted by the dispatcher. -/
@@ -599,6 +669,112 @@ theorem copyWithMacros_match_hole_head_default_parts (macros : List String)
   exact ⟨copiedScrutinee, afterScrutinee, copiedCases, scrutineeAccepted, casesAccepted,
     copiedEq.symm⟩
 
+/-- One-case match decomposition for any scrutinee tree. Atomic scrutinees
+follow the generic match branch, while list scrutinees reuse the dedicated
+three-element decomposition. -/
+theorem copyWithMacros_match_tree_default_parts (macros : List String)
+    (fuel origin fresh final : Nat) (holes : Holes) (renames : Renames)
+    (matchHead : Atom) (scrutinee : Tree) (caseBody copied : Tree)
+    (matchForm : matchHead.name = "match")
+    (matchNotMacro : macros.contains matchHead.name = false)
+    (matchNotHole : (lookup matchHead.name holes).isNone = true)
+    (accepted : copyWithMacros macros (fuel + 1) origin holes renames fresh
+      (.list [.atom matchHead, scrutinee, caseBody]) = some (copied, final)) :
+    ∃ copiedScrutinee afterScrutinee copiedCases,
+      (operations macros fuel).copy origin holes renames fresh scrutinee =
+        some (copiedScrutinee, afterScrutinee) ∧
+      (operations macros fuel).copyCases origin holes renames afterScrutinee [caseBody] =
+        some (copiedCases, final) ∧
+      copied = .list (.atom matchHead :: copiedScrutinee :: copiedCases) := by
+  cases scrutinee with
+  | list items =>
+      exact copyWithMacros_match_default_parts macros fuel origin fresh final holes renames
+        matchHead items caseBody copied matchForm matchNotMacro matchNotHole
+        (by simpa using accepted)
+  | atom value =>
+      have matchNotMacro' : macros.contains "match" = false := by
+        simpa [matchForm] using matchNotMacro
+      have matchNotHole' : (lookup "match" holes).isNone = true := by
+        simpa [matchForm] using matchNotHole
+      have isMatch : named (.atom matchHead) "match" = true := by
+        change (matchHead.name == "match") = true
+        rw [matchForm]
+        decide
+      have notLet : named (.atom matchHead) "let" = false := by
+        change (matchHead.name == "let") = false
+        rw [matchForm]
+        decide
+      have raw : (do
+          let (copiedScrutinee, afterScrutinee) ←
+            (operations macros fuel).copy origin holes renames fresh (.atom value)
+          let (copiedCases, afterCases) ←
+            (operations macros fuel).copyCases origin holes renames afterScrutinee [caseBody]
+          pure (Tree.list (Tree.atom matchHead :: copiedScrutinee :: copiedCases), afterCases)) =
+            some (copied, final) := by
+        simpa [copyWithMacros, operations, matchForm, matchNotMacro', matchNotHole', isMatch,
+          notLet] using accepted
+      obtain ⟨scrutineePair, scrutineeAccepted, casesResult⟩ := option_bind_some raw
+      rcases scrutineePair with ⟨copiedScrutinee, afterScrutinee⟩
+      obtain ⟨casesPair, casesAccepted, outputAccepted⟩ := option_bind_some casesResult
+      rcases casesPair with ⟨copiedCases, afterCases⟩
+      have outputEq : (Tree.list (Tree.atom matchHead :: copiedScrutinee :: copiedCases),
+          afterCases) = (copied, final) := by simpa using Option.some.inj outputAccepted
+      rcases Prod.mk.inj outputEq with ⟨copiedEq, finalEq⟩
+      subst finalEq
+      exact ⟨copiedScrutinee, afterScrutinee, copiedCases, scrutineeAccepted, casesAccepted,
+        copiedEq.symm⟩
+
+/-- One-case arbitrary-scrutinee match decomposition when the literal head
+is also a hole name. -/
+theorem copyWithMacros_match_hole_head_tree_default_parts (macros : List String)
+    (fuel origin fresh final : Nat) (holes : Holes) (renames : Renames)
+    (matchHead : Atom) (scrutinee : Tree) (caseBody copied : Tree)
+    (substitutedHead : Tree) (matchForm : matchHead.name = "match")
+    (matchHole : lookup matchHead.name holes = some substitutedHead)
+    (accepted : copyWithMacros macros (fuel + 1) origin holes renames fresh
+      (.list [.atom matchHead, scrutinee, caseBody]) = some (copied, final)) :
+    ∃ copiedScrutinee afterScrutinee copiedCases,
+      (operations macros fuel).copy origin holes renames fresh scrutinee =
+        some (copiedScrutinee, afterScrutinee) ∧
+      (operations macros fuel).copyCases origin holes renames afterScrutinee [caseBody] =
+        some (copiedCases, final) ∧
+      copied = .list (.atom matchHead :: copiedScrutinee :: copiedCases) := by
+  cases scrutinee with
+  | list items =>
+      exact copyWithMacros_match_hole_head_default_parts macros fuel origin fresh final holes
+        renames matchHead items caseBody copied substitutedHead matchForm matchHole
+        (by simpa using accepted)
+  | atom value =>
+      have matchHole' : lookup "match" holes = some substitutedHead := by
+        simpa [matchForm] using matchHole
+      have matchNotHole : (lookup "match" holes).isNone = false := by simp [matchHole']
+      have isMatch : named (.atom matchHead) "match" = true := by
+        change (matchHead.name == "match") = true
+        rw [matchForm]
+        decide
+      have notLet : named (.atom matchHead) "let" = false := by
+        change (matchHead.name == "let") = false
+        rw [matchForm]
+        decide
+      have raw : (do
+          let (copiedScrutinee, afterScrutinee) ←
+            (operations macros fuel).copy origin holes renames fresh (.atom value)
+          let (copiedCases, afterCases) ←
+            (operations macros fuel).copyCases origin holes renames afterScrutinee [caseBody]
+          pure (Tree.list (Tree.atom matchHead :: copiedScrutinee :: copiedCases), afterCases)) =
+            some (copied, final) := by
+        simpa [copyWithMacros, operations, matchForm, matchNotHole, isMatch, notLet] using accepted
+      obtain ⟨scrutineePair, scrutineeAccepted, casesResult⟩ := option_bind_some raw
+      rcases scrutineePair with ⟨copiedScrutinee, afterScrutinee⟩
+      obtain ⟨casesPair, casesAccepted, outputAccepted⟩ := option_bind_some casesResult
+      rcases casesPair with ⟨copiedCases, afterCases⟩
+      have outputEq : (Tree.list (Tree.atom matchHead :: copiedScrutinee :: copiedCases),
+          afterCases) = (copied, final) := by simpa using Option.some.inj outputAccepted
+      rcases Prod.mk.inj outputEq with ⟨copiedEq, finalEq⟩
+      subst finalEq
+      exact ⟨copiedScrutinee, afterScrutinee, copiedCases, scrutineeAccepted, casesAccepted,
+        copiedEq.symm⟩
+
 /-- Decompose a successful match copy with at least two case rows. This is the
 dispatcher path used by both the four-element form and longer match lists. -/
 theorem copyWithMacros_match_cases_parts (macros : List String) (fuel origin fresh final : Nat)
@@ -662,6 +838,217 @@ theorem copyWithMacros_match_cases_parts (macros : List String) (fuel origin fre
   subst afterCases
   exact ⟨copiedScrutinee, afterScrutinee, copiedCases, scrutineeAccepted, casesAccepted,
     copiedEq.symm⟩
+
+/-- Lists with at most one argument cannot match a dedicated lambda, let, or
+match dispatcher. If the macro-call guard is also bypassed, the C copier uses
+the ordinary `copyMany` path. -/
+theorem copyWithMacros_short_list_uses_copyMany
+    (macros : List String) (fuel origin : Nat) (holes : Holes) (renames : Renames)
+    (fresh : Nat) (head : Atom) (arguments : List Tree)
+    (notMacroCall : ¬ (macros.contains head.name = true ∧
+      (lookup head.name holes).isNone = true))
+    (short : arguments.length ≤ 1) :
+    (operations macros (fuel + 1)).copy origin holes renames fresh
+      (.list (.atom head :: arguments)) = (do
+        let (copies, final) ← (operations macros fuel).copyMany origin holes renames fresh
+          (.atom head :: arguments)
+        pure (.list copies, final)) := by
+  cases arguments with
+  | nil =>
+      by_cases known : macros.contains head.name = true
+      · by_cases headNotHole : (lookup head.name holes).isNone = true
+        · exact False.elim (notMacroCall ⟨known, headNotHole⟩)
+        · simp [operations, known, headNotHole]
+      · simp [operations, known]
+  | cons argument tail =>
+      cases tail with
+      | nil =>
+          by_cases known : macros.contains head.name = true
+          · by_cases headNotHole : (lookup head.name holes).isNone = true
+            · exact False.elim (notMacroCall ⟨known, headNotHole⟩)
+            · simp [operations, known, headNotHole]
+          · simp [operations, known]
+      | cons second rest => simp at short
+
+/-- A three-element list headed by literal `lambda` is not a lambda copy: the
+dedicated lambda branch requires three arguments after the head. It therefore
+falls through the let/match shape check to ordinary `copyMany`. -/
+theorem copyWithMacros_lambda_two_args_uses_copyMany
+    (macros : List String) (fuel origin : Nat) (holes : Holes) (renames : Renames)
+    (fresh : Nat) (head : Atom) (first second : Tree)
+    (lambdaForm : head.name = "lambda")
+    (notMacroCall : ¬ (macros.contains head.name = true ∧
+      (lookup head.name holes).isNone = true)) :
+    (operations macros (fuel + 1)).copy origin holes renames fresh
+      (.list [.atom head, first, second]) = (do
+        let (copies, final) ← (operations macros fuel).copyMany origin holes renames fresh
+          [.atom head, first, second]
+        pure (.list copies, final)) := by
+  by_cases known : macros.contains head.name = true
+  · have headHole : (lookup head.name holes).isNone = false := by
+      cases found : lookup head.name holes with
+      | none => exact False.elim (notMacroCall ⟨known, by simp [found]⟩)
+      | some value => rfl
+    have knownLambda : macros.contains "lambda" = true := by simpa [lambdaForm] using known
+    have headHoleLambda : (lookup "lambda" holes).isNone = false := by
+      simpa [lambdaForm] using headHole
+    have lambdaNeLet : "lambda" ≠ "let" := by decide
+    have lambdaNeMatch : "lambda" ≠ "match" := by decide
+    cases first <;>
+      (simp [operations, lambdaForm, known, knownLambda, headHole, headHoleLambda,
+        named, lambdaNeLet, lambdaNeMatch] <;> decide)
+  · have knownLambda : macros.contains "lambda" = false := by simpa [lambdaForm] using known
+    have lambdaNeLet : "lambda" ≠ "let" := by decide
+    have lambdaNeMatch : "lambda" ≠ "match" := by decide
+    cases first <;>
+      (simp [operations, lambdaForm, known, knownLambda, named, lambdaNeLet, lambdaNeMatch] <;> decide)
+
+/-- A lambda-headed four-element source list whose first argument is not a
+parameter list cannot enter the dedicated lambda dispatcher. -/
+theorem copyWithMacros_lambda_three_args_atom_uses_copyMany
+    (macros : List String) (fuel origin : Nat) (holes : Holes) (renames : Renames)
+    (fresh : Nat) (head first : Atom) (second third : Tree)
+    (lambdaForm : head.name = "lambda")
+    (notMacroCall : ¬ (macros.contains head.name = true ∧
+      (lookup head.name holes).isNone = true)) :
+    (operations macros (fuel + 1)).copy origin holes renames fresh
+      (.list [.atom head, .atom first, second, third]) = (do
+        let (copies, final) ← (operations macros fuel).copyMany origin holes renames fresh
+          [.atom head, .atom first, second, third]
+        pure (.list copies, final)) := by
+  by_cases known : macros.contains head.name = true
+  · have headHole : (lookup head.name holes).isNone = false := by
+      cases found : lookup head.name holes with
+      | none => exact False.elim (notMacroCall ⟨known, by simp [found]⟩)
+      | some value => rfl
+    have knownLambda : macros.contains "lambda" = true := by simpa [lambdaForm] using known
+    have headHoleLambda : (lookup "lambda" holes).isNone = false := by
+      simpa [lambdaForm] using headHole
+    have lambdaNeMatch : "lambda" ≠ "match" := by decide
+    simp [operations, lambdaForm, known, knownLambda, headHole, headHoleLambda,
+      named, lambdaNeMatch] <;> decide
+  · have knownLambda : macros.contains "lambda" = false := by simpa [lambdaForm] using known
+    have lambdaNeMatch : "lambda" ≠ "match" := by decide
+    simp [operations, lambdaForm, known, knownLambda, named, lambdaNeMatch] <;> decide
+
+/-- With at least four arguments after a literal `lambda` head, the exact
+three-argument lambda form does not match; C dispatches the whole list through
+`copyMany`. -/
+theorem copyWithMacros_lambda_many_args_uses_copyMany
+    (macros : List String) (fuel origin : Nat) (holes : Holes) (renames : Renames)
+    (fresh : Nat) (head : Atom) (arguments : List Tree)
+    (lambdaForm : head.name = "lambda")
+    (notMacroCall : ¬ (macros.contains head.name = true ∧
+      (lookup head.name holes).isNone = true))
+    (long : 4 ≤ arguments.length) :
+    (operations macros (fuel + 1)).copy origin holes renames fresh
+      (.list (.atom head :: arguments)) = (do
+        let (copies, final) ← (operations macros fuel).copyMany origin holes renames fresh
+          (.atom head :: arguments)
+        pure (.list copies, final)) := by
+  cases arguments with
+  | nil => simp at long
+  | cons first tail =>
+      cases tail with
+      | nil => simp at long
+      | cons second tail =>
+          cases tail with
+          | nil => simp at long
+          | cons third tail =>
+              cases tail with
+              | nil => simp at long
+              | cons fourth rest =>
+                  by_cases known : macros.contains head.name = true
+                  · have headHole : (lookup head.name holes).isNone = false := by
+                      cases found : lookup head.name holes with
+                      | none => exact False.elim (notMacroCall ⟨known, by simp [found]⟩)
+                      | some value => rfl
+                    have knownLambda : macros.contains "lambda" = true := by
+                      simpa [lambdaForm] using known
+                    have headHoleLambda : (lookup "lambda" holes).isNone = false := by
+                      simpa [lambdaForm] using headHole
+                    have lambdaNeMatch : "lambda" ≠ "match" := by decide
+                    cases rest <;>
+                      (simp [operations, lambdaForm, known, knownLambda, headHole,
+                        headHoleLambda, named, lambdaNeMatch] <;> decide)
+                  · have knownLambda : macros.contains "lambda" = false := by
+                      simpa [lambdaForm] using known
+                    have lambdaNeMatch : "lambda" ≠ "match" := by decide
+                    cases rest <;>
+                      (simp [operations, lambdaForm, known, knownLambda,
+                        named, lambdaNeMatch] <;> decide)
+
+/-- A two-argument `let` shape whose first argument is not a binding list does
+not enter the dedicated let dispatcher. If the head is not intercepted as a
+macro call, the C copier treats the complete list with `copyMany`. -/
+theorem copyWithMacros_let_two_args_atom_uses_copyMany
+    (macros : List String) (fuel origin : Nat) (holes : Holes) (renames : Renames)
+    (fresh : Nat) (head first : Atom) (second : Tree)
+    (letForm : head.name = "let")
+    (notMacroCall : ¬ (macros.contains head.name = true ∧
+      (lookup head.name holes).isNone = true)) :
+    (operations macros (fuel + 1)).copy origin holes renames fresh
+      (.list [.atom head, .atom first, second]) = (do
+        let (copies, final) ← (operations macros fuel).copyMany origin holes renames fresh
+          [.atom head, .atom first, second]
+        pure (.list copies, final)) := by
+  by_cases known : macros.contains head.name = true
+  · have headHole : (lookup head.name holes).isNone = false := by
+      cases found : lookup head.name holes with
+      | none => exact False.elim (notMacroCall ⟨known, by simp [found]⟩)
+      | some value => rfl
+    have knownLet : macros.contains "let" = true := by simpa [letForm] using known
+    have headHoleLet : (lookup "let" holes).isNone = false := by
+      simpa [letForm] using headHole
+    have letNeMatch : "let" ≠ "match" := by decide
+    simp [operations, letForm, known, knownLet, headHole, headHoleLet, named, letNeMatch] <;> decide
+  · have knownLet : macros.contains "let" = false := by simpa [letForm] using known
+    have letNeMatch : "let" ≠ "match" := by decide
+    simp [operations, letForm, known, knownLet, named, letNeMatch] <;> decide
+
+/-- Three or more arguments after a literal `let` head cannot match the
+dedicated three-element let dispatcher. The other fixed-arity dispatchers
+also fall through because their heads are `lambda` or `match`. -/
+theorem copyWithMacros_let_many_args_uses_copyMany
+    (macros : List String) (fuel origin : Nat) (holes : Holes) (renames : Renames)
+    (fresh : Nat) (head : Atom) (arguments : List Tree)
+    (letForm : head.name = "let")
+    (notMacroCall : ¬ (macros.contains head.name = true ∧
+      (lookup head.name holes).isNone = true))
+    (long : 3 ≤ arguments.length) :
+    (operations macros (fuel + 1)).copy origin holes renames fresh
+      (.list (.atom head :: arguments)) = (do
+        let (copies, final) ← (operations macros fuel).copyMany origin holes renames fresh
+          (.atom head :: arguments)
+        pure (.list copies, final)) := by
+  cases arguments with
+  | nil => simp at long
+  | cons first tail =>
+      cases tail with
+      | nil => simp at long
+      | cons second tail =>
+          cases tail with
+          | nil => simp at long
+          | cons third rest =>
+              by_cases known : macros.contains head.name = true
+              · have headHole : (lookup head.name holes).isNone = false := by
+                  cases found : lookup head.name holes with
+                  | none => exact False.elim (notMacroCall ⟨known, by simp [found]⟩)
+                  | some value => rfl
+                have knownLet : macros.contains "let" = true := by simpa [letForm] using known
+                have headHoleLet : (lookup "let" holes).isNone = false := by
+                  simpa [letForm] using headHole
+                have letNeLambda : "let" ≠ "lambda" := by decide
+                have letNeMatch : "let" ≠ "match" := by decide
+                cases first <;> cases rest <;>
+                  (simp [operations, letForm, known, knownLet, headHole, headHoleLet,
+                    named, letNeLambda, letNeMatch] <;> decide)
+              · have knownLet : macros.contains "let" = false := by simpa [letForm] using known
+                have letNeLambda : "let" ≠ "lambda" := by decide
+                have letNeMatch : "let" ≠ "match" := by decide
+                cases first <;> cases rest <;>
+                  (simp [operations, letForm, known, knownLet, named,
+                    letNeLambda, letNeMatch] <;> decide)
 
 /-- Freshness of match case binders is derived from a successful full match
 dispatcher copy. The accepted match is first decomposed into its scrutinee
@@ -767,6 +1154,127 @@ theorem copyWithMacros_match_hole_head_cases_parts (macros : List String)
   exact ⟨copiedScrutinee, afterScrutinee, copiedCases, scrutineeAccepted, casesAccepted,
     copiedEq.symm⟩
 
+/-- Multi-case match decomposition for an arbitrary scrutinee tree. The
+list-shaped case reuses the specialized decomposition above; an atom
+scrutinee reaches the generic head/scrutinee/cases dispatcher directly. -/
+theorem copyWithMacros_match_tree_cases_parts (macros : List String)
+    (fuel origin fresh final : Nat) (holes : Holes) (renames : Renames)
+    (matchHead : Atom) (scrutinee : Tree) (firstCase secondCase : Tree)
+    (tail : List Tree) (copied : Tree)
+    (matchForm : matchHead.name = "match")
+    (matchNotMacro : macros.contains matchHead.name = false)
+    (matchNotHole : (lookup matchHead.name holes).isNone = true)
+    (accepted : copyWithMacros macros (fuel + 1) origin holes renames fresh
+      (.list (.atom matchHead :: scrutinee :: firstCase :: secondCase :: tail)) =
+        some (copied, final)) :
+    ∃ copiedScrutinee afterScrutinee copiedCases,
+      (operations macros fuel).copy origin holes renames fresh scrutinee =
+        some (copiedScrutinee, afterScrutinee) ∧
+      (operations macros fuel).copyCases origin holes renames afterScrutinee
+        (firstCase :: secondCase :: tail) = some (copiedCases, final) ∧
+      copied = .list (.atom matchHead :: copiedScrutinee :: copiedCases) := by
+  cases scrutinee with
+  | list items =>
+      exact copyWithMacros_match_cases_parts macros fuel origin fresh final holes renames
+        matchHead items firstCase secondCase tail copied matchForm matchNotMacro matchNotHole
+        (by simpa using accepted)
+  | atom value =>
+      have matchNotMacro' : macros.contains "match" = false := by
+        simpa [matchForm] using matchNotMacro
+      have matchNotHole' : (lookup "match" holes).isNone = true := by
+        simpa [matchForm] using matchNotHole
+      have isMatch : named (.atom matchHead) "match" = true := by
+        change (matchHead.name == "match") = true
+        rw [matchForm]
+        decide
+      have notLet : named (.atom matchHead) "let" = false := by
+        change (matchHead.name == "let") = false
+        rw [matchForm]
+        decide
+      have notLambda : named (.atom matchHead) "lambda" = false := by
+        change (matchHead.name == "lambda") = false
+        rw [matchForm]
+        decide
+      have raw : (do
+          let (copiedScrutinee, afterScrutinee) ←
+            (operations macros fuel).copy origin holes renames fresh (.atom value)
+          let (copiedCases, afterCases) ←
+            (operations macros fuel).copyCases origin holes renames afterScrutinee
+              (firstCase :: secondCase :: tail)
+          pure (Tree.list (Tree.atom matchHead :: copiedScrutinee :: copiedCases), afterCases)) =
+            some (copied, final) := by
+        simpa [copyWithMacros, operations, matchForm, matchNotMacro', matchNotHole', isMatch,
+          notLet, notLambda] using accepted
+      obtain ⟨scrutineePair, scrutineeAccepted, casesResult⟩ := option_bind_some raw
+      rcases scrutineePair with ⟨copiedScrutinee, afterScrutinee⟩
+      obtain ⟨casesPair, casesAccepted, outputAccepted⟩ := option_bind_some casesResult
+      rcases casesPair with ⟨copiedCases, afterCases⟩
+      have outputEq : (Tree.list (Tree.atom matchHead :: copiedScrutinee :: copiedCases),
+          afterCases) = (copied, final) := by simpa using Option.some.inj outputAccepted
+      rcases Prod.mk.inj outputEq with ⟨copiedEq, finalEq⟩
+      subst afterCases
+      exact ⟨copiedScrutinee, afterScrutinee, copiedCases, scrutineeAccepted, casesAccepted,
+        copiedEq.symm⟩
+
+/-- The arbitrary-scrutinee multi-case decomposition also applies when the
+literal match head is captured by a hole. -/
+theorem copyWithMacros_match_hole_head_tree_cases_parts (macros : List String)
+    (fuel origin fresh final : Nat) (holes : Holes) (renames : Renames)
+    (matchHead : Atom) (scrutinee : Tree) (firstCase secondCase : Tree)
+    (tail : List Tree) (copied : Tree) (substitutedHead : Tree)
+    (matchForm : matchHead.name = "match")
+    (matchHole : lookup matchHead.name holes = some substitutedHead)
+    (accepted : copyWithMacros macros (fuel + 1) origin holes renames fresh
+      (.list (.atom matchHead :: scrutinee :: firstCase :: secondCase :: tail)) =
+        some (copied, final)) :
+    ∃ copiedScrutinee afterScrutinee copiedCases,
+      (operations macros fuel).copy origin holes renames fresh scrutinee =
+        some (copiedScrutinee, afterScrutinee) ∧
+      (operations macros fuel).copyCases origin holes renames afterScrutinee
+        (firstCase :: secondCase :: tail) = some (copiedCases, final) ∧
+      copied = .list (.atom matchHead :: copiedScrutinee :: copiedCases) := by
+  cases scrutinee with
+  | list items =>
+      exact copyWithMacros_match_hole_head_cases_parts macros fuel origin fresh final holes
+        renames matchHead items firstCase secondCase tail copied substitutedHead matchForm
+        matchHole (by simpa using accepted)
+  | atom value =>
+      have matchHole' : lookup "match" holes = some substitutedHead := by
+        simpa [matchForm] using matchHole
+      have matchNotHole : (lookup "match" holes).isNone = false := by simp [matchHole']
+      have isMatch : named (.atom matchHead) "match" = true := by
+        change (matchHead.name == "match") = true
+        rw [matchForm]
+        decide
+      have notLet : named (.atom matchHead) "let" = false := by
+        change (matchHead.name == "let") = false
+        rw [matchForm]
+        decide
+      have notLambda : named (.atom matchHead) "lambda" = false := by
+        change (matchHead.name == "lambda") = false
+        rw [matchForm]
+        decide
+      have raw : (do
+          let (copiedScrutinee, afterScrutinee) ←
+            (operations macros fuel).copy origin holes renames fresh (.atom value)
+          let (copiedCases, afterCases) ←
+            (operations macros fuel).copyCases origin holes renames afterScrutinee
+              (firstCase :: secondCase :: tail)
+          pure (Tree.list (Tree.atom matchHead :: copiedScrutinee :: copiedCases), afterCases)) =
+            some (copied, final) := by
+        simpa [copyWithMacros, operations, matchForm, matchNotHole, isMatch, notLet,
+          notLambda] using accepted
+      obtain ⟨scrutineePair, scrutineeAccepted, casesResult⟩ := option_bind_some raw
+      rcases scrutineePair with ⟨copiedScrutinee, afterScrutinee⟩
+      obtain ⟨casesPair, casesAccepted, outputAccepted⟩ := option_bind_some casesResult
+      rcases casesPair with ⟨copiedCases, afterCases⟩
+      have outputEq : (Tree.list (Tree.atom matchHead :: copiedScrutinee :: copiedCases),
+          afterCases) = (copied, final) := by simpa using Option.some.inj outputAccepted
+      rcases Prod.mk.inj outputEq with ⟨copiedEq, finalEq⟩
+      subst afterCases
+      exact ⟨copiedScrutinee, afterScrutinee, copiedCases, scrutineeAccepted, casesAccepted,
+        copiedEq.symm⟩
+
 /-- Case binder freshness survives the match-hole dispatcher path as well as
 the literal-head path. Special-form dispatch still copies the complete case
 list before a hole head could be substituted. -/
@@ -863,6 +1371,84 @@ inductive BindingRows : List Tree → Prop where
   | nil : BindingRows []
   | cons (name typ value : Tree) (tail : List Tree) :
       BindingRows tail → BindingRows (.list [.list [name, typ], value] :: tail)
+
+theorem bindingNames_success_rows (bindings : List Tree) (names : List String)
+    (parsed : bindingNames bindings = some names) : BindingRows bindings := by
+  induction bindings generalizing names with
+  | nil =>
+      simp [bindingNames] at parsed
+      subst names
+      exact .nil
+  | cons row tail ih =>
+      cases row with
+      | atom atom => simp [bindingNames] at parsed
+      | list fields =>
+          cases fields with
+          | nil => simp [bindingNames] at parsed
+          | cons pair rest =>
+              cases rest with
+              | nil => simp [bindingNames] at parsed
+              | cons value restTail =>
+                  cases restTail with
+                  | cons extra more => simp [bindingNames] at parsed
+                  | nil =>
+                      cases pair with
+                      | atom atom => simp [bindingNames] at parsed
+                      | list pairFields =>
+                          cases pairFields with
+                          | nil => simp [bindingNames] at parsed
+                          | cons nameTree typeRest =>
+                              cases nameTree with
+                              | list nested => simp [bindingNames] at parsed
+                              | atom name =>
+                                  cases typeRest with
+                                  | nil => simp [bindingNames] at parsed
+                                  | cons typ typeTail =>
+                                      cases typeTail with
+                                      | cons extra more => simp [bindingNames] at parsed
+                                      | nil =>
+                                          cases tailNames : bindingNames tail with
+                                          | none => simp [bindingNames, tailNames] at parsed
+                                          | some namesTail =>
+                                              have namesEq : name.name :: namesTail = names := by
+                                                simpa [bindingNames, tailNames] using parsed
+                                              cases namesEq
+                                              exact .cons (.atom name) typ value tail
+                                                (ih namesTail tailNames)
+
+/-- Successful binder-list copying preserves the nested row layout. Fuel is
+    symbolic: each recursive tail is checked at the predecessor fuel and the
+    successful list decomposition supplies its exact intermediate rename and
+    fresh-counter state. -/
+theorem copyBindingsWithMacros_preserves_BindingRows (macros : List String)
+    (fuel origin : Nat) (holes : Holes) (outside names finalNames : Renames)
+    (fresh final : Nat) (bindings copied : List Tree)
+    (sourceRows : BindingRows bindings)
+    (accepted : copyBindingsWithMacros macros fuel origin holes outside names fresh
+      bindings = some (copied, finalNames, final)) :
+    BindingRows copied := by
+  induction sourceRows generalizing fuel names fresh copied finalNames final with
+  | nil =>
+      cases fuel with
+      | zero => simp [copyBindingsWithMacros, operations] at accepted
+      | succ fuel =>
+          simp [copyBindingsWithMacros, operations] at accepted
+          rcases accepted with ⟨rfl, rfl, rfl⟩
+          exact .nil
+  | @cons name typ value tail tailRows ih =>
+      cases fuel with
+      | zero => simp [copyBindingsWithMacros, operations] at accepted
+      | succ fuel =>
+          obtain ⟨copiedName, names', next, copiedValue, afterValue, copiedTail,
+            finalNames', binderAccepted, valueAccepted, tailAccepted, outputShape⟩ :=
+            copyBindingsWithMacros_cons_parts macros fuel origin holes outside names
+              finalNames fresh final name typ value tail copied accepted
+          have copiedTailRows : BindingRows copiedTail :=
+            ih (fuel := fuel) (names := names') (fresh := afterValue)
+              (copied := copiedTail) (finalNames := finalNames') (final := final)
+              (by simpa [copyBindingsWithMacros] using tailAccepted)
+          rw [outputShape]
+          exact .cons copiedName typ copiedValue copiedTail copiedTailRows
 
 /-- Find a successful initializer copy at any binding index. Prefix binders
 and values may consume counter space; the returned state is the one actually
@@ -1112,6 +1698,55 @@ theorem copyWithMacros_let_binding_tokens_fresh
     exact copyBindingsWithMacros_preserving_tokens_within_interval macros fuel origin holes renames
       renames fresh bindings copiedBindings names next preserving bindingCopy' token member
 
+/-- Fixed-hole version of let binder freshness. It accepts the weaker
+initializer preservation property tied to the actual root copy environment. -/
+theorem copyWithMacros_let_binding_tokens_freshAt
+    (macros : List String) (fuel origin fresh final : Nat)
+    (holes : Holes) (renames : Renames) (letHead : Atom) (bindings : List Tree)
+    (body copied : Tree) (originalNames : List String)
+    (letForm : letHead.name = "let")
+    (letNotMacro : macros.contains letHead.name = false)
+    (letNotHole : (lookup letHead.name holes).isNone = true)
+    (bindingNamesMatch : bindingNames bindings = some originalNames)
+    (bindingsDistinct : Lexical.distinctNames originalNames = true)
+    (bindingsPreserving : CMacroCopy.CounterPreservingBindingsAt macros holes bindings)
+    (accepted : copyWithMacros macros (fuel + 1) origin holes renames fresh
+      (.list [.atom letHead, .list bindings, body]) = some (copied, final)) :
+    ∃ copiedBindings names next copiedBody,
+      copyBindingsWithMacros macros fuel origin holes renames renames fresh bindings =
+        some (copiedBindings, names, next) ∧
+      Unique (bindingTokens copiedBindings) ∧
+      (∀ sourceToken, sourceToken % 3 = 1 →
+        sourceToken ∉ bindingTokens copiedBindings) ∧
+      (∀ token, token ∈ bindingTokens copiedBindings →
+        ∃ counter, fresh < counter ∧ counter ≤ next ∧ token = 3 * counter + 2) ∧
+      (operations macros fuel).copy origin holes names next body = some (copiedBody, final) := by
+  obtain ⟨copiedBindings, names, next, copiedBody, bindingCopy, bodyCopy, _shape⟩ :=
+    copyWithMacros_let_parts macros fuel origin fresh final holes renames letHead bindings
+      body copied originalNames letForm letNotMacro letNotHole bindingNamesMatch
+      bindingsDistinct accepted
+  have bindingCopy' : copyBindingsWithMacros macros fuel origin holes renames renames fresh
+      bindings = some (copiedBindings, names, next) := by
+    simpa [copyBindingsWithMacros] using bindingCopy
+  obtain ⟨sequence, _counter⟩ :=
+    CMacroCopy.copyBindingsWithMacros_preservingAt_token_sequence_and_counter
+      macros fuel origin holes renames renames fresh bindings copiedBindings names next
+      bindingsPreserving bindingCopy'
+  refine ⟨copiedBindings, names, next, copiedBody, bindingCopy', ?_, ?_, ?_, bodyCopy⟩
+  · rw [sequence]
+    exact CMacroCopy.counterTokens_distinct fresh bindings.length
+  · intro sourceToken sourceClass
+    rw [sequence]
+    intro member
+    have generatedClass := CMacroCopy.counterTokens_reserved_class
+      fresh bindings.length sourceToken member
+    omega
+  · intro token member
+    rw [sequence] at member
+    obtain ⟨counter, lower, upper, tokenEq⟩ := CMacroCopy.counterTokens_within_interval
+      fresh bindings.length token member
+    exact ⟨counter, lower, by rw [_counter]; exact upper, tokenEq⟩
+
 /-- A hole named `let` is dispatched as a special form before ordinary
 head substitution, so a successful copy keeps the literal `let` head and
 processes bindings and body through their dedicated operations. -/
@@ -1298,6 +1933,58 @@ theorem copyWithMacros_lambda_atomic_body_final_counter
     bodyAtom copiedBody final bodyCopy
   omega
 
+/-- A successful full lambda copy advances its counter by the parameter count
+    whenever the recursively copied body preserves the counter. This replaces
+    the atomic-body special case with the reusable counter-preserving grammar. -/
+theorem copyWithMacros_lambda_preserving_body_final_counter
+    (macros : List String) (fuel origin fresh final : Nat)
+    (holes : Holes) (renames : Renames) (lambdaHead : Atom)
+    (parameters : List Tree) (result body copied : Tree) (originalNames : List String)
+    (lambdaForm : lambdaHead.name = "lambda")
+    (lambdaNotMacro : macros.contains lambdaHead.name = false)
+    (lambdaNotHole : (lookup lambdaHead.name holes).isNone = true)
+    (parameterNamesMatch : parameterNames parameters = some originalNames)
+    (parametersDistinct : Lexical.distinctNames originalNames = true)
+    (bodyPreserving : CounterPreservingInitializer macros body)
+    (accepted : copyWithMacros macros (fuel + 1) origin holes renames fresh
+      (.list [.atom lambdaHead, .list parameters, result, body]) =
+        some (copied, final)) :
+    final = fresh + parameters.length := by
+  obtain ⟨copiedParameters, names, next, copiedBody, parameterCopy, bodyCopy, _shape⟩ :=
+    copyWithMacros_lambda_parts macros fuel origin fresh final holes renames lambdaHead
+      parameters result body copied originalNames lambdaForm lambdaNotMacro lambdaNotHole
+      parameterNamesMatch parametersDistinct accepted
+  have parameterCounter := copyParameters_counter_with_macros macros fuel holes renames fresh
+    parameters copiedParameters names next parameterCopy
+  have bodyCounter := bodyPreserving fuel origin holes names next copiedBody final bodyCopy
+  omega
+
+/-- Fixed-hole variant of the lambda counter equation. This composes with
+recursive dispatch certificates whose literal macro heads are known only in
+the concrete hole environment of the accepted copy. -/
+theorem copyWithMacros_lambda_preservingAt_body_final_counter
+    (macros : List String) (fuel origin fresh final : Nat)
+    (holes : Holes) (renames : Renames) (lambdaHead : Atom)
+    (parameters : List Tree) (result body copied : Tree) (originalNames : List String)
+    (lambdaForm : lambdaHead.name = "lambda")
+    (lambdaNotMacro : macros.contains lambdaHead.name = false)
+    (lambdaNotHole : (lookup lambdaHead.name holes).isNone = true)
+    (parameterNamesMatch : parameterNames parameters = some originalNames)
+    (parametersDistinct : Lexical.distinctNames originalNames = true)
+    (bodyPreserving : CMacroCopy.CounterPreservingInitializerAt macros holes body)
+    (accepted : copyWithMacros macros (fuel + 1) origin holes renames fresh
+      (.list [.atom lambdaHead, .list parameters, result, body]) =
+        some (copied, final)) :
+    final = fresh + parameters.length := by
+  obtain ⟨copiedParameters, names, next, copiedBody, parameterCopy, bodyCopy, _shape⟩ :=
+    copyWithMacros_lambda_parts macros fuel origin fresh final holes renames lambdaHead
+      parameters result body copied originalNames lambdaForm lambdaNotMacro lambdaNotHole
+      parameterNamesMatch parametersDistinct accepted
+  have parameterCounter := copyParameters_counter_with_macros macros fuel holes renames fresh
+    parameters copiedParameters names next parameterCopy
+  have bodyCounter := bodyPreserving fuel origin names next copiedBody final bodyCopy
+  omega
+
 /-- A successful full let copy with counter-preserving initializers and body
 advances the counter by exactly the number of binding names. -/
 theorem copyWithMacros_let_counter_preserving_body_final_counter
@@ -1324,6 +2011,121 @@ theorem copyWithMacros_let_counter_preserving_body_final_counter
     holes renames renames fresh bindings copiedBindings names next
     (macroCounterSafeBindingInputs_preserving macros bindings safe) bindingCopy
   have bodyCounter := bodyPreserving fuel origin holes names next copiedBody final bodyCopy
+  omega
+
+/-- General lambda counter equation. Parameter freshening is followed by the
+body's exact recursively certified allocation amount. -/
+theorem copyWithMacros_lambda_advancingAt_body_final_counter
+    (macros : List String) (fuel origin fresh final : Nat)
+    (holes : Holes) (renames : Renames) (lambdaHead : Atom)
+    (parameters : List Tree) (result body copied : Tree) (originalNames : List String)
+    (bodyAdvance : Nat)
+    (lambdaForm : lambdaHead.name = "lambda")
+    (lambdaNotMacro : macros.contains lambdaHead.name = false)
+    (lambdaNotHole : (lookup lambdaHead.name holes).isNone = true)
+    (parameterNamesMatch : parameterNames parameters = some originalNames)
+    (parametersDistinct : Lexical.distinctNames originalNames = true)
+    (bodyAdvances : CMacroCopy.CounterAdvancingInitializerAt macros holes body bodyAdvance)
+    (accepted : copyWithMacros macros (fuel + 1) origin holes renames fresh
+      (.list [.atom lambdaHead, .list parameters, result, body]) =
+        some (copied, final)) :
+    final = fresh + (parameters.length + bodyAdvance) := by
+  obtain ⟨copiedParameters, names, next, copiedBody, parameterCopy, bodyCopy, _shape⟩ :=
+    copyWithMacros_lambda_parts macros fuel origin fresh final holes renames lambdaHead
+      parameters result body copied originalNames lambdaForm lambdaNotMacro lambdaNotHole
+      parameterNamesMatch parametersDistinct accepted
+  have parameterCounter := copyParameters_counter_with_macros macros fuel holes renames fresh
+    parameters copiedParameters names next parameterCopy
+  have bodyCounter := bodyAdvances fuel origin names next copiedBody final bodyCopy
+  omega
+
+/-- Fixed-hole let counter equation. Initializer copy may use the full
+counter-preserving recursive dispatcher at this copy's concrete hole
+environment, while the body uses the accumulated lexical rename map. -/
+theorem copyWithMacros_let_preservingAt_body_final_counter
+    (macros : List String) (fuel origin fresh final : Nat)
+    (holes : Holes) (renames : Renames) (letHead : Atom)
+    (bindings : List Tree) (body copied : Tree) (originalNames : List String)
+    (letForm : letHead.name = "let")
+    (letNotMacro : macros.contains letHead.name = false)
+    (letNotHole : (lookup letHead.name holes).isNone = true)
+    (bindingNamesMatch : bindingNames bindings = some originalNames)
+    (bindingsDistinct : Lexical.distinctNames originalNames = true)
+    (bindingsPreserving : CMacroCopy.CounterPreservingBindingsAt macros holes bindings)
+    (bodyPreserving : CMacroCopy.CounterPreservingInitializerAt macros holes body)
+    (accepted : copyWithMacros macros (fuel + 1) origin holes renames fresh
+      (.list [.atom letHead, .list bindings, body]) = some (copied, final)) :
+    final = fresh + bindings.length := by
+  obtain ⟨copiedBindings, names, next, copiedBody, bindingCopy, bodyCopy, _shape⟩ :=
+    copyWithMacros_let_parts macros fuel origin fresh final holes renames letHead
+      bindings body copied originalNames letForm letNotMacro letNotHole
+      bindingNamesMatch bindingsDistinct accepted
+  have bindingFacts := CMacroCopy.copyBindingsWithMacros_preservingAt_token_sequence_and_counter
+    macros fuel origin holes renames renames fresh bindings copiedBindings names next
+    bindingsPreserving bindingCopy
+  have bodyCounter := bodyPreserving fuel origin names next copiedBody final bodyCopy
+  omega
+
+/-- General let counter equation: initializer allocations, let binders, and
+body allocations are threaded in the exact order used by the C copier. -/
+theorem copyWithMacros_let_advancingAt_body_final_counter
+    (macros : List String) (fuel origin fresh final : Nat)
+    (holes : Holes) (renames : Renames) (letHead : Atom)
+    (bindings : List Tree) (body copied : Tree) (originalNames : List String)
+    (bindingAdvance bodyAdvance : Nat)
+    (letForm : letHead.name = "let")
+    (letNotMacro : macros.contains letHead.name = false)
+    (letNotHole : (lookup letHead.name holes).isNone = true)
+    (bindingNamesMatch : bindingNames bindings = some originalNames)
+    (bindingsDistinct : Lexical.distinctNames originalNames = true)
+    (bindingsAdvance : CMacroCopy.CounterAdvancingBindingsAt macros holes
+      bindings bindingAdvance)
+    (bodyAdvances : CMacroCopy.CounterAdvancingInitializerAt macros holes body bodyAdvance)
+    (accepted : copyWithMacros macros (fuel + 1) origin holes renames fresh
+      (.list [.atom letHead, .list bindings, body]) = some (copied, final)) :
+    final = fresh + (bindingAdvance + bodyAdvance) := by
+  obtain ⟨copiedBindings, names, next, copiedBody, bindingCopy, bodyCopy, _shape⟩ :=
+    copyWithMacros_let_parts macros fuel origin fresh final holes renames letHead
+      bindings body copied originalNames letForm letNotMacro letNotHole
+      bindingNamesMatch bindingsDistinct accepted
+  have bindingCounter := CMacroCopy.copyBindingsWithMacros_advancingAt_counter
+    macros fuel origin holes renames renames fresh bindings copiedBindings names next
+    bindingAdvance bindingsAdvance bindingCopy
+  have bodyCounter := bodyAdvances fuel origin names next copiedBody final bodyCopy
+  omega
+
+/-- Let copies whose literal head is captured by the hole environment use the
+    same binding/body counter schedule. This mirrors the ordinary let theorem
+    and reuses the existing hole-head decomposition. -/
+theorem copyWithMacros_let_hole_head_advancingAt_body_final_counter
+    (macros : List String) (fuel origin fresh final : Nat)
+    (holes : Holes) (renames : Renames) (letHead : Atom)
+    (bindings : List Tree) (body copied : Tree) (originalNames : List String)
+    (bindingAdvance bodyAdvance : Nat) (substitutedHead : Tree)
+    (letForm : letHead.name = "let")
+    (letHole : lookup letHead.name holes = some substitutedHead)
+    (bindingNamesMatch : bindingNames bindings = some originalNames)
+    (bindingsDistinct : Lexical.distinctNames originalNames = true)
+    (bindingsAdvance : CMacroCopy.CounterAdvancingBindingsAt macros holes
+      bindings bindingAdvance)
+    (bodyAdvances : CMacroCopy.CounterAdvancingInitializerAt macros holes body bodyAdvance)
+    (accepted : copyWithMacros macros (fuel + 1) origin holes renames fresh
+      (.list [.atom letHead, .list bindings, body]) = some (copied, final)) :
+    final = fresh + (bindingAdvance + bodyAdvance) := by
+  obtain ⟨copiedBindings, names, next, copiedBody, bindingCopy, bodyCopy, _shape⟩ :=
+    copyWithMacros_let_hole_head_parts macros fuel origin fresh final holes renames letHead
+      bindings body copied originalNames substitutedHead letForm letHole
+      bindingNamesMatch bindingsDistinct accepted
+  have bindingCopy' : copyBindingsWithMacros macros fuel origin holes renames renames fresh
+      bindings = some (copiedBindings, names, next) := by
+    simpa [copyBindingsWithMacros] using bindingCopy
+  have bindingCounter := CMacroCopy.copyBindingsWithMacros_advancingAt_counter
+    macros fuel origin holes renames renames fresh bindings copiedBindings names next
+    bindingAdvance bindingsAdvance bindingCopy'
+  have bodyAccepted : copyWithMacros macros fuel origin holes names next body =
+      some (copiedBody, final) := by
+    simpa [copyWithMacros] using bodyCopy
+  have bodyCounter := bodyAdvances fuel origin names next copiedBody final bodyAccepted
   omega
 
 /-- Freshness of lambda parameters follows from an accepted full lambda copy,
@@ -1627,7 +2429,7 @@ theorem nested_literal_call_to_next_macro_step (rules : List (Nat × Tree))
     ∃ target, StaticCall rules templateHoles
       (.list (.list (.atom head :: arguments) :: tail)) target := by
   obtain ⟨copiedCall, _copiedTail, outerMiddle, callCopy, _tailCopy, _outerShape⟩ :=
-    copyManyWithMacros_cons_parts macros (fuel + 2) origin copyHoles [] fresh
+    copyManyWithMacros_cons_parts_succ macros (fuel + 1) origin copyHoles [] fresh
       (.list (.atom head :: arguments)) tail copied final outerCopied
   have callCopy' : copyWithMacros macros (fuel + 1) origin copyHoles [] fresh
       (.list (.atom head :: arguments)) = some (copiedCall, outerMiddle) := by

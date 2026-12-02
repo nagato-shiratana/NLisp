@@ -254,4 +254,270 @@ theorem expansion_keeps_argument (a : Atom) (argument : Tree) (origin fresh : Na
     copy 1 origin [(a.name, argument)] [] fresh (.atom a) = some (argument, fresh) :=
   hole_keeps_argument a.name argument a rfl
 
+theorem expands_list_set (rules : List (Nat × Tree)) (items : List Tree)
+    (index : Nat) (within : index < items.length) (before after : Tree)
+    (edge : Expands rules before after) (located : items[index] = before) :
+    Expands rules (.list items) (.list (items.set index after)) := by
+  induction items generalizing index with
+  | nil => exact False.elim (Nat.not_lt_zero index within)
+  | cons head tail ih =>
+      cases index with
+      | zero =>
+          simp at located
+          subst before
+          simpa using Expands.cons edge (Expands.refl (.list tail))
+      | succ index =>
+          simp at located
+          simp only [List.length_cons] at within
+          have indexWithin : index < tail.length := Nat.lt_of_succ_lt_succ within
+          have tailExpansion := ih index indexWithin located
+          simpa using Expands.cons (Expands.refl head) tailExpansion
+
+theorem list_get?_set_ne {α : Type} (items : List α) (index other : Nat)
+    (value : α) (different : index ≠ other) :
+    (items.set index value).get? other = items.get? other := by
+  induction items generalizing index other with
+  | nil => cases index <;> cases other <;> simp [List.set] at *
+  | cons head tail ih =>
+      cases index with
+      | zero =>
+          cases other with
+          | zero => contradiction
+          | succ other => simp [List.set]
+      | succ index =>
+          cases other with
+          | zero => simp [List.set]
+          | succ other =>
+              have different' : index ≠ other := by
+                intro equal
+                apply different
+                simp [equal]
+              simp [List.set, ih, different']
+
+/-- Expand two distinct direct children of one copied list in one pass. The
+    second child lookup remains valid after setting the first child; this is
+    the finite sibling case needed when a copied macro output contains multiple
+    nested calls. -/
+theorem expands_list_set_two (rules : List (Nat × Tree)) (items : List Tree)
+    (firstIndex secondIndex : Nat) (firstInput firstOutput secondInput secondOutput : Tree)
+    (firstSelected : items.get? firstIndex = some firstInput)
+    (secondSelected : items.get? secondIndex = some secondInput)
+    (different : firstIndex ≠ secondIndex)
+    (firstEdge : Expands rules firstInput firstOutput)
+    (secondEdge : Expands rules secondInput secondOutput) :
+    Expands rules (.list items)
+      (.list ((items.set firstIndex firstOutput).set secondIndex secondOutput)) := by
+  obtain ⟨firstWithin, firstLocated⟩ := List.get?_eq_some.mp firstSelected
+  have firstExpansion := expands_list_set rules items firstIndex firstWithin
+    firstInput firstOutput firstEdge firstLocated
+  have secondStillSelected : (items.set firstIndex firstOutput).get? secondIndex =
+      some secondInput := by
+    rw [list_get?_set_ne items firstIndex secondIndex firstOutput different]
+    exact secondSelected
+  obtain ⟨secondWithin, secondLocated⟩ := List.get?_eq_some.mp secondStillSelected
+  have secondExpansion := expands_list_set rules (items.set firstIndex firstOutput)
+    secondIndex secondWithin secondInput secondOutput secondEdge secondLocated
+  exact .trans firstExpansion secondExpansion
+
+inductive ListExpansionUpdates (rules : List (Nat × Tree)) :
+    List Tree → List (Nat × Tree × Tree) → Prop where
+  | nil (items : List Tree) : ListExpansionUpdates rules items []
+  | cons {items : List Tree} {index : Nat} {before after : Tree}
+      {updates : List (Nat × Tree × Tree)}
+      (selected : items.get? index = some before)
+      (edge : Expands rules before after)
+      (tail : ListExpansionUpdates rules (items.set index after) updates) :
+      ListExpansionUpdates rules items ((index, before, after) :: updates)
+
+def applyListExpansionUpdates : List Tree → List (Nat × Tree × Tree) → List Tree
+  | items, [] => items
+  | items, (index, _, after) :: updates =>
+      applyListExpansionUpdates (items.set index after) updates
+
+theorem expands_list_expansionUpdates (rules : List (Nat × Tree))
+    {items : List Tree} {updates : List (Nat × Tree × Tree)}
+    (certificate : ListExpansionUpdates rules items updates) :
+    Expands rules (.list items) (.list (applyListExpansionUpdates items updates)) := by
+  induction certificate with
+  | nil items => exact .refl (.list items)
+  | @cons items index before after updates selected edge tail ih =>
+      obtain ⟨within, located⟩ := List.get?_eq_some.mp selected
+      exact .trans (expands_list_set rules items index within before after edge located) ih
+
+/-- `Contextualizes root path before after` records that `before` occurs at
+    the list-index path and that replacing it with `after` yields the root-level
+    result. The path is suitable for lifting an expansion edge from a nested
+    C trace event into its containing syntax tree. -/
+inductive Contextualizes : Tree → List Nat → Tree → Tree → Prop where
+  | here (before after : Tree) : Contextualizes before [] before after
+  | child {items : List Tree} (index : Fin items.length)
+      {path : List Nat} {before after : Tree}
+      (inside : Contextualizes items[index] path before after) :
+      Contextualizes (.list items) (index.val :: path) before
+        (.list (items.set index.val after))
+
+def treeAtPath : Tree → List Nat → Option Tree
+  | tree, [] => some tree
+  | .atom _, _ :: _ => none
+  | .list items, index :: path => do
+      let child ← items.get? index
+      treeAtPath child path
+
+def setTreeAtPath : Tree → List Nat → Tree → Tree
+  | tree, [], replacement => replacement
+  | .atom atom, _ :: _, _ => .atom atom
+  | .list items, index :: path, replacement =>
+      match items.get? index with
+      | none => .list items
+      | some child =>
+          .list (items.set index (setTreeAtPath child path replacement))
+
+theorem contextualizes_of_treeAtPath :
+    ∀ (root : Tree) (path : List Nat) (before : Tree),
+      treeAtPath root path = some before →
+      ∃ after, Contextualizes root path before after := by
+  intro root path
+  induction path generalizing root with
+  | nil =>
+      intro before selected
+      simp [treeAtPath] at selected
+      subst before
+      exact ⟨root, .here root root⟩
+  | cons index path ih =>
+      intro before selected
+      cases root with
+      | atom atom => simp [treeAtPath] at selected
+      | list items =>
+          simp only [treeAtPath] at selected
+          cases childResult : items.get? index with
+          | none => simp [childResult] at selected
+          | some child =>
+              have childSelected : treeAtPath child path = some before := by
+                simpa [childResult] using selected
+              obtain ⟨after, inside⟩ := ih child before childSelected
+              obtain ⟨within, elementEq⟩ := (List.get?_eq_some.mp childResult)
+              have inside' : Contextualizes (items.get ⟨index, within⟩) path before after := by
+                rw [elementEq]
+                exact inside
+              exact ⟨.list (items.set index after),
+                .child ⟨index, within⟩ inside'⟩
+
+theorem contextualizes_setTreeAtPath :
+    ∀ (root : Tree) (path : List Nat) (before after : Tree),
+      treeAtPath root path = some before →
+      Contextualizes root path before (setTreeAtPath root path after) := by
+  intro root path
+  induction path generalizing root with
+  | nil =>
+      intro before after selected
+      simp [treeAtPath] at selected
+      subst before
+      simpa [setTreeAtPath] using (Contextualizes.here root after)
+  | cons index path ih =>
+      intro before after selected
+      cases root with
+      | atom atom => simp [treeAtPath] at selected
+      | list items =>
+          simp only [treeAtPath] at selected
+          cases childResult : items.get? index with
+          | none => simp [childResult] at selected
+          | some child =>
+              have childSelected : treeAtPath child path = some before := by
+                simpa [childResult] using selected
+              have inside := ih child before after childSelected
+              obtain ⟨within, elementEq⟩ := List.get?_eq_some.mp childResult
+              have inside' : Contextualizes (items.get ⟨index, within⟩) path before
+                  (setTreeAtPath child path after) := by
+                rw [elementEq]
+                exact inside
+              simpa [setTreeAtPath, childResult] using
+                (Contextualizes.child ⟨index, within⟩ inside')
+
+theorem Contextualizes.lift_expands (rules : List (Nat × Tree))
+    {root : Tree} {path : List Nat} {before after result : Tree}
+    (context : Contextualizes root path before after)
+    (edge : Expands rules before result) :
+    ∃ replaced, Contextualizes root path before replaced ∧
+      Expands rules root replaced := by
+  induction context with
+  | here before _after => exact ⟨result, .here before result, edge⟩
+  | @child items index path before _after _inside ih =>
+      obtain ⟨replaced, replacedContext, rootExpansion⟩ := ih edge
+      have setExpansion := expands_list_set rules items index.val index.isLt
+        items[index.val] replaced rootExpansion rfl
+      exact ⟨.list (items.set index.val replaced), .child index replacedContext,
+        setExpansion⟩
+
+theorem Contextualizes.lift_expands_at_setTreeAtPath
+    (rules : List (Nat × Tree)) {root : Tree} {path : List Nat}
+    {before contextAfter result : Tree}
+    (context : Contextualizes root path before contextAfter)
+    (edge : Expands rules before result) :
+    Expands rules root (setTreeAtPath root path result) := by
+  induction context with
+  | here before _contextAfter => simpa [setTreeAtPath] using edge
+  | @child items index path before _contextAfter _inside ih =>
+      have insideExpansion :
+          Expands rules items[index.val] (setTreeAtPath items[index.val] path result) :=
+        ih edge
+      have updatedList := expands_list_set rules items index.val index.isLt
+        items[index.val] (setTreeAtPath items[index.val] path result)
+        insideExpansion rfl
+      have selected : items.get? index.val = some items[index.val] := by
+        apply List.get?_eq_some.mpr
+        exact ⟨index.isLt, rfl⟩
+      simpa [setTreeAtPath, selected] using updatedList
+
+inductive PathExpansionUpdates (rules : List (Nat × Tree)) :
+    Tree → List (List Nat × Tree × Tree) → Prop where
+  | nil (root : Tree) : PathExpansionUpdates rules root []
+  | cons {root : Tree} {path : List Nat} {before after : Tree}
+      {updates : List (List Nat × Tree × Tree)}
+      (selected : treeAtPath root path = some before)
+      (edge : Expands rules before after)
+      (tail : PathExpansionUpdates rules (setTreeAtPath root path after) updates) :
+      PathExpansionUpdates rules root ((path, before, after) :: updates)
+
+def applyPathExpansionUpdates : Tree → List (List Nat × Tree × Tree) → Tree
+  | root, [] => root
+  | root, (path, _, after) :: updates =>
+      applyPathExpansionUpdates (setTreeAtPath root path after) updates
+
+theorem expands_path_expansionUpdates (rules : List (Nat × Tree))
+    {root : Tree} {updates : List (List Nat × Tree × Tree)}
+    (certificate : PathExpansionUpdates rules root updates) :
+    Expands rules root (applyPathExpansionUpdates root updates) := by
+  induction certificate with
+  | nil root => exact .refl root
+  | @cons root path before after updates selected edge tail ih =>
+      have context := contextualizes_setTreeAtPath root path before after selected
+      have first := context.lift_expands_at_setTreeAtPath rules edge
+      exact .trans first ih
+
+theorem expands_at_treeAtPath (rules : List (Nat × Tree))
+    {root before : Tree} {path : List Nat}
+    (selected : treeAtPath root path = some before)
+    (edge : Expands rules before after) :
+    ∃ replaced, Contextualizes root path before replaced ∧
+      Expands rules root replaced := by
+  obtain ⟨contextualized, context⟩ := contextualizes_of_treeAtPath
+    root path before selected
+  exact context.lift_expands rules edge
+
+/-- Compose one macro step with a successful macro expansion nested in its
+    copied output. The path selection is measured in the exact output of the
+    outer copy, so the result preserves the completion order used by C's
+    output checker. -/
+theorem expands_macroStep_with_nested_output
+    (rules : List (Nat × Tree)) {input copied childInput childOutput : Tree}
+    {path : List Nat}
+    (outer : Expands rules input copied)
+    (selected : treeAtPath copied path = some childInput)
+    (inner : Expands rules childInput childOutput) :
+    ∃ output, Contextualizes copied path childInput output ∧
+      Expands rules input output := by
+  obtain ⟨output, context, nested⟩ :=
+    expands_at_treeAtPath rules selected inner
+  exact ⟨output, context, .trans outer nested⟩
+
 end NLisp.CExpansion

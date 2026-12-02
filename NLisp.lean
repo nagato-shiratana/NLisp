@@ -13,6 +13,9 @@ import NLisp.BinderCertificateComposition
 import NLisp.CertificateSize
 import NLisp.MacroTermination
 import NLisp.MacroReferenceModel
+import NLisp.MacroContractPreservation
+import NLisp.MacroCopyFuelBound
+import NLisp.MacroStepSimulation
 import NLisp.SourceReader
 import NLisp.ProcessCertificate
 import NLisp.Surface

@@ -41,6 +41,8 @@ struct MacroTrace;
 struct SExpr;
 struct IdentityKey;
 struct NameObservation;
+typedef struct ExprPath { const struct ExprPath *parent; size_t index; } ExprPath;
+typedef enum { MACRO_PHASE_ROOT, MACRO_PHASE_ARGUMENT, MACRO_PHASE_OUTPUT } MacroCallPhase;
 typedef struct {
     Allocation *head;
     struct Type **type_variables;
@@ -55,6 +57,10 @@ typedef struct {
     size_t source_count, normalized_count;
     struct MacroTrace *trace_head, *trace_tail;
     size_t trace_count;
+    size_t active_macro_call;
+    MacroCallPhase active_macro_phase;
+    size_t active_macro_argument;
+    const ExprPath *current_expr_path;
     struct IdentityKey *identity_keys[1024];
     size_t type_identity_count;
     struct NameObservation *name_head, *name_tail;
@@ -783,7 +789,9 @@ typedef struct MacroTrace {
     Macro *definition;
     const SExpr *input;
     SExpr *substitution;
-    size_t call_id, fresh_start, fresh_end;
+    size_t call_id, parent_call_id, parent_argument, fresh_start, fresh_end;
+    MacroCallPhase parent_phase;
+    const ExprPath *parent_path;
     struct MacroTrace *next;
 } MacroTrace;
 
@@ -1268,11 +1276,28 @@ static bool require(const Type *got, const Type *want, Span span, Error *e, cons
     return fail(e, NLISP_TYPE_ERROR, span, "%s: expected %s, got %s", where, b, a);
 }
 
-static Type *check_expr(Arena *a, const SExpr *x, TBind *env, Error *e);
+static ExprPath *expr_path_child(Arena *a, const ExprPath *parent, size_t index) {
+    if (!a->capture_trace || a->active_macro_call == 0U) return NULL;
+    ExprPath *path = (ExprPath *)aalloc(a, sizeof(*path));
+    path->parent = parent; path->index = index;
+    return path;
+}
+
+static ExprPath *expr_path_append2(Arena *a, const ExprPath *parent, size_t first, size_t second) {
+    return expr_path_child(a, expr_path_child(a, parent, first), second);
+}
+
+static ExprPath *expr_path_append3(Arena *a, const ExprPath *parent, size_t first, size_t second, size_t third) {
+    return expr_path_child(a, expr_path_append2(a, parent, first, second), third);
+}
+
+static Type *check_expr_at(Arena *a, const SExpr *x, const ExprPath *path, TBind *env, Error *e);
 
 static Type *check_macro_call(Arena *a, const SExpr *x, Macro *m, TBind *env, Error *e) {
-    size_t i, call_id = 0U, fresh_start, fresh_end;
-    Type *got;
+    size_t i, call_id = 0U, parent_call_id, parent_argument, fresh_start, fresh_end;
+    MacroCallPhase parent_phase;
+    const ExprPath *parent_path;
+    Type *got, *result = NULL;
     SExpr *expanded;
     if (x->count - 1U != m->arity) {
         (void)fail(e, NLISP_TYPE_ERROR, x->span, "macro '%s' expects %zu arguments", m->name, m->arity); return NULL;
@@ -1284,28 +1309,52 @@ static Type *check_macro_call(Arena *a, const SExpr *x, Macro *m, TBind *env, Er
         }
         a->expansions++; call_id = a->expansions;
     }
+    if (a->checking_templates) {
+        for (i = 0U; i < m->arity; i++) {
+            got = check_expr_at(a, x->items[i + 1U], NULL, env, e);
+            if (got == NULL || !require(got, m->inputs[i], x->items[i + 1U]->span, e, "macro input contract"))
+                return NULL;
+        }
+        return m->output;
+    }
+    parent_call_id = a->active_macro_call;
+    parent_phase = a->active_macro_phase;
+    parent_argument = a->active_macro_argument;
+    parent_path = parent_call_id == 0U ? NULL : a->current_expr_path;
+    a->active_macro_call = call_id;
+    a->active_macro_phase = MACRO_PHASE_ARGUMENT;
     for (i = 0U; i < m->arity; i++) {
-        got = check_expr(a, x->items[i + 1U], env, e);
+        a->active_macro_argument = i;
+        got = check_expr_at(a, x->items[i + 1U], NULL, env, e);
         if (got == NULL || !require(got, m->inputs[i], x->items[i + 1U]->span, e, "macro input contract"))
-            return NULL;
+            goto done;
     }
     /* A definition is checked against referenced macros' declared contracts.
        Actual calls must complete their expansion and are checked afterwards. */
-    if (a->checking_templates) return m->output;
     fresh_start = a->fresh_scope;
     expanded = copy_template(a, m, m->template_expr, x->items + 1U, NULL, e);
     fresh_end = a->fresh_scope;
-    if (expanded == NULL) return NULL;
-    got = check_expr(a, expanded, env, e);
-    if (got == NULL || !require(got, m->output, x->span, e, "macro output contract")) return NULL;
+    if (expanded == NULL) goto done;
+    a->active_macro_phase = MACRO_PHASE_OUTPUT;
+    got = check_expr_at(a, expanded, NULL, env, e);
+    if (got == NULL || !require(got, m->output, x->span, e, "macro output contract")) goto done;
     ((SExpr *)x)->expanded = expanded;
     if (a->capture_trace) {
         MacroTrace *trace = (MacroTrace *)aalloc(a, sizeof(*trace));
-        trace->definition = m; trace->input = x; trace->substitution = expanded; trace->call_id = call_id; trace->fresh_start = fresh_start; trace->fresh_end = fresh_end;
+        trace->definition = m; trace->input = x; trace->substitution = expanded;
+        trace->call_id = call_id; trace->parent_call_id = parent_call_id;
+        trace->parent_phase = parent_phase; trace->parent_argument = parent_argument;
+        trace->parent_path = parent_path;
+        trace->fresh_start = fresh_start; trace->fresh_end = fresh_end;
         if (a->trace_tail != NULL) a->trace_tail->next = trace; else a->trace_head = trace;
         a->trace_tail = trace; a->trace_count++;
     }
-    return got;
+    result = got;
+done:
+    a->active_macro_call = parent_call_id;
+    a->active_macro_phase = parent_phase;
+    a->active_macro_argument = parent_argument;
+    return result;
 }
 
 static bool prepare_macros(Arena *a, Macro *m, size_t index, TBind *env, Error *e) {
@@ -1326,7 +1375,7 @@ static bool prepare_macros(Arena *a, Macro *m, size_t index, TBind *env, Error *
     m->type_env = env;
     template_expr = copy_template(a, m, m->template_expr, holes, NULL, e);
     if (template_expr == NULL) return false;
-    got = check_expr(a, template_expr, local, e);
+    got = check_expr_at(a, template_expr, NULL, local, e);
     return got != NULL && require(got, m->output, m->template_expr->span, e, "macro definition output");
 }
 
@@ -1384,7 +1433,7 @@ static Type *check_type_app(Arena *a, const SExpr *x, TBind *env, Error *e) {
     if (x->count < 3U) {
         (void)fail(e, NLISP_PARSE_ERROR, x->span, "type-app requires a function and explicit types"); return NULL;
     }
-    scheme = check_expr(a, x->items[1], env, e);
+    scheme = check_expr_at(a, x->items[1], expr_path_child(a, a->current_expr_path, 1U), env, e);
     if (scheme == NULL) return NULL;
     if (scheme->kind != TY_FORALL || x->count - 2U != scheme->variable_count) {
         (void)fail(e, NLISP_TYPE_ERROR, x->span, "type-app requires a polymorphic function and matching type arity"); return NULL;
@@ -1401,9 +1450,10 @@ static Type *check_if(Arena *a, const SExpr *x, TBind *env, Error *e) {
     Type want = {.kind = TY_BOOL};
     Type *c, *yes, *no;
     if (x->count != 4U) { (void)fail(e, NLISP_PARSE_ERROR, x->span, "if requires three expressions"); return NULL; }
-    c = check_expr(a, x->items[1], env, e);
+    c = check_expr_at(a, x->items[1], expr_path_child(a, a->current_expr_path, 1U), env, e);
     if (c == NULL || !require(c, &want, x->items[1]->span, e, "if condition")) return NULL;
-    yes = check_expr(a, x->items[2], env, e); no = check_expr(a, x->items[3], env, e);
+    yes = check_expr_at(a, x->items[2], expr_path_child(a, a->current_expr_path, 2U), env, e);
+    no = check_expr_at(a, x->items[3], expr_path_child(a, a->current_expr_path, 3U), env, e);
     if (yes == NULL || no == NULL || !require(no, yes, x->items[3]->span, e, "if branches")) return NULL;
     return yes;
 }
@@ -1417,7 +1467,7 @@ static Type *check_lambda(Arena *a, const SExpr *x, TBind *env, Error *e) {
     ret = parse_type(a, x->items[2], e); if (ret == NULL) return NULL;
     types = (Type **)aalloc(a, n * sizeof(*types));
     for (i = 0U; i < n; i++) { local = tbind(a, local, ps[i].name, ps[i].type); types[i] = ps[i].type; }
-    body = check_expr(a, x->items[3], local, e);
+    body = check_expr_at(a, x->items[3], expr_path_child(a, a->current_expr_path, 3U), local, e);
     if (body == NULL || !require(body, ret, x->items[3]->span, e, "lambda return")) return NULL;
     return type_fun(a, types, n, ret);
 }
@@ -1447,17 +1497,18 @@ static Type *check_let(Arena *a, const SExpr *x, TBind *env, Error *e) {
         }
         names[i] = b->items[0]->items[0]->atom;
         types[i] = parse_type(a, b->items[0]->items[1], e);
-        got = check_expr(a, b->items[1], env, e);
+        got = check_expr_at(a, b->items[1], expr_path_append3(a, a->current_expr_path, 1U, i, 1U), env, e);
         if (types[i] == NULL || got == NULL || !require(got, types[i], b->span, e, "let binding")) return NULL;
     }
     for (i = 0U; i < bs->count; i++) local = tbind(a, local, names[i], types[i]);
-    return check_expr(a, x->items[2], local, e);
+    return check_expr_at(a, x->items[2], expr_path_child(a, a->current_expr_path, 2U), local, e);
 }
 
 static Type *check_match(Arena *a, const SExpr *x, TBind *env, Error *e) {
     Type *scrut, *t1, *t2; const SExpr *empty = NULL, *full = NULL; size_t i;
     if (x->count != 4U) { (void)fail(e, NLISP_PARSE_ERROR, x->span, "match requires two clauses"); return NULL; }
-    scrut = check_expr(a, x->items[1], env, e); if (scrut == NULL) return NULL;
+    scrut = check_expr_at(a, x->items[1], expr_path_child(a, a->current_expr_path, 1U), env, e);
+    if (scrut == NULL) return NULL;
     for (i = 2U; i < 4U; i++) {
         const SExpr *c = x->items[i], *p;
         if (c->kind != SX_LIST || c->count != 2U || c->items[0]->kind != SX_LIST) {
@@ -1485,21 +1536,25 @@ static Type *check_match(Arena *a, const SExpr *x, TBind *env, Error *e) {
             (void)fail(e, NLISP_PARSE_ERROR, pattern->span, "duplicate pattern binding identifier"); return NULL;
         }
     }
-    t1 = check_expr(a, empty->items[1], env, e);
+    t1 = check_expr_at(a, empty->items[1], expr_path_append2(a, a->current_expr_path,
+        empty == x->items[2] ? 2U : 3U, 1U), env, e);
     if (scrut->kind == TY_LIST) {
         TBind *local = tbind(a, env, full->items[0]->items[2]->atom, scrut);
         local = tbind(a, local, full->items[0]->items[1]->atom, scrut->elem);
-        t2 = check_expr(a, full->items[1], local, e);
+        t2 = check_expr_at(a, full->items[1], expr_path_append2(a, a->current_expr_path,
+            full == x->items[2] ? 2U : 3U, 1U), local, e);
     } else {
         TBind *local = tbind(a, env, full->items[0]->items[1]->atom, scrut->elem);
-        t2 = check_expr(a, full->items[1], local, e);
+        t2 = check_expr_at(a, full->items[1], expr_path_append2(a, a->current_expr_path,
+            full == x->items[2] ? 2U : 3U, 1U), local, e);
     }
     if (t1 == NULL || t2 == NULL || !require(t2, t1, x->span, e, "match clauses")) return NULL;
     return t1;
 }
 
 static Type *check_call(Arena *a, const SExpr *x, TBind *env, Error *e) {
-    Type *f = check_expr(a, x->items[0], env, e); size_t i;
+    Type *f = check_expr_at(a, x->items[0], expr_path_child(a, a->current_expr_path, 0U), env, e);
+    size_t i;
     Type *scheme = NULL;
     Type **sub = NULL;
     if (f == NULL) return NULL;
@@ -1513,7 +1568,8 @@ static Type *check_call(Arena *a, const SExpr *x, TBind *env, Error *e) {
         return NULL;
     }
     for (i = 0U; i < f->arity; i++) {
-        Type *got = check_expr(a, x->items[i + 1U], env, e);
+        Type *got = check_expr_at(a, x->items[i + 1U],
+            expr_path_child(a, a->current_expr_path, i + 1U), env, e);
         if (got == NULL) return NULL;
         if (scheme != NULL) {
             if (!match_type(f->params[i], got, scheme, sub)) {
@@ -1536,8 +1592,9 @@ static Type *check_call(Arena *a, const SExpr *x, TBind *env, Error *e) {
 
 static Type *check_expr_inner(Arena *a, const SExpr *x, TBind *env, Error *e);
 
-static Type *check_expr(Arena *a, const SExpr *x, TBind *env, Error *e) {
+static Type *check_expr_at(Arena *a, const SExpr *x, const ExprPath *path, TBind *env, Error *e) {
     Type *result;
+    const ExprPath *previous_path = a->current_expr_path;
     if (a->check_depth >= a->limits.max_expansion_depth || a->check_steps >= a->limits.max_check_steps) {
         (void)fail(e, NLISP_UNKNOWN, x->span, "Unknown: %s limit (%zu) exceeded",
                    a->check_depth >= a->limits.max_expansion_depth ? "expanded expression depth" : "type-check work",
@@ -1545,14 +1602,16 @@ static Type *check_expr(Arena *a, const SExpr *x, TBind *env, Error *e) {
         return NULL;
     }
     a->check_steps++; a->check_depth++;
+    a->current_expr_path = path;
     result = check_expr_inner(a, x, env, e);
+    a->current_expr_path = previous_path;
     a->check_depth--;
     return result;
 }
 
 static Type *check_expr_inner(Arena *a, const SExpr *x, TBind *env, Error *e) {
     double ignored_float;
-    if (x->expanded != NULL) return check_expr(a, x->expanded, env, e);
+    if (x->expanded != NULL) return check_expr_at(a, x->expanded, a->current_expr_path, env, e);
     if (x->kind == SX_ATOM) {
         Type *t;
         if (x->atom[0] == '"') return type_new(a, TY_STRING);
@@ -1601,7 +1660,10 @@ static Type *check_expr_inner(Arena *a, const SExpr *x, TBind *env, Error *e) {
     if (is_atom(x->items[0], "begin")) {
         Type *r = NULL; size_t i;
         if (x->count < 2U) { (void)fail(e, NLISP_PARSE_ERROR, x->span, "begin requires an expression"); return NULL; }
-        for (i = 1U; i < x->count; i++) { r = check_expr(a, x->items[i], env, e); if (r == NULL) return NULL; }
+        for (i = 1U; i < x->count; i++) {
+            r = check_expr_at(a, x->items[i], expr_path_child(a, a->current_expr_path, i), env, e);
+            if (r == NULL) return NULL;
+        }
         return r;
     }
     if (is_atom(x->items[0], "Nil") || is_atom(x->items[0], "None")) {
@@ -1613,15 +1675,17 @@ static Type *check_expr_inner(Arena *a, const SExpr *x, TBind *env, Error *e) {
     if (is_atom(x->items[0], "Some")) {
         Type *elem, *got, *r;
         if (x->count != 3U) { (void)fail(e, NLISP_PARSE_ERROR, x->span, "Some requires type and value"); return NULL; }
-        elem = parse_type(a, x->items[1], e); got = check_expr(a, x->items[2], env, e);
+        elem = parse_type(a, x->items[1], e);
+        got = check_expr_at(a, x->items[2], expr_path_child(a, a->current_expr_path, 2U), env, e);
         if (elem == NULL || got == NULL || !require(got, elem, x->span, e, "Some value")) return NULL;
         r = type_new(a, TY_OPTION); r->elem = elem; return r;
     }
     if (is_atom(x->items[0], "Cons")) {
         Type *elem, *head, *tail, *r;
         if (x->count != 4U) { (void)fail(e, NLISP_PARSE_ERROR, x->span, "Cons requires type, head, and tail"); return NULL; }
-        elem = parse_type(a, x->items[1], e); head = check_expr(a, x->items[2], env, e);
-        tail = check_expr(a, x->items[3], env, e);
+        elem = parse_type(a, x->items[1], e);
+        head = check_expr_at(a, x->items[2], expr_path_child(a, a->current_expr_path, 2U), env, e);
+        tail = check_expr_at(a, x->items[3], expr_path_child(a, a->current_expr_path, 3U), env, e);
         if (elem == NULL || head == NULL || tail == NULL || !require(head, elem, x->span, e, "Cons head")) return NULL;
         r = type_new(a, TY_LIST); r->elem = elem;
         if (!require(tail, r, x->span, e, "Cons tail")) return NULL;
@@ -1734,13 +1798,13 @@ static bool check_program(Arena *a, Program *p, Error *e) {
             a->type_variables = f->type->kind == TY_FORALL ? f->type->variables : NULL;
             a->type_variable_count = f->type->kind == TY_FORALL ? f->type->variable_count : 0U;
             for (j = 0U; j < f->arity; j++) local = tbind(a, local, f->params[j].name, f->params[j].type);
-            got = check_expr(a, f->body, local, e);
+            got = check_expr_at(a, f->body, NULL, local, e);
             a->type_variables = NULL; a->type_variable_count = 0U;
             if (got == NULL || !require(got, f->ret, f->body->span, e, "function return")) return false;
         } else {
             ValDef *v = &p->data[i].as.val; Type *got;
             if (tlookup(env, v->name) != NULL) return fail(e, NLISP_TYPE_ERROR, v->span, "duplicate name '%s'", v->name);
-            got = check_expr(a, v->init, env, e);
+            got = check_expr_at(a, v->init, NULL, env, e);
             if (got == NULL || !require(got, v->type, v->init->span, e, "definition")) return false;
             env = tbind(a, env, v->name, v->type);
         }
@@ -2167,6 +2231,14 @@ static void print_core_json_mode(FILE *out, const SExpr *x, bool expanded) {
 
 static void print_core_json(FILE *out, const SExpr *x) { print_core_json_mode(out, x, true); }
 
+static void print_expr_path_items(FILE *out, const ExprPath *path, bool *first) {
+    if (path == NULL) return;
+    print_expr_path_items(out, path->parent, first);
+    if (!*first) fputc(',', out);
+    *first = false;
+    (void)fprintf(out, "%zu", path->index);
+}
+
 static void print_raw_forms(FILE *out, SExpr **forms, size_t count) {
     size_t i;
     fputc('[', out);
@@ -2221,7 +2293,22 @@ static void print_process_evidence(FILE *out, Arena *a) {
     for (trace = a->trace_head; trace != NULL; trace = trace->next) {
         Macro *m = trace->definition;
         if (sequence != 0U) fputc(',', out);
-        (void)fprintf(out, "{\"sequence\":%zu,\"call_id\":%zu,\"macro\":", sequence++, trace->call_id);
+        (void)fprintf(out, "{\"sequence\":%zu,\"call_id\":%zu,\"parent_call_id\":%zu",
+                      sequence++, trace->call_id, trace->parent_call_id);
+        fputs(",\"parent_phase\":", out);
+        print_json_string(out, trace->parent_phase == MACRO_PHASE_ROOT ? "root" :
+            trace->parent_phase == MACRO_PHASE_ARGUMENT ? "argument" : "expanded_output");
+        fputs(",\"parent_argument\":", out);
+        if (trace->parent_phase == MACRO_PHASE_ARGUMENT)
+            (void)fprintf(out, "%zu", trace->parent_argument);
+        else fputs("null", out);
+        fputs(",\"parent_path\":[", out);
+        {
+            bool first = true;
+            print_expr_path_items(out, trace->parent_path, &first);
+        }
+        fputc(']', out);
+        fputs(",\"macro\":", out);
         print_json_string(out, m->name);
         (void)fprintf(out, ",\"definition_index\":%zu,\"arity\":%zu,\"line\":%zu,\"column\":%zu,\"rule\":",
                       m->declaration_index, m->arity, trace->input->span.line, trace->input->span.column);

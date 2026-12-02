@@ -2463,7 +2463,9 @@ def verify_contextual_global_initializer_safety():
             raise ValueError(f'contextual GlobalIR initializer proof is missing: {theorem}')
     if 'GlobalIR.ContextualGlobalArithmeticTerm globals assignment []' not in source:
         raise ValueError('contextual initializer rows no longer carry global-call term evidence')
-    if 'initializeValues_contextualGlobal_preserves_typed' not in source:
+    if not any(name in source for name in (
+            'initializeValues_contextualGlobal_preserves_typed',
+            'initializeValues_contextualGlobalRuntime_preserves_typed')):
         raise ValueError('contextual initializer store theorem does not use GlobalIR preservation')
 
 
