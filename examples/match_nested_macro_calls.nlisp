@@ -1,0 +1,29 @@
+; Exercise a nested match profile with a macro call in its scrutinee and
+; recursively nested literal macro calls in the constructor case bodies.
+(define-macro identity-list
+  (syntax-rules/typed
+    ((identity-list value)
+     ((value (Syntax (List Integer))))
+     (Syntax (List Integer))
+     value)))
+
+(define-macro identity-int
+  (syntax-rules/typed
+    ((identity-int value)
+     ((value (Syntax Integer)))
+     (Syntax Integer)
+     value)))
+
+(define (items (List Integer)) (Cons Integer 7 (Nil Integer)))
+
+(define-macro choose-nested-value
+  (syntax-rules/typed
+    ((choose-nested-value)
+     ()
+     (Syntax Integer)
+     (match (identity-list items)
+       ((Nil) (identity-int 0))
+       ((Cons head tail) (identity-int (identity-int head)))))))
+
+(defun main () Integer
+  (choose-nested-value))

@@ -1,0 +1,21 @@
+; Typed match rows return lambdas whose bodies contain literal macro calls.
+(define-macro identity-int
+  (syntax-rules/typed
+    ((identity-int value)
+     ((value (Syntax Integer)))
+     (Syntax Integer)
+     value)))
+
+(define-macro choose-function
+  (syntax-rules/typed
+    ((choose-function)
+     ()
+     (Syntax (Function (Integer) Integer))
+     (match (Cons Integer 7 (Nil Integer))
+       ((Nil)
+        (lambda ((n Integer)) Integer (identity-int n)))
+       ((Cons head tail)
+        (lambda ((n Integer)) Integer (identity-int head)))))))
+
+(defun main () Integer
+  ((choose-function) 41))

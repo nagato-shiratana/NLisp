@@ -1,0 +1,23 @@
+; Typed match rows exercise recursive let copying and literal macro calls.
+(define-macro identity-int
+  (syntax-rules/typed
+    ((identity-int value)
+     ((value (Syntax Integer)))
+     (Syntax Integer)
+     value)))
+
+(define-macro choose-constant
+  (syntax-rules/typed
+    ((choose-constant)
+     ()
+     (Syntax Integer)
+     (match (Cons Integer 7 (Nil Integer))
+       ((Nil)
+        (let (((value Integer) (identity-int 0)))
+          (identity-int value)))
+       ((Cons head tail)
+        (let (((value Integer) (identity-int head)))
+          (identity-int value)))))))
+
+(defun main () Integer
+  (choose-constant))

@@ -870,6 +870,45 @@ theorem copyWithMacros_short_list_uses_copyMany
           · simp [operations, known]
       | cons second rest => simp at short
 
+/-- When a macro-named head is captured as a hole and is not one of the
+dedicated special forms, every list arity follows the ordinary `copyMany`
+branch. This is the long-list counterpart of
+`copyWithMacros_short_list_uses_copyMany`. -/
+theorem copyWithMacros_macroHole_nonSpecial_uses_copyMany
+    (macros : List String) (fuel origin : Nat) (holes : Holes) (renames : Renames)
+    (fresh : Nat) (head : Atom) (arguments : List Tree) (replacement : Tree)
+    (headHole : lookup head.name holes = some replacement)
+    (notMatch : head.name ≠ "match") (notLet : head.name ≠ "let")
+    (notLambda : head.name ≠ "lambda") :
+    (operations macros (fuel + 1)).copy origin holes renames fresh
+      (.list (.atom head :: arguments)) = (do
+        let (copies, final) ← (operations macros fuel).copyMany origin holes renames fresh
+          (.atom head :: arguments)
+        pure (.list copies, final)) := by
+  have matchFalse : named (.atom head) "match" = false := by
+    simp [named, notMatch]
+  have letFalse : named (.atom head) "let" = false := by
+    simp [named, notLet]
+  have lambdaFalse : named (.atom head) "lambda" = false := by
+    simp [named, notLambda]
+  cases arguments with
+  | nil => simp [operations, headHole, matchFalse, letFalse, lambdaFalse]
+  | cons first tail =>
+      cases tail with
+      | nil => simp [operations, headHole, matchFalse, letFalse, lambdaFalse]
+      | cons second tail =>
+          cases tail with
+          | nil =>
+              cases first <;>
+                simp [operations, headHole, matchFalse, letFalse, lambdaFalse]
+          | cons third tail =>
+              cases tail with
+              | nil =>
+                  cases first <;>
+                    simp [operations, headHole, matchFalse, letFalse, lambdaFalse]
+              | cons fourth rest =>
+                  simp [operations, headHole, matchFalse, letFalse, lambdaFalse]
+
 /-- A three-element list headed by literal `lambda` is not a lambda copy: the
 dedicated lambda branch requires three arguments after the head. It therefore
 falls through the let/match shape check to ordinary `copyMany`. -/

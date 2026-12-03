@@ -574,7 +574,17 @@ mutual
               match readType argument with
               | some elementType => some ⟨.option elementType, .none⟩
               | none => none
-            else none
+            else
+              match lookupTyped head.name environment,
+                  readTypedOutput environment argument with
+              | some ⟨.fn argumentType resultType, functionExpr⟩,
+                  some ⟨actualArgumentType, argumentExpr⟩ =>
+                  if equal : actualArgumentType = argumentType then
+                    by
+                      subst actualArgumentType
+                      exact some ⟨resultType, .app functionExpr argumentExpr⟩
+                  else none
+              | _, _ => none
     | tree => readTyped environment tree
   termination_by tree => sizeOf tree
   decreasing_by all_goals simp_wf <;> omega
@@ -6881,8 +6891,9 @@ mutual
       (macros : List String) (holes : Holes) (tree : Tree) :
       Option (Σ' advance,
         CMacroCopy.CounterAdvancingInitializerAt macros holes tree advance) :=
-    match deriveRecursiveMacroCopyProfileInitializerCounterEvidenceDeepWithLambda
-        macros holes tree with
+    match (deriveRecursiveMacroCopyProfileInitializerCounterEvidence macros holes tree).orElse
+        (fun _ => deriveRecursiveMacroCopyProfileInitializerCounterEvidenceDeepWithLambda
+          macros holes tree) with
     | some evidence => some evidence
     | none =>
         match tree with
@@ -7299,6 +7310,34 @@ mutual
                         some ⟨advance, lambdaTwoArgumentCounterEvidence macros holes head other
                           advance lambdaForm (by exact macroCall) twoArguments childrenProfile⟩
                   else none
+            else if macroHoleHead : macros.contains head.name = true ∧
+                (lookup head.name holes).isSome = true ∧
+                head.name ≠ "match" ∧ head.name ≠ "let" ∧ head.name ≠ "lambda" then
+              match deriveRecursiveMacroCopyProfileTreesDeepWithMacroCalls macros holes
+                  arguments with
+              | none => none
+              | some ⟨advance, childrenProfile⟩ =>
+                  some ⟨advance, by
+                    have itemsProfile : CMacroCopy.CounterAdvancingTreesAt macros holes
+                        (.atom head :: arguments) advance := by
+                      have addZero : 0 + advance = advance := by omega
+                      rw [← addZero]
+                      exact .cons (.atom head) arguments 0 advance
+                        (RecursiveMacroCopySource.counterAdvancing_zero macros holes
+                          (.atom head) (.atom head)) childrenProfile
+                    exact copyManyBasedListCounterEvidence macros holes
+                      (.atom head :: arguments) advance (by
+                      intro fuel origin renames fresh
+                      obtain ⟨_known, holeSome, notMatch, notLet, notLambda⟩ := macroHoleHead
+                      have lookupWitness :
+                          ∃ replacement, lookup head.name holes = some replacement := by
+                        cases lookupResult : lookup head.name holes with
+                        | none => simp [lookupResult] at holeSome
+                        | some value => exact ⟨value, rfl⟩
+                      obtain ⟨replacement, headHole⟩ := lookupWitness
+                      exact copyWithMacros_macroHole_nonSpecial_uses_copyMany macros fuel origin
+                        holes renames fresh head arguments replacement headHole notMatch notLet
+                        notLambda) itemsProfile⟩
             else if headSafe : CMacroCopy.counterNeutralListHead macros
                 (.atom head :: arguments) = true then
               match deriveRecursiveMacroCopyProfileTreesDeepWithMacroCalls macros holes
@@ -7403,6 +7442,8 @@ mutual
 
 end
 
+
+
 theorem deriveRecursiveMacroCopyProfileCaseSourcesDeepWithMacroCalls_correct
     (macros : List String) (holes : Holes) (cases : List Tree)
     (accepted : (deriveRecursiveMacroCopyProfileCaseSourcesDeepWithMacroCalls
@@ -7413,6 +7454,220 @@ theorem deriveRecursiveMacroCopyProfileCaseSourcesDeepWithMacroCalls_correct
       macros holes cases with
   | none => simp [derived] at accepted
   | some sources => exact ⟨sources⟩
+
+theorem deriveDeepCaseProfiles_singleDefault_ofBodyProfile
+    (macros : List String) (holes : Holes) (body : Tree)
+    (bodyAccepted : (deriveRecursiveMacroCopyProfileInitializerCounterEvidenceDeepWithMacroCalls
+      macros holes body).isSome = true) :
+    (deriveRecursiveMacroCopyProfileCaseSourcesDeepWithMacroCalls macros holes
+      [.list [.list [], body]]).isSome = true := by
+  cases bodyResult : deriveRecursiveMacroCopyProfileInitializerCounterEvidenceDeepWithMacroCalls
+      macros holes body with
+  | none => simp [bodyResult] at bodyAccepted
+  | some bodyProfile =>
+      simp [deriveRecursiveMacroCopyProfileCaseSourcesDeepWithMacroCalls, bodyResult]
+
+theorem deriveDeepCaseProfiles_singlePattern_ofBodyProfile
+    (macros : List String) (holes : Holes) (constructor : Tree)
+    (parameters : List Tree) (body : Tree)
+    (bodyAccepted : (deriveRecursiveMacroCopyProfileInitializerCounterEvidenceDeepWithMacroCalls
+      macros holes body).isSome = true) :
+    (deriveRecursiveMacroCopyProfileCaseSourcesDeepWithMacroCalls macros holes
+      [.list [.list (constructor :: parameters), body]]).isSome = true := by
+  cases bodyResult : deriveRecursiveMacroCopyProfileInitializerCounterEvidenceDeepWithMacroCalls
+      macros holes body with
+  | none => simp [bodyResult] at bodyAccepted
+  | some bodyProfile =>
+      simp [deriveRecursiveMacroCopyProfileCaseSourcesDeepWithMacroCalls, bodyResult]
+
+theorem patternNames_atomList (parameters : List Atom) :
+    patternNames (parameters.map Tree.atom) = some (parameters.map Atom.name) := by
+  induction parameters with
+  | nil => rfl
+  | cons atom tail ih => simp [patternNames, ih]
+
+theorem deriveDeepDefaultCaseRows_ofBodyProfiles
+    (macros : List String) (holes : Holes) (bodies : List Tree)
+    (bodyAccepted : ∀ body, body ∈ bodies →
+      (deriveRecursiveMacroCopyProfileInitializerCounterEvidenceDeepWithMacroCalls
+        macros holes body).isSome = true) :
+    (deriveRecursiveMacroCopyProfileCaseSourcesDeepWithMacroCalls macros holes
+      (bodies.map (fun body => Tree.list [Tree.list [], body]))).isSome = true := by
+  induction bodies with
+  | nil => simp [deriveRecursiveMacroCopyProfileCaseSourcesDeepWithMacroCalls]
+  | cons body tail ih =>
+      have bodyOk := bodyAccepted body (by simp)
+      have tailOk : ∀ item, item ∈ tail →
+          (deriveRecursiveMacroCopyProfileInitializerCounterEvidenceDeepWithMacroCalls
+            macros holes item).isSome = true := by
+        intro item member
+        exact bodyAccepted item (by simp [member])
+      have tailAccepted := ih tailOk
+      cases bodyResult : deriveRecursiveMacroCopyProfileInitializerCounterEvidenceDeepWithMacroCalls
+          macros holes body with
+      | none => simp [bodyResult] at bodyOk
+      | some bodyProfile =>
+          cases tailResult : deriveRecursiveMacroCopyProfileCaseSourcesDeepWithMacroCalls
+              macros holes (tail.map (fun item => Tree.list [Tree.list [], item])) with
+          | none => simp [tailResult] at tailAccepted
+          | some tailProfile =>
+              simp [deriveRecursiveMacroCopyProfileCaseSourcesDeepWithMacroCalls,
+                bodyResult, tailResult]
+
+/-- A successful `copyMany` traversal generates deep tree-list profile
+    acceptance from the corresponding per-element copy/profile implication.
+    The copier's successor-fuel decomposition keeps the recursive tail's
+    fresh counter explicit. -/
+theorem copyManyWithMacros_deepProfiles_ofElementCopyProfiles
+    (macros : List String) (holes : Holes)
+    (elementProfiles : ∀ (fuel origin : Nat) (renames : Renames) (fresh : Nat)
+      (tree copied : Tree) (final : Nat),
+      copyWithMacros macros fuel origin holes renames fresh tree = some (copied, final) →
+      (deriveRecursiveMacroCopyProfileInitializerCounterEvidenceDeepWithMacroCalls
+        macros holes tree).isSome = true)
+    (fuel origin : Nat) (renames : Renames) (fresh : Nat)
+    (trees copied : List Tree) (final : Nat)
+    (accepted : copyManyWithMacros macros fuel origin holes renames fresh trees =
+      some (copied, final)) :
+    (deriveRecursiveMacroCopyProfileTreesDeepWithMacroCalls macros holes trees).isSome = true := by
+  induction fuel generalizing trees renames fresh copied final with
+  | zero =>
+      cases trees with
+      | nil => rfl
+      | cons head tail => simp [copyManyWithMacros, operations] at accepted
+  | succ childFuel ih =>
+      cases trees with
+      | nil => rfl
+      | cons head tail =>
+          obtain ⟨copiedHead, copiedTail, middle, headCopy, tailCopy, _shape⟩ :=
+            copyManyWithMacros_cons_parts_succ macros childFuel origin holes renames fresh
+              head tail copied final accepted
+          have headAccepted := elementProfiles childFuel origin renames fresh head copiedHead
+            middle (by simpa [copyWithMacros] using headCopy)
+          have tailAccepted := ih renames middle tail copiedTail final tailCopy
+          cases headDerived : deriveRecursiveMacroCopyProfileInitializerCounterEvidenceDeepWithMacroCalls
+              macros holes head with
+          | none => simp [headDerived] at headAccepted
+          | some headProfile =>
+              cases tailDerived : deriveRecursiveMacroCopyProfileTreesDeepWithMacroCalls
+                  macros holes tail with
+              | none => simp [tailDerived] at tailAccepted
+              | some tailProfile =>
+                  simp [deriveRecursiveMacroCopyProfileTreesDeepWithMacroCalls,
+                    headDerived, tailDerived]
+
+/-- Successful `copyCases` runs generate deep case-profile acceptance from a
+    successful-copy-to-profile implication for each body. Pattern binders are
+    read from the copier's own `CaseRows` certificate, and the recursive tail
+    uses the exact fresh counter returned by the body copy. -/
+theorem copyCasesWithMacros_deepProfiles_ofBodyCopyProfiles
+    (macros : List String) (holes : Holes)
+    (bodyProfiles : ∀ (fuel origin : Nat) (renames : Renames) (fresh : Nat)
+      (body copiedBody : Tree) (afterBody : Nat),
+      copyWithMacros macros fuel origin holes renames fresh body =
+        some (copiedBody, afterBody) →
+      (deriveRecursiveMacroCopyProfileInitializerCounterEvidenceDeepWithMacroCalls
+        macros holes body).isSome = true)
+    (fuel origin : Nat) (renames : Renames) (fresh : Nat)
+    (cases copiedCases : List Tree) (final : Nat)
+    (accepted : copyCasesWithMacros macros fuel origin holes renames fresh cases =
+      some (copiedCases, final)) :
+    (deriveRecursiveMacroCopyProfileCaseSourcesDeepWithMacroCalls
+      macros holes cases).isSome = true := by
+  have rows := copyCasesWithMacros_success_caseRows macros fuel origin holes renames
+    fresh cases copiedCases final accepted
+  induction rows generalizing fuel origin renames fresh copiedCases final with
+  | nil => rfl
+  | default body tail tailRows ih =>
+      cases fuel with
+      | zero => simp [copyCasesWithMacros, operations] at accepted
+      | succ childFuel =>
+          obtain ⟨copiedBody, afterBody, copiedTail, bodyCopy, tailCopy, _shape⟩ :=
+            copyCasesWithMacros_default_parts macros childFuel origin fresh final holes
+              renames body tail copiedCases accepted
+          have bodyAccepted := bodyProfiles childFuel origin renames fresh body copiedBody
+            afterBody (by simpa [copyWithMacros] using bodyCopy)
+          have tailAccepted := ih childFuel origin renames afterBody copiedTail final tailCopy
+          cases bodyDerived : deriveRecursiveMacroCopyProfileInitializerCounterEvidenceDeepWithMacroCalls
+              macros holes body with
+          | none => simp [bodyDerived] at bodyAccepted
+          | some bodyProfile =>
+              cases tailDerived : deriveRecursiveMacroCopyProfileCaseSourcesDeepWithMacroCalls
+                  macros holes tail with
+              | none => simp [tailDerived] at tailAccepted
+              | some tailProfile =>
+                  simp [deriveRecursiveMacroCopyProfileCaseSourcesDeepWithMacroCalls,
+                    bodyDerived, tailDerived]
+  | pattern constructor parameters body tail names namesMatch distinct tailRows ih =>
+      cases fuel with
+      | zero => simp [copyCasesWithMacros, operations] at accepted
+      | succ childFuel =>
+          obtain ⟨copiedParameters, localNames, afterPattern, copiedBody, afterBody,
+            copiedTail, _patternCopy, bodyCopy, tailCopy, _shape⟩ :=
+            copyCasesWithMacros_pattern_parts macros childFuel origin fresh final holes
+              renames constructor parameters body tail copiedCases names namesMatch distinct
+              accepted
+          have bodyAccepted := bodyProfiles childFuel origin localNames afterPattern body
+            copiedBody afterBody (by simpa [copyWithMacros] using bodyCopy)
+          have tailAccepted := ih childFuel origin renames afterBody copiedTail final tailCopy
+          cases bodyDerived : deriveRecursiveMacroCopyProfileInitializerCounterEvidenceDeepWithMacroCalls
+              macros holes body with
+          | none => simp [bodyDerived] at bodyAccepted
+          | some bodyProfile =>
+              cases tailDerived : deriveRecursiveMacroCopyProfileCaseSourcesDeepWithMacroCalls
+                  macros holes tail with
+              | none => simp [tailDerived] at tailAccepted
+              | some tailProfile =>
+                  simp [deriveRecursiveMacroCopyProfileCaseSourcesDeepWithMacroCalls,
+                    bodyDerived, tailDerived]
+
+/-- Successful binding copies generate deep binding-profile acceptance from
+    a successful-copy-to-profile implication for each initializer. The
+    `BindingRows` premise comes from the let dispatch's successful name scan;
+    binder allocation and the sequential tail counter are preserved by the
+    copier decomposition. -/
+theorem copyBindingsWithMacros_deepProfiles_ofValueCopyProfiles
+    (macros : List String) (holes : Holes)
+    (valueProfiles : ∀ (fuel origin : Nat) (outside names : Renames) (fresh : Nat)
+      (value copiedValue : Tree) (afterValue : Nat),
+      copyWithMacros macros fuel origin holes outside fresh value =
+        some (copiedValue, afterValue) →
+      (deriveRecursiveMacroCopyProfileInitializerCounterEvidenceDeepWithMacroCalls
+        macros holes value).isSome = true)
+    (fuel origin : Nat) (outside names : Renames) (fresh : Nat)
+    (bindings copiedBindings : List Tree) (finalNames : Renames) (final : Nat)
+    (rows : BindingRows bindings)
+    (accepted : copyBindingsWithMacros macros fuel origin holes outside names fresh bindings =
+      some (copiedBindings, finalNames, final)) :
+    (deriveRecursiveMacroCopyProfileBindingSourcesDeepWithMacroCalls
+      macros holes bindings).isSome = true := by
+  induction rows generalizing fuel origin outside names fresh copiedBindings finalNames final with
+  | nil =>
+      cases fuel with
+      | zero => simp [copyBindingsWithMacros, operations] at accepted
+      | succ childFuel => simp [deriveRecursiveMacroCopyProfileBindingSourcesDeepWithMacroCalls]
+  | cons name typ value tail tailRows ih =>
+      cases fuel with
+      | zero => simp [copyBindingsWithMacros, operations] at accepted
+      | succ childFuel =>
+          obtain ⟨copiedName, names', next, copiedValue, afterValue, copiedTail,
+            finalNames', _binderCopy, valueCopy, tailCopy, _shape⟩ :=
+            copyBindingsWithMacros_cons_parts macros childFuel origin holes outside names
+              finalNames fresh final name typ value tail copiedBindings accepted
+          have valueAccepted := valueProfiles childFuel origin outside names' next value copiedValue
+            afterValue (by simpa [copyWithMacros] using valueCopy)
+          have tailAccepted := ih childFuel origin outside names' afterValue copiedTail
+            finalNames' final tailCopy
+          cases valueDerived : deriveRecursiveMacroCopyProfileInitializerCounterEvidenceDeepWithMacroCalls
+              macros holes value with
+          | none => simp [valueDerived] at valueAccepted
+          | some valueProfile =>
+              cases tailDerived : deriveRecursiveMacroCopyProfileBindingSourcesDeepWithMacroCalls
+                  macros holes tail with
+              | none => simp [tailDerived] at tailAccepted
+              | some tailProfile =>
+                  simp [deriveRecursiveMacroCopyProfileBindingSourcesDeepWithMacroCalls,
+                    valueDerived, tailDerived]
 
 theorem deriveRecursiveMacroCopyProfileInitializerCounterEvidenceDeepWithMacroCalls_correct
     (macros : List String) (holes : Holes) (tree : Tree)
@@ -7438,6 +7693,1174 @@ theorem deriveRecursiveMacroCopyProfileInitializerCounterEvidenceDeepWithMacroCa
     (deriveRecursiveMacroCopyProfileInitializerCounterEvidenceDeepWithMacroCalls
       macros holes (.atom atom)).map PSigma.fst = some 0 := by
   rfl
+
+/-- A macro-shaped list whose head is also a captured hole follows the C
+    copier's ordinary one-element `copyMany` path and is accepted by the deep
+    profile classifier. -/
+theorem deriveDeepProfile_accepts_short_macroHoleHead_regression :
+    (deriveRecursiveMacroCopyProfileInitializerCounterEvidenceDeepWithMacroCalls
+      ["m"] [("m", .atom ⟨"captured", none, 0⟩)]
+      (.list [.atom ⟨"m", none, 0⟩, .atom ⟨"x", none, 0⟩])).isSome = true := by
+  rfl
+
+theorem copyWithMacros_short_macroHole_success_hasDeepProfile
+    (origin fresh : Nat) :
+    ∃ copied,
+      copyWithMacros ["m"] 4 origin [("m", .atom ⟨"captured", none, 0⟩)] [] fresh
+        (.list [.atom ⟨"m", none, 0⟩, .atom ⟨"x", none, 0⟩]) =
+          some (copied, fresh) ∧
+      (deriveRecursiveMacroCopyProfileInitializerCounterEvidenceDeepWithMacroCalls
+        ["m"] [("m", .atom ⟨"captured", none, 0⟩)]
+        (.list [.atom ⟨"m", none, 0⟩, .atom ⟨"x", none, 0⟩])).isSome = true := by
+  refine ⟨.list [.atom ⟨"captured", none, 0⟩,
+      .atom ⟨"x", some origin, 0⟩], ?_, deriveDeepProfile_accepts_short_macroHoleHead_regression⟩
+  rfl
+
+theorem copyWithMacros_long_macroHole_success_hasDeepProfile
+    (origin fresh : Nat) :
+    ∃ copied,
+      copyWithMacros ["m"] 5 origin [("m", .atom ⟨"captured", none, 0⟩)] [] fresh
+        (.list [.atom ⟨"m", none, 0⟩, .atom ⟨"x", none, 0⟩,
+          .atom ⟨"y", none, 0⟩]) = some (copied, fresh) ∧
+      (deriveRecursiveMacroCopyProfileInitializerCounterEvidenceDeepWithMacroCalls
+        ["m"] [("m", .atom ⟨"captured", none, 0⟩)]
+        (.list [.atom ⟨"m", none, 0⟩, .atom ⟨"x", none, 0⟩,
+          .atom ⟨"y", none, 0⟩])).isSome = true := by
+  refine ⟨.list [.atom ⟨"captured", none, 0⟩, .atom ⟨"x", some origin, 0⟩,
+      .atom ⟨"y", some origin, 0⟩], ?_, ?_⟩
+  · rfl
+  · rfl
+
+/-- A literal macro call with an atomic argument has a successful copy and is
+    accepted by the deep classifier. This locks the non-hole macro dispatch
+    alongside the separate captured-head regressions above. -/
+theorem copyWithMacros_literalMacroCall_atom_success_hasDeepProfile
+    (origin fresh : Nat) :
+    copyWithMacros ["m"] 3 origin [] [] fresh
+      (.list [.atom ⟨"m", none, 0⟩, .atom ⟨"x", none, 0⟩]) =
+        some (.list [.atom ⟨"m", some origin, 0⟩,
+          .atom ⟨"x", some origin, 0⟩], fresh) ∧
+    (deriveRecursiveMacroCopyProfileInitializerCounterEvidenceDeepWithMacroCalls
+      ["m"] [] (.list [.atom ⟨"m", none, 0⟩, .atom ⟨"x", none, 0⟩])).isSome = true := by
+  constructor
+  · simp [copyWithMacros, operations, lookup]
+  · rfl
+
+/-- For the literal one-atom macro-call shape, successful copying at any
+    symbolic fuel directly implies deep classifier acceptance. No profile
+    source or copied output is supplied to the classifier. -/
+theorem copyWithMacros_literalMacroCall_atom_success_implies_deepProfile
+    (fuel origin fresh final : Nat) (copied : Tree)
+    (accepted : copyWithMacros ["m"] fuel origin [] [] fresh
+      (.list [.atom ⟨"m", none, 0⟩, .atom ⟨"x", none, 0⟩]) = some (copied, final)) :
+    (deriveRecursiveMacroCopyProfileInitializerCounterEvidenceDeepWithMacroCalls
+      ["m"] [] (.list [.atom ⟨"m", none, 0⟩, .atom ⟨"x", none, 0⟩])).isSome = true := by
+  rfl
+
+/-- Any initializer accepted by the structural profile source classifier is
+    also accepted by the deepest counter-profile classifier. The deep
+    classifier tries the source-derived profile first; this lemma exposes that
+    implication across its well-founded mutual-recursion wrapper. -/
+theorem deriveRecursiveMacroCopyProfileInitializerCounterEvidenceDeepWithMacroCalls_accepts_ofSource
+    (macros : List String) (holes : Holes) (tree : Tree) (advance : Nat)
+    (source : RecursiveMacroCopyProfileSource macros holes tree advance) :
+    (deriveRecursiveMacroCopyProfileInitializerCounterEvidenceDeepWithMacroCalls
+      macros holes tree).isSome = true := by
+  have base := deriveRecursiveMacroCopyProfileInitializerCounterEvidence_accepts_ofSource
+    macros holes tree advance source
+  cases result : deriveRecursiveMacroCopyProfileInitializerCounterEvidence macros holes tree with
+  | none => simp [result] at base
+  | some evidence =>
+      delta deriveRecursiveMacroCopyProfileInitializerCounterEvidenceDeepWithMacroCalls
+      rw [deriveRecursiveMacroCopyProfileInitializerCounterEvidenceDeepWithMacroCalls._mutual.eq_1]
+      rw [WellFounded.fix_eq]
+      simp only [PSum.casesOn]
+      rw [result]
+      rfl
+
+/-- Literal macro calls with any number of atomic arguments are accepted by
+    the deep profile classifier. The successful-copy premise is retained so
+    this can be used directly as a copy-to-profile callback; the structural
+    source proof shows that argument arity does not require caller evidence. -/
+theorem copyWithMacros_literalMacroCall_namedAtomArgs_success_implies_deepProfile
+    (macros : List String) (holes : Holes) (macroHead : Atom)
+    (known : macros.contains macroHead.name = true)
+    (headNotHole : (lookup macroHead.name holes).isNone = true)
+    (fuel origin fresh final : Nat) (atoms : List Atom) (copied : Tree)
+    (accepted : copyWithMacros macros fuel origin holes [] fresh
+      (.list (.atom macroHead :: atoms.map Tree.atom)) = some (copied, final)) :
+    (deriveRecursiveMacroCopyProfileInitializerCounterEvidenceDeepWithMacroCalls
+      macros holes (.list (.atom macroHead :: atoms.map Tree.atom))).isSome = true := by
+  have atomSources : ∀ (atoms : List Atom),
+      RecursiveMacroCopyProfileSources macros holes (atoms.map Tree.atom) 0 := by
+    intro atoms
+    induction atoms with
+    | nil => exact .nil
+    | cons atom tail ih =>
+        exact .cons (.atom atom) (tail.map Tree.atom) 0 0 (.atom atom) ih
+  have source : RecursiveMacroCopyProfileSource macros holes
+      (.list (.atom macroHead :: atoms.map Tree.atom)) 0 := by
+    exact .macroCall macroHead (atoms.map Tree.atom) 0 known headNotHole
+      (atomSources atoms)
+  exact deriveRecursiveMacroCopyProfileInitializerCounterEvidenceDeepWithMacroCalls_accepts_ofSource
+    macros holes (.list (.atom macroHead :: atoms.map Tree.atom)) 0 source
+
+theorem copyWithMacros_literalMacroCall_namedAtomArgs_underRenames_success_implies_deepProfile
+    (macros : List String) (holes : Holes) (macroHead : Atom)
+    (known : macros.contains macroHead.name = true)
+    (headNotHole : (lookup macroHead.name holes).isNone = true)
+    (fuel origin fresh final : Nat) (renames : Renames) (atoms : List Atom) (copied : Tree)
+    (accepted : copyWithMacros macros fuel origin holes renames fresh
+      (.list (.atom macroHead :: atoms.map Tree.atom)) = some (copied, final)) :
+    (deriveRecursiveMacroCopyProfileInitializerCounterEvidenceDeepWithMacroCalls
+      macros holes (.list (.atom macroHead :: atoms.map Tree.atom))).isSome = true := by
+  have atomSources : ∀ (atoms : List Atom),
+      RecursiveMacroCopyProfileSources macros holes (atoms.map Tree.atom) 0 := by
+    intro atoms
+    induction atoms with
+    | nil => exact .nil
+    | cons atom tail ih => exact .cons (.atom atom) (tail.map Tree.atom) 0 0 (.atom atom) ih
+  exact deriveRecursiveMacroCopyProfileInitializerCounterEvidenceDeepWithMacroCalls_accepts_ofSource
+    macros holes (.list (.atom macroHead :: atoms.map Tree.atom)) 0
+    (.macroCall macroHead (atoms.map Tree.atom) 0 known headNotHole (atomSources atoms))
+
+/- A syntactic grammar for recursively nested counter-neutral trees and
+   literal macro calls. Unlike the profile source it records no advances or
+   copier evidence; it only states which dispatch shapes occur in the syntax. -/
+mutual
+  inductive CounterNeutralMacroTree (macros : List String) (holes : Holes) :
+      Tree → Type where
+    | atom (value : Atom) : CounterNeutralMacroTree macros holes (.atom value)
+    | neutralList (items : List Tree)
+        (headSafe : CMacroCopy.counterNeutralListHead macros items = true)
+        (children : CounterNeutralMacroTrees macros holes items) :
+        CounterNeutralMacroTree macros holes (.list items)
+    | macroCall (head : Atom) (arguments : List Tree)
+        (known : macros.contains head.name = true)
+        (headNotHole : (lookup head.name holes).isNone = true)
+        (children : CounterNeutralMacroTrees macros holes arguments) :
+        CounterNeutralMacroTree macros holes (.list (.atom head :: arguments))
+
+  inductive CounterNeutralMacroTrees (macros : List String) (holes : Holes) :
+      List Tree → Type where
+    | nil : CounterNeutralMacroTrees macros holes []
+    | cons (head : Tree) (tail : List Tree)
+        (headSafe : CounterNeutralMacroTree macros holes head)
+        (tailSafe : CounterNeutralMacroTrees macros holes tail) :
+        CounterNeutralMacroTrees macros holes (head :: tail)
+end
+
+mutual
+  def CounterNeutralMacroTree.toProfileSource
+      (macros : List String) (holes : Holes) (tree : Tree)
+      (safe : CounterNeutralMacroTree macros holes tree) :
+      RecursiveMacroCopyProfileSource macros holes tree 0 := by
+    cases safe with
+    | atom value => exact .atom value
+    | neutralList items headSafe children =>
+        exact .neutralList items 0 headSafe
+          (CounterNeutralMacroTrees.toProfileSources macros holes items children)
+    | macroCall head arguments known headNotHole children =>
+        exact .macroCall head arguments 0 known headNotHole
+          (CounterNeutralMacroTrees.toProfileSources macros holes arguments children)
+
+  def CounterNeutralMacroTrees.toProfileSources
+      (macros : List String) (holes : Holes) (trees : List Tree)
+      (safe : CounterNeutralMacroTrees macros holes trees) :
+      RecursiveMacroCopyProfileSources macros holes trees 0 := by
+    cases safe with
+    | nil => exact .nil
+    | cons head tail headSafe tailSafe =>
+        exact .cons head tail 0 0
+          (CounterNeutralMacroTree.toProfileSource macros holes head headSafe)
+          (CounterNeutralMacroTrees.toProfileSources macros holes tail tailSafe)
+end
+
+/-- A literal macro call with recursively nested neutral syntax in each
+    argument is accepted without a caller-supplied profile source. The syntax
+    grammar is recursively checked, then translated into the existing profile
+    source and deep classifier. -/
+theorem deriveDeepProfile_literalMacroCall_recursiveNeutralArguments
+    (macros : List String) (holes : Holes) (macroHead : Atom) (arguments : List Tree)
+    (known : macros.contains macroHead.name = true)
+    (headNotHole : (lookup macroHead.name holes).isNone = true)
+    (argumentsSafe : CounterNeutralMacroTrees macros holes arguments) :
+    (deriveRecursiveMacroCopyProfileInitializerCounterEvidenceDeepWithMacroCalls
+      macros holes (.list (.atom macroHead :: arguments))).isSome = true := by
+  exact deriveRecursiveMacroCopyProfileInitializerCounterEvidenceDeepWithMacroCalls_accepts_ofSource
+    macros holes (.list (.atom macroHead :: arguments)) 0
+    (.macroCall macroHead arguments 0 known headNotHole
+      (CounterNeutralMacroTrees.toProfileSources macros holes arguments argumentsSafe))
+
+/-- Successful copying of two constructor-pattern rows whose bodies are
+    literal macro calls over atoms derives the case-profile acceptance. The
+    first row has no pattern binders; the second row's binder names and
+    distinctness are recovered from the successful case scan itself. -/
+theorem copyCasesWithMacros_twoPatternLiteralMacroAtomArgs_success_profiles
+    (macros : List String) (holes : Holes) (macroHead firstConstructor secondConstructor : Atom)
+    (macroKnown : macros.contains macroHead.name = true)
+    (macroHeadNotHole : (lookup macroHead.name holes).isNone = true)
+    (fuel origin fresh final : Nat) (parameters firstArgs secondArgs : List Atom)
+    (copiedCases : List Tree)
+    (accepted : copyCasesWithMacros macros (fuel + 1) origin holes [] fresh
+      [.list [.list [.atom firstConstructor],
+          .list (.atom macroHead :: firstArgs.map Tree.atom)],
+       .list [.list (.atom secondConstructor :: parameters.map Tree.atom),
+          .list (.atom macroHead :: secondArgs.map Tree.atom)]] =
+      some (copiedCases, final)) :
+    (deriveRecursiveMacroCopyProfileCaseSourcesDeepWithMacroCalls macros holes
+      [.list [.list [.atom firstConstructor],
+          .list (.atom macroHead :: firstArgs.map Tree.atom)],
+       .list [.list (.atom secondConstructor :: parameters.map Tree.atom),
+          .list (.atom macroHead :: secondArgs.map Tree.atom)]]).isSome = true := by
+  have rows := copyCasesWithMacros_success_caseRows macros (fuel + 1) origin holes [] fresh
+    ([.list [.list [.atom firstConstructor],
+        .list (.atom macroHead :: firstArgs.map Tree.atom)],
+      .list [.list (.atom secondConstructor :: parameters.map Tree.atom),
+        .list (.atom macroHead :: secondArgs.map Tree.atom)]]) copiedCases final accepted
+  cases rows with
+  | pattern firstCtor firstParams firstBody tail _ firstNamesMatch firstDistinct tailRows =>
+      cases tailRows with
+      | pattern secondCtor secondParams secondBody endRows secondNames secondNamesMatch secondDistinct endRowsProof =>
+          cases endRowsProof with
+          | nil =>
+              cases fuel with
+              | zero => simp [copyCasesWithMacros, operations] at accepted
+              | succ caseFuel =>
+                  obtain ⟨_firstCopiedParams, _firstNames, afterFirstPattern,
+                    copiedFirstBody, afterFirstBody, copiedTail, _firstPatternCopy,
+                    firstBodyCopy, tailCopy, _firstShape⟩ :=
+                    copyCasesWithMacros_pattern_parts macros (caseFuel + 1) origin fresh final
+                      holes [] (.atom firstConstructor) []
+                      (.list (.atom macroHead :: firstArgs.map Tree.atom)) [
+                        .list [.list (.atom secondConstructor :: parameters.map Tree.atom),
+                          .list (.atom macroHead :: secondArgs.map Tree.atom)]] copiedCases
+                      [] (by rfl) (by decide) accepted
+                  have firstBodyProfile :=
+                    copyWithMacros_literalMacroCall_namedAtomArgs_underRenames_success_implies_deepProfile
+                      macros holes macroHead macroKnown macroHeadNotHole (caseFuel + 1) origin
+                      afterFirstPattern afterFirstBody _firstNames firstArgs copiedFirstBody
+                      (by simpa [copyWithMacros] using firstBodyCopy)
+                  cases caseFuel with
+                  | zero => simp [copyCasesWithMacros, operations] at tailCopy
+                  | succ bodyFuel =>
+                      have namesEq : secondNames = parameters.map Atom.name :=
+                        Option.some.inj (secondNamesMatch.symm.trans
+                          (patternNames_atomList parameters))
+                      have parametersDistinct :
+                          Lexical.distinctNames (parameters.map Atom.name) = true := by
+                        rw [← namesEq]
+                        exact secondDistinct
+                      obtain ⟨_secondCopiedParams, _secondNames, afterSecondPattern,
+                        copiedSecondBody, afterSecondBody, _emptyTail, _secondPatternCopy,
+                        secondBodyCopy, _emptyTailCopy, _secondShape⟩ :=
+                        copyCasesWithMacros_pattern_parts macros (bodyFuel + 1) origin afterFirstBody
+                          final holes [] (.atom secondConstructor) (parameters.map Tree.atom)
+                          (.list (.atom macroHead :: secondArgs.map Tree.atom)) [] copiedTail
+                          (parameters.map Atom.name)
+                          (patternNames_atomList parameters) parametersDistinct
+                          tailCopy
+                      have secondBodyProfile :=
+                        copyWithMacros_literalMacroCall_namedAtomArgs_underRenames_success_implies_deepProfile
+                          macros holes macroHead macroKnown macroHeadNotHole (bodyFuel + 1) origin
+                          afterSecondPattern afterSecondBody _secondNames secondArgs copiedSecondBody
+                          (by simpa [copyWithMacros] using secondBodyCopy)
+                      have secondCaseProfile :=
+                        deriveDeepCaseProfiles_singlePattern_ofBodyProfile macros holes
+                          (.atom secondConstructor) (parameters.map Tree.atom)
+                          (.list (.atom macroHead :: secondArgs.map Tree.atom)) secondBodyProfile
+                      cases firstBodyResult :
+                          deriveRecursiveMacroCopyProfileInitializerCounterEvidenceDeepWithMacroCalls
+                            macros holes (.list (.atom macroHead :: firstArgs.map Tree.atom)) with
+                      | none => simp [firstBodyResult] at firstBodyProfile
+                      | some firstBodyEvidence =>
+                          cases tailResult :
+                              deriveRecursiveMacroCopyProfileCaseSourcesDeepWithMacroCalls macros
+                                holes [.list [.list
+                                  (.atom secondConstructor :: parameters.map Tree.atom),
+                                  .list (.atom macroHead :: secondArgs.map Tree.atom)]] with
+                          | none => simp [tailResult] at secondCaseProfile
+                          | some tailEvidence =>
+                              simp [deriveRecursiveMacroCopyProfileCaseSourcesDeepWithMacroCalls,
+                                firstBodyResult, tailResult]
+
+/-- Generate a deep profile for a literal macro call whose arguments are any
+    finite sequence of counter-neutral atom lists. Both the argument list and
+    its recursive source evidence are built from syntax and head-safety facts. -/
+theorem deriveDeepProfile_literalMacroCall_atomListArguments
+    (macros : List String) (holes : Holes) (macroHead : Atom)
+    (atomLists : List (List Atom))
+    (known : macros.contains macroHead.name = true)
+    (headNotHole : (lookup macroHead.name holes).isNone = true)
+    (argumentsHeadSafe : ∀ atoms, atoms ∈ atomLists →
+      CMacroCopy.counterNeutralListHead macros (atoms.map Tree.atom) = true) :
+    (deriveRecursiveMacroCopyProfileInitializerCounterEvidenceDeepWithMacroCalls
+      macros holes (.list (.atom macroHead :: atomLists.map
+        (fun atoms => Tree.list (atoms.map Tree.atom))))).isSome = true := by
+  have atomSources : ∀ (atoms : List Atom),
+      RecursiveMacroCopyProfileSources macros holes (atoms.map Tree.atom) 0 := by
+    intro atoms
+    induction atoms with
+    | nil => exact .nil
+    | cons atom tail ih => exact .cons (.atom atom) (tail.map Tree.atom) 0 0 (.atom atom) ih
+  have argumentSources : ∀ (atomLists : List (List Atom)),
+      (∀ atoms, atoms ∈ atomLists →
+        CMacroCopy.counterNeutralListHead macros (atoms.map Tree.atom) = true) →
+      RecursiveMacroCopyProfileSources macros holes
+        (atomLists.map (fun atoms => Tree.list (atoms.map Tree.atom))) 0 := by
+    intro atomLists
+    induction atomLists with
+    | nil => intro _; exact .nil
+    | cons atoms tail ih =>
+        intro safe
+        have atomsSafe := safe atoms (by simp)
+        have tailSafe : ∀ candidate, candidate ∈ tail →
+            CMacroCopy.counterNeutralListHead macros (candidate.map Tree.atom) = true := by
+          intro candidate member
+          exact safe candidate (by simp [member])
+        exact .cons (.list (atoms.map Tree.atom))
+          (tail.map (fun xs => Tree.list (xs.map Tree.atom))) 0 0
+          (.neutralList (atoms.map Tree.atom) 0 atomsSafe (atomSources atoms))
+          (ih tailSafe)
+  let callSource : RecursiveMacroCopyProfileSource macros holes
+      (.list (.atom macroHead :: atomLists.map
+        (fun atoms => Tree.list (atoms.map Tree.atom)))) 0 :=
+    .macroCall macroHead (atomLists.map (fun atoms => Tree.list (atoms.map Tree.atom)))
+      0 known headNotHole (argumentSources atomLists argumentsHeadSafe)
+  exact deriveRecursiveMacroCopyProfileInitializerCounterEvidenceDeepWithMacroCalls_accepts_ofSource
+    macros holes (.list (.atom macroHead :: atomLists.map
+      (fun atoms => Tree.list (atoms.map Tree.atom)))) 0 callSource
+
+/-- Single-list-argument specialization of
+    `deriveDeepProfile_literalMacroCall_atomListArguments`. -/
+theorem deriveDeepProfile_literalMacroCall_atomListArgument
+    (macros : List String) (holes : Holes) (macroHead : Atom) (atoms : List Atom)
+    (known : macros.contains macroHead.name = true)
+    (headNotHole : (lookup macroHead.name holes).isNone = true)
+    (argumentHeadSafe : CMacroCopy.counterNeutralListHead macros
+      (atoms.map Tree.atom) = true) :
+    (deriveRecursiveMacroCopyProfileInitializerCounterEvidenceDeepWithMacroCalls
+      macros holes (.list [.atom macroHead, .list (atoms.map Tree.atom)])).isSome = true := by
+  exact deriveDeepProfile_literalMacroCall_atomListArguments macros holes macroHead [atoms]
+    known headNotHole (by
+      intro candidate member
+      have candidateEq : candidate = atoms := by simpa using member
+      subst candidate
+      exact argumentHeadSafe)
+
+/-- Two pattern rows whose literal macro-call bodies each take a
+    counter-neutral atom-list argument generate their deep case profile from
+    the successful sequential scan. -/
+theorem copyCasesWithMacros_twoPatternLiteralMacroAtomListArgs_success_profiles
+    (macros : List String) (holes : Holes) (macroHead firstConstructor secondConstructor : Atom)
+    (macroKnown : macros.contains macroHead.name = true)
+    (macroHeadNotHole : (lookup macroHead.name holes).isNone = true)
+    (fuel origin fresh final : Nat) (parameters firstAtoms secondAtoms : List Atom)
+    (firstArgumentSafe : CMacroCopy.counterNeutralListHead macros
+      (firstAtoms.map Tree.atom) = true)
+    (secondArgumentSafe : CMacroCopy.counterNeutralListHead macros
+      (secondAtoms.map Tree.atom) = true)
+    (copiedCases : List Tree)
+    (accepted : copyCasesWithMacros macros (fuel + 1) origin holes [] fresh
+      [.list [.list [.atom firstConstructor],
+          .list [.atom macroHead, .list (firstAtoms.map Tree.atom)]],
+       .list [.list (.atom secondConstructor :: parameters.map Tree.atom),
+          .list [.atom macroHead, .list (secondAtoms.map Tree.atom)]]] =
+      some (copiedCases, final)) :
+    (deriveRecursiveMacroCopyProfileCaseSourcesDeepWithMacroCalls macros holes
+      [.list [.list [.atom firstConstructor],
+          .list [.atom macroHead, .list (firstAtoms.map Tree.atom)]],
+       .list [.list (.atom secondConstructor :: parameters.map Tree.atom),
+          .list [.atom macroHead, .list (secondAtoms.map Tree.atom)]]]).isSome = true := by
+  have firstBodyProfile := deriveDeepProfile_literalMacroCall_atomListArgument
+    macros holes macroHead firstAtoms macroKnown macroHeadNotHole firstArgumentSafe
+  have secondBodyProfile := deriveDeepProfile_literalMacroCall_atomListArgument
+    macros holes macroHead secondAtoms macroKnown macroHeadNotHole secondArgumentSafe
+  have rows := copyCasesWithMacros_success_caseRows macros (fuel + 1) origin holes [] fresh
+    ([.list [.list [.atom firstConstructor],
+        .list [.atom macroHead, .list (firstAtoms.map Tree.atom)]],
+      .list [.list (.atom secondConstructor :: parameters.map Tree.atom),
+        .list [.atom macroHead, .list (secondAtoms.map Tree.atom)]]]) copiedCases final
+    accepted
+  cases rows with
+  | pattern firstCtor firstParams firstBody tail _ firstNamesMatch firstDistinct tailRows =>
+      cases tailRows with
+      | pattern secondCtor secondParams secondBody endRows secondNames secondNamesMatch
+          secondDistinct endRowsProof =>
+          cases endRowsProof with
+          | nil =>
+              have secondCaseProfile := deriveDeepCaseProfiles_singlePattern_ofBodyProfile
+                macros holes (.atom secondConstructor) (parameters.map Tree.atom)
+                (.list [.atom macroHead, .list (secondAtoms.map Tree.atom)])
+                secondBodyProfile
+              cases firstBodyResult :
+                  deriveRecursiveMacroCopyProfileInitializerCounterEvidenceDeepWithMacroCalls
+                    macros holes (.list [.atom macroHead, .list (firstAtoms.map Tree.atom)]) with
+              | none => simp [firstBodyResult] at firstBodyProfile
+              | some firstBodyEvidence =>
+                  cases tailResult : deriveRecursiveMacroCopyProfileCaseSourcesDeepWithMacroCalls
+                      macros holes [.list [.list (.atom secondConstructor :: parameters.map Tree.atom),
+                        .list [.atom macroHead, .list (secondAtoms.map Tree.atom)]]] with
+                  | none => simp [tailResult] at secondCaseProfile
+                  | some tailEvidence =>
+                      simp [deriveRecursiveMacroCopyProfileCaseSourcesDeepWithMacroCalls,
+                        firstBodyResult, tailResult]
+
+/-- Generalize the nested-argument case family to any finite number of
+    counter-neutral atom-list arguments in each literal macro call. -/
+theorem copyCasesWithMacros_twoPatternLiteralMacroAtomListArgsRows_success_profiles
+    (macros : List String) (holes : Holes) (macroHead firstConstructor secondConstructor : Atom)
+    (macroKnown : macros.contains macroHead.name = true)
+    (macroHeadNotHole : (lookup macroHead.name holes).isNone = true)
+    (fuel origin fresh final : Nat) (parameters : List Atom)
+    (firstAtomLists secondAtomLists : List (List Atom))
+    (firstArgumentsSafe : ∀ atoms, atoms ∈ firstAtomLists →
+      CMacroCopy.counterNeutralListHead macros (atoms.map Tree.atom) = true)
+    (secondArgumentsSafe : ∀ atoms, atoms ∈ secondAtomLists →
+      CMacroCopy.counterNeutralListHead macros (atoms.map Tree.atom) = true)
+    (copiedCases : List Tree)
+    (accepted : copyCasesWithMacros macros (fuel + 1) origin holes [] fresh
+      [.list [.list [.atom firstConstructor],
+          .list (.atom macroHead :: firstAtomLists.map
+            (fun atoms => Tree.list (atoms.map Tree.atom)))],
+       .list [.list (.atom secondConstructor :: parameters.map Tree.atom),
+          .list (.atom macroHead :: secondAtomLists.map
+            (fun atoms => Tree.list (atoms.map Tree.atom)))]] =
+      some (copiedCases, final)) :
+    (deriveRecursiveMacroCopyProfileCaseSourcesDeepWithMacroCalls macros holes
+      [.list [.list [.atom firstConstructor],
+          .list (.atom macroHead :: firstAtomLists.map
+            (fun atoms => Tree.list (atoms.map Tree.atom)))],
+       .list [.list (.atom secondConstructor :: parameters.map Tree.atom),
+          .list (.atom macroHead :: secondAtomLists.map
+            (fun atoms => Tree.list (atoms.map Tree.atom)))]]).isSome = true := by
+  have firstBody := deriveDeepProfile_literalMacroCall_atomListArguments macros holes macroHead
+    firstAtomLists macroKnown macroHeadNotHole firstArgumentsSafe
+  have secondBody := deriveDeepProfile_literalMacroCall_atomListArguments macros holes macroHead
+    secondAtomLists macroKnown macroHeadNotHole secondArgumentsSafe
+  have rows := copyCasesWithMacros_success_caseRows macros (fuel + 1) origin holes [] fresh
+    [.list [.list [.atom firstConstructor],
+        .list (.atom macroHead :: firstAtomLists.map
+          (fun atoms => Tree.list (atoms.map Tree.atom)))],
+      .list [.list (.atom secondConstructor :: parameters.map Tree.atom),
+        .list (.atom macroHead :: secondAtomLists.map
+          (fun atoms => Tree.list (atoms.map Tree.atom)))]] copiedCases final accepted
+  cases rows with
+  | pattern firstCtor firstParams firstTemplateBody tail _ firstNamesMatch firstDistinct tailRows =>
+      cases tailRows with
+      | pattern secondCtor secondParams secondTemplateBody endRows secondNames secondNamesMatch
+          secondDistinct endRowsProof =>
+          cases endRowsProof with
+          | nil =>
+              have secondCase := deriveDeepCaseProfiles_singlePattern_ofBodyProfile
+                macros holes (.atom secondConstructor) (parameters.map Tree.atom)
+                (.list (.atom macroHead :: secondAtomLists.map
+                  (fun atoms => Tree.list (atoms.map Tree.atom)))) secondBody
+              cases firstResult :
+                  deriveRecursiveMacroCopyProfileInitializerCounterEvidenceDeepWithMacroCalls
+                    macros holes (.list (.atom macroHead :: firstAtomLists.map
+                      (fun atoms => Tree.list (atoms.map Tree.atom)))) with
+              | none => simp [firstResult] at firstBody
+              | some firstEvidence =>
+                  cases tailResult : deriveRecursiveMacroCopyProfileCaseSourcesDeepWithMacroCalls
+                      macros holes [.list [.list
+                        (.atom secondConstructor :: parameters.map Tree.atom),
+                        .list (.atom macroHead :: secondAtomLists.map
+                          (fun atoms => Tree.list (atoms.map Tree.atom)))]] with
+                  | none => simp [tailResult] at secondCase
+                  | some tailEvidence =>
+                      simp [deriveRecursiveMacroCopyProfileCaseSourcesDeepWithMacroCalls,
+                        firstResult, tailResult]
+
+/-- A successful sequential case scan generates deep profiles for every
+    default row whose body is a literal macro call over atomic arguments.
+    The induction follows the copier's per-row fuel decrement and fresh
+    counter threading. -/
+theorem copyCases_defaultLiteralMacroAtomArgs_success_profiles
+    (macros : List String) (holes : Holes) (macroHead : Atom)
+    (macroKnown : macros.contains macroHead.name = true)
+    (macroHeadNotHole : (lookup macroHead.name holes).isNone = true)
+    (fuel origin fresh final : Nat) (argumentLists : List (List Atom))
+    (copiedCases : List Tree)
+    (accepted : copyCasesWithMacros macros fuel origin holes [] fresh
+      (argumentLists.map (fun atoms =>
+        Tree.list [Tree.list [], Tree.list (.atom macroHead :: atoms.map Tree.atom)])) =
+        some (copiedCases, final)) :
+    (deriveRecursiveMacroCopyProfileCaseSourcesDeepWithMacroCalls macros holes
+      (argumentLists.map (fun atoms =>
+        Tree.list [Tree.list [], Tree.list (.atom macroHead :: atoms.map Tree.atom)]))).isSome =
+      true := by
+  induction argumentLists generalizing fuel origin fresh final copiedCases with
+  | nil => simp [deriveRecursiveMacroCopyProfileCaseSourcesDeepWithMacroCalls]
+  | cons atoms tail ih =>
+      cases fuel with
+      | zero => simp [copyCasesWithMacros, operations] at accepted
+      | succ childFuel =>
+          have accepted' : copyCasesWithMacros macros (childFuel + 1) origin holes [] fresh
+              (.list [.list [], .list (.atom macroHead :: atoms.map Tree.atom)] ::
+                tail.map (fun rest =>
+                  Tree.list [Tree.list [], Tree.list (.atom macroHead :: rest.map Tree.atom)])) =
+                some (copiedCases, final) := accepted
+          obtain ⟨copiedBody, afterBody, copiedTail, bodyCopy, tailCopy, _shape⟩ :=
+            NLisp.MacroTermination.copyCasesWithMacros_default_parts macros childFuel origin
+              fresh final holes [] (.list (.atom macroHead :: atoms.map Tree.atom))
+              (tail.map (fun rest =>
+                Tree.list [Tree.list [], Tree.list (.atom macroHead :: rest.map Tree.atom)]))
+              copiedCases accepted'
+          have bodyAccepted : copyWithMacros macros childFuel origin holes [] fresh
+              (.list (.atom macroHead :: atoms.map Tree.atom)) =
+                some (copiedBody, afterBody) := by
+            simpa [copyWithMacros] using bodyCopy
+          have bodyProfile :=
+            copyWithMacros_literalMacroCall_namedAtomArgs_success_implies_deepProfile
+              macros holes macroHead macroKnown macroHeadNotHole childFuel origin fresh afterBody
+              atoms copiedBody bodyAccepted
+          have tailAccepted : copyCasesWithMacros macros childFuel origin holes [] afterBody
+              (tail.map (fun rest =>
+                Tree.list [Tree.list [], Tree.list (.atom macroHead :: rest.map Tree.atom)])) =
+                some (copiedTail, final) := by
+            simpa [copyCasesWithMacros] using tailCopy
+          have tailProfiles := ih childFuel origin afterBody final copiedTail tailAccepted
+          cases bodyResult : deriveRecursiveMacroCopyProfileInitializerCounterEvidenceDeepWithMacroCalls
+              macros holes (.list (.atom macroHead :: atoms.map Tree.atom)) with
+          | none => simp [bodyResult] at bodyProfile
+          | some bodyEvidence =>
+              cases tailResult : deriveRecursiveMacroCopyProfileCaseSourcesDeepWithMacroCalls
+                  macros holes (tail.map (fun rest =>
+                    Tree.list [Tree.list [], Tree.list (.atom macroHead :: rest.map Tree.atom)])) with
+              | none => simp [tailResult] at tailProfiles
+              | some tailEvidence =>
+                  simp [deriveRecursiveMacroCopyProfileCaseSourcesDeepWithMacroCalls,
+                    bodyResult, tailResult]
+
+theorem copyWithMacros_literalMacroCall_atomArgs_success_implies_deepProfile
+    (macros : List String) (known : macros.contains "m" = true)
+    (fuel origin fresh final : Nat) (atoms : List Atom) (copied : Tree)
+    (accepted : copyWithMacros macros fuel origin [] [] fresh
+      (.list (.atom ⟨"m", none, 0⟩ :: atoms.map Tree.atom)) =
+        some (copied, final)) :
+    (deriveRecursiveMacroCopyProfileInitializerCounterEvidenceDeepWithMacroCalls
+      macros [] (.list (.atom ⟨"m", none, 0⟩ :: atoms.map Tree.atom))).isSome = true := by
+  exact copyWithMacros_literalMacroCall_namedAtomArgs_success_implies_deepProfile
+    macros [] ⟨"m", none, 0⟩ known (by simp [lookup]) fuel origin fresh final atoms copied accepted
+
+noncomputable def recursiveMacroCopyProfileSources_atomList
+    (macros : List String) (holes : Holes) (atoms : List Atom) :
+    RecursiveMacroCopyProfileSources macros holes (atoms.map Tree.atom) 0 := by
+  induction atoms with
+  | nil => exact .nil
+  | cons atom tail ih =>
+      exact .cons (.atom atom) (tail.map Tree.atom) 0 0 (.atom atom) ih
+
+theorem deriveDeepProfile_atomList_ofCounterNeutral
+    (macros : List String) (holes : Holes) (atoms : List Atom)
+    (safe : CMacroCopy.counterNeutralListHead macros (atoms.map Tree.atom) = true) :
+    (deriveRecursiveMacroCopyProfileInitializerCounterEvidenceDeepWithMacroCalls
+      macros holes (.list (atoms.map Tree.atom))).isSome = true := by
+  exact deriveRecursiveMacroCopyProfileInitializerCounterEvidenceDeepWithMacroCalls_accepts_ofSource
+    macros holes (.list (atoms.map Tree.atom)) 0
+    (.neutralList (atoms.map Tree.atom) 0 safe
+      (recursiveMacroCopyProfileSources_atomList macros holes atoms))
+
+/-- A successful lambda copy with an atomic body produces its own deep
+    classifier acceptance and exact fresh-counter equation. Parameter syntax
+    and distinctness are recovered from copier success, and the binder advance
+    is the length of the parameter list. -/
+theorem copyWithMacros_lambda_atomicBody_success_deepProfile_and_counter
+    (macros : List String) (fuel origin fresh final : Nat) (holes : Holes)
+    (renames : Renames) (lambdaHead : Atom) (parameters : List Tree)
+    (result : Tree) (bodyAtom : Atom) (copied : Tree)
+    (lambdaForm : lambdaHead.name = "lambda")
+    (lambdaNotMacro : macros.contains lambdaHead.name = false)
+    (lambdaNotHole : (lookup lambdaHead.name holes).isNone = true)
+    (accepted : copyWithMacros macros (fuel + 1) origin holes renames fresh
+      (.list [.atom lambdaHead, .list parameters, result, .atom bodyAtom]) =
+        some (copied, final)) :
+    (deriveRecursiveMacroCopyProfileInitializerCounterEvidenceDeepWithMacroCalls
+      macros holes (.list [.atom lambdaHead, .list parameters, result, .atom bodyAtom])).isSome = true ∧
+      final = fresh + parameters.length := by
+  obtain ⟨originalNames, parameterNamesMatch, parametersDistinct⟩ :=
+    copyWithMacros_lambda_parameters_valid macros fuel origin holes renames fresh final
+      lambdaHead parameters result (.atom bodyAtom) copied lambdaForm lambdaNotMacro
+      lambdaNotHole accepted
+  have source : RecursiveMacroCopyProfileSource macros holes
+      (.list [.atom lambdaHead, .list parameters, result, .atom bodyAtom])
+      (parameters.length + 0) := by
+    exact .lambda lambdaHead parameters result (.atom bodyAtom) originalNames 0
+      lambdaForm lambdaNotMacro lambdaNotHole parameterNamesMatch parametersDistinct
+      (.atom bodyAtom)
+  have classifierAccepted :=
+    deriveRecursiveMacroCopyProfileInitializerCounterEvidenceDeepWithMacroCalls_accepts_ofSource
+      macros holes (.list [.atom lambdaHead, .list parameters, result, .atom bodyAtom])
+      (parameters.length + 0) source
+  have counter := NLisp.MacroTermination.copyWithMacros_lambda_atomic_body_final_counter
+    macros fuel origin fresh final holes renames lambdaHead parameters result bodyAtom copied
+    originalNames lambdaForm lambdaNotMacro lambdaNotHole parameterNamesMatch
+    parametersDistinct accepted
+  exact ⟨classifierAccepted, counter⟩
+
+/-- The lambda result extends from an atomic body to an arbitrary flat list of
+    atoms. The generated list profile proves that body copying preserves the
+    counter, while copier success supplies the lambda parameter certificate. -/
+theorem copyWithMacros_lambda_atomListBody_success_deepProfile_and_counter
+    (macros : List String) (fuel origin fresh final : Nat) (holes : Holes)
+    (renames : Renames) (lambdaHead : Atom) (parameters : List Tree)
+    (result : Tree) (bodyAtoms : List Atom) (copied : Tree)
+    (lambdaForm : lambdaHead.name = "lambda")
+    (lambdaNotMacro : macros.contains lambdaHead.name = false)
+    (lambdaNotHole : (lookup lambdaHead.name holes).isNone = true)
+    (bodySafe : CMacroCopy.counterNeutralListHead macros (bodyAtoms.map Tree.atom) = true)
+    (accepted : copyWithMacros macros (fuel + 1) origin holes renames fresh
+      (.list [.atom lambdaHead, .list parameters, result,
+        .list (bodyAtoms.map Tree.atom)]) = some (copied, final)) :
+    (deriveRecursiveMacroCopyProfileInitializerCounterEvidenceDeepWithMacroCalls
+      macros holes (.list [.atom lambdaHead, .list parameters, result,
+        .list (bodyAtoms.map Tree.atom)])).isSome = true ∧
+      final = fresh + parameters.length := by
+  obtain ⟨originalNames, parameterNamesMatch, parametersDistinct⟩ :=
+    copyWithMacros_lambda_parameters_valid macros fuel origin holes renames fresh final
+      lambdaHead parameters result (.list (bodyAtoms.map Tree.atom)) copied lambdaForm
+      lambdaNotMacro lambdaNotHole accepted
+  have bodySources := recursiveMacroCopyProfileSources_atomList macros holes bodyAtoms
+  have bodySource : RecursiveMacroCopyProfileSource macros holes
+      (.list (bodyAtoms.map Tree.atom)) 0 :=
+    .neutralList (bodyAtoms.map Tree.atom) 0 bodySafe bodySources
+  have source : RecursiveMacroCopyProfileSource macros holes
+      (.list [.atom lambdaHead, .list parameters, result,
+        .list (bodyAtoms.map Tree.atom)]) (parameters.length + 0) :=
+    .lambda lambdaHead parameters result (.list (bodyAtoms.map Tree.atom)) originalNames 0
+      lambdaForm lambdaNotMacro lambdaNotHole parameterNamesMatch parametersDistinct bodySource
+  have classifierAccepted :=
+    deriveRecursiveMacroCopyProfileInitializerCounterEvidenceDeepWithMacroCalls_accepts_ofSource
+      macros holes (.list [.atom lambdaHead, .list parameters, result,
+        .list (bodyAtoms.map Tree.atom)]) (parameters.length + 0) source
+  have bodyPreserving := RecursiveMacroCopyProfileSource.counterAdvancingAt
+    macros holes (.list (bodyAtoms.map Tree.atom)) 0 bodySource
+  have counter := NLisp.MacroTermination.copyWithMacros_lambda_preservingAt_body_final_counter
+    macros fuel origin fresh final holes renames lambdaHead parameters result
+    (.list (bodyAtoms.map Tree.atom)) copied originalNames lambdaForm lambdaNotMacro
+    lambdaNotHole parameterNamesMatch parametersDistinct bodyPreserving accepted
+  exact ⟨classifierAccepted, counter⟩
+
+/-- A lambda whose body is a literal macro call over a finite sequence of
+    counter-neutral atom lists gets its recursive profile from that body
+    classifier. The successful lambda copy supplies parameter parsing and
+    distinctness, while the existing lambda counter theorem composes the
+    generated body advance with binder allocation. -/
+theorem copyWithMacros_lambda_literalMacroAtomLists_success_deepProfile_and_counter
+    (macros : List String) (fuel origin fresh final : Nat) (holes : Holes)
+    (renames : Renames) (lambdaHead macroHead : Atom) (parameters : List Tree)
+    (result : Tree) (atomLists : List (List Atom)) (copied : Tree)
+    (lambdaForm : lambdaHead.name = "lambda")
+    (lambdaNotMacro : macros.contains lambdaHead.name = false)
+    (lambdaNotHole : (lookup lambdaHead.name holes).isNone = true)
+    (macroKnown : macros.contains macroHead.name = true)
+    (macroHeadNotHole : (lookup macroHead.name holes).isNone = true)
+    (argumentsHeadSafe : ∀ atoms, atoms ∈ atomLists →
+      CMacroCopy.counterNeutralListHead macros (atoms.map Tree.atom) = true)
+    (accepted : copyWithMacros macros (fuel + 1) origin holes renames fresh
+      (.list [.atom lambdaHead, .list parameters, result,
+        .list (.atom macroHead :: atomLists.map
+          (fun atoms => Tree.list (atoms.map Tree.atom)))]) = some (copied, final)) :
+    (deriveRecursiveMacroCopyProfileInitializerCounterEvidenceDeepWithMacroCalls
+      macros holes (.list [.atom lambdaHead, .list parameters, result,
+        .list (.atom macroHead :: atomLists.map
+          (fun atoms => Tree.list (atoms.map Tree.atom)))])).isSome = true ∧
+      ∃ bodyAdvance,
+        final = fresh + parameters.length + bodyAdvance := by
+  obtain ⟨originalNames, parameterNamesMatch, parametersDistinct⟩ :=
+    copyWithMacros_lambda_parameters_valid macros fuel origin holes renames fresh final
+      lambdaHead parameters result
+      (.list (.atom macroHead :: atomLists.map
+        (fun atoms => Tree.list (atoms.map Tree.atom)))) copied lambdaForm
+      lambdaNotMacro lambdaNotHole accepted
+  have bodySource : RecursiveMacroCopyProfileSource macros holes
+      (.list (.atom macroHead :: atomLists.map
+        (fun atoms => Tree.list (atoms.map Tree.atom)))) 0 := by
+    have atomSources : ∀ (atoms : List Atom),
+        RecursiveMacroCopyProfileSources macros holes (atoms.map Tree.atom) 0 := by
+      intro atoms
+      induction atoms with
+      | nil => exact .nil
+      | cons atom tail ih =>
+          exact .cons (.atom atom) (tail.map Tree.atom) 0 0 (.atom atom) ih
+    have argumentSources : ∀ (lists : List (List Atom)),
+        (∀ atoms, atoms ∈ lists →
+          CMacroCopy.counterNeutralListHead macros (atoms.map Tree.atom) = true) →
+        RecursiveMacroCopyProfileSources macros holes
+          (lists.map (fun atoms => Tree.list (atoms.map Tree.atom))) 0 := by
+      intro lists
+      induction lists with
+      | nil => intro _; exact .nil
+      | cons atoms tail ih =>
+          intro safe
+          have atomsSafe := safe atoms (by simp)
+          have tailSafe : ∀ candidate, candidate ∈ tail →
+              CMacroCopy.counterNeutralListHead macros (candidate.map Tree.atom) = true := by
+            intro candidate member
+            exact safe candidate (by simp [member])
+          exact .cons (.list (atoms.map Tree.atom))
+            (tail.map (fun xs => Tree.list (xs.map Tree.atom))) 0 0
+            (.neutralList (atoms.map Tree.atom) 0 atomsSafe (atomSources atoms))
+            (ih tailSafe)
+    exact .macroCall macroHead
+      (atomLists.map (fun atoms => Tree.list (atoms.map Tree.atom)))
+      0 macroKnown macroHeadNotHole (argumentSources atomLists argumentsHeadSafe)
+  have lambdaSource : RecursiveMacroCopyProfileSource macros holes
+      (.list [.atom lambdaHead, .list parameters, result,
+        .list (.atom macroHead :: atomLists.map
+          (fun atoms => Tree.list (atoms.map Tree.atom)))]) parameters.length :=
+    .lambda lambdaHead parameters result
+      (.list (.atom macroHead :: atomLists.map
+        (fun atoms => Tree.list (atoms.map Tree.atom))))
+      originalNames 0 lambdaForm lambdaNotMacro lambdaNotHole parameterNamesMatch
+      parametersDistinct bodySource
+  have classifierAccepted :=
+    deriveRecursiveMacroCopyProfileInitializerCounterEvidenceDeepWithMacroCalls_accepts_ofSource
+      macros holes
+      (.list [.atom lambdaHead, .list parameters, result,
+        .list (.atom macroHead :: atomLists.map
+          (fun atoms => Tree.list (atoms.map Tree.atom)))]) parameters.length lambdaSource
+  have bodyAccepted := deriveDeepProfile_literalMacroCall_atomListArguments macros holes
+    macroHead atomLists macroKnown macroHeadNotHole argumentsHeadSafe
+  obtain ⟨bodyAdvance, bodyProfile⟩ := Classical.choice
+    (deriveRecursiveMacroCopyProfileInitializerCounterEvidenceDeepWithMacroCalls_correct
+      macros holes
+      (.list (.atom macroHead :: atomLists.map
+        (fun atoms => Tree.list (atoms.map Tree.atom)))) bodyAccepted)
+  have counter := NLisp.MacroTermination.copyWithMacros_lambda_advancingAt_body_final_counter
+    macros fuel origin fresh final holes renames lambdaHead parameters result
+    (.list (.atom macroHead :: atomLists.map
+      (fun atoms => Tree.list (atoms.map Tree.atom)))) copied originalNames
+    bodyAdvance lambdaForm lambdaNotMacro lambdaNotHole
+    parameterNamesMatch parametersDistinct bodyProfile accepted
+  exact ⟨classifierAccepted, ⟨bodyAdvance, by simpa [Nat.add_assoc] using counter⟩⟩
+
+/-- The lambda/call success-to-profile theorem with recursively nested neutral
+    argument trees. The body argument profile source is generated from the
+    recursive syntax grammar, while parameter names and the exact counter are
+    recovered from the successful lambda copy. -/
+theorem copyWithMacros_lambda_literalMacroRecursiveNeutralArgs_success_deepProfile_and_counter
+    (macros : List String) (fuel origin fresh final : Nat) (holes : Holes)
+    (renames : Renames) (lambdaHead macroHead : Atom) (parameters : List Tree)
+    (result : Tree) (arguments : List Tree) (copied : Tree)
+    (lambdaForm : lambdaHead.name = "lambda")
+    (lambdaNotMacro : macros.contains lambdaHead.name = false)
+    (lambdaNotHole : (lookup lambdaHead.name holes).isNone = true)
+    (macroKnown : macros.contains macroHead.name = true)
+    (macroHeadNotHole : (lookup macroHead.name holes).isNone = true)
+    (argumentsSafe : CounterNeutralMacroTrees macros holes arguments)
+    (accepted : copyWithMacros macros (fuel + 1) origin holes renames fresh
+      (.list [.atom lambdaHead, .list parameters, result,
+        .list (.atom macroHead :: arguments)]) = some (copied, final)) :
+    (deriveRecursiveMacroCopyProfileInitializerCounterEvidenceDeepWithMacroCalls
+      macros holes (.list [.atom lambdaHead, .list parameters, result,
+        .list (.atom macroHead :: arguments)])).isSome = true ∧
+      final = fresh + parameters.length := by
+  obtain ⟨originalNames, parameterNamesMatch, parametersDistinct⟩ :=
+    copyWithMacros_lambda_parameters_valid macros fuel origin holes renames fresh final
+      lambdaHead parameters result (.list (.atom macroHead :: arguments)) copied
+      lambdaForm lambdaNotMacro lambdaNotHole accepted
+  have bodySource : RecursiveMacroCopyProfileSource macros holes
+      (.list (.atom macroHead :: arguments)) 0 :=
+    .macroCall macroHead arguments 0 macroKnown macroHeadNotHole
+      (CounterNeutralMacroTrees.toProfileSources macros holes arguments argumentsSafe)
+  have lambdaSource : RecursiveMacroCopyProfileSource macros holes
+      (.list [.atom lambdaHead, .list parameters, result,
+        .list (.atom macroHead :: arguments)]) parameters.length :=
+    .lambda lambdaHead parameters result (.list (.atom macroHead :: arguments))
+      originalNames 0 lambdaForm lambdaNotMacro lambdaNotHole parameterNamesMatch
+      parametersDistinct bodySource
+  have classifierAccepted :=
+    deriveRecursiveMacroCopyProfileInitializerCounterEvidenceDeepWithMacroCalls_accepts_ofSource
+      macros holes (.list [.atom lambdaHead, .list parameters, result,
+        .list (.atom macroHead :: arguments)]) parameters.length lambdaSource
+  have bodyAdvances := bodySource.counterAdvancingAt macros holes
+    (.list (.atom macroHead :: arguments)) 0
+  have counter := NLisp.MacroTermination.copyWithMacros_lambda_advancingAt_body_final_counter
+    macros fuel origin fresh final holes renames lambdaHead parameters result
+    (.list (.atom macroHead :: arguments)) copied originalNames 0 lambdaForm lambdaNotMacro
+    lambdaNotHole parameterNamesMatch parametersDistinct bodyAdvances accepted
+  exact ⟨classifierAccepted, by simpa using counter⟩
+
+set_option maxHeartbeats 2000000 in
+/-- Successful copying of two constructor rows derives case profiles when
+    each body is a lambda around a literal macro call. Both lambda profiles
+    are generated from syntax; the case scan supplies the sequential fuel,
+    fresh-counter, and pattern-binder facts. -/
+theorem copyCasesWithMacros_twoPatternLambdaLiteralMacroAtomLists_success_profiles
+    (macros : List String) (holes : Holes)
+    (firstConstructor secondConstructor lambdaHead macroHead : Atom)
+    (caseParameters lambdaParameters : List Atom) (resultTree : Tree)
+    (firstAtomLists secondAtomLists : List (List Atom))
+    (lambdaForm : lambdaHead.name = "lambda")
+    (lambdaNotMacro : macros.contains lambdaHead.name = false)
+    (lambdaNotHole : (lookup lambdaHead.name holes).isNone = true)
+    (macroKnown : macros.contains macroHead.name = true)
+    (macroHeadNotHole : (lookup macroHead.name holes).isNone = true)
+    (firstArgumentsSafe : ∀ atoms, atoms ∈ firstAtomLists →
+      CMacroCopy.counterNeutralListHead macros (atoms.map Tree.atom) = true)
+    (secondArgumentsSafe : ∀ atoms, atoms ∈ secondAtomLists →
+      CMacroCopy.counterNeutralListHead macros (atoms.map Tree.atom) = true)
+    (fuel origin fresh final : Nat) (copiedCases : List Tree)
+    (accepted : copyCasesWithMacros macros (fuel + 1) origin holes [] fresh
+      [.list [.list [.atom firstConstructor],
+          .list [.atom lambdaHead, .list (lambdaParameters.map Tree.atom), resultTree,
+            .list (.atom macroHead :: firstAtomLists.map
+              (fun atoms => Tree.list (atoms.map Tree.atom)))]],
+       .list [.list (.atom secondConstructor :: caseParameters.map Tree.atom),
+          .list [.atom lambdaHead, .list (lambdaParameters.map Tree.atom), resultTree,
+            .list (.atom macroHead :: secondAtomLists.map
+              (fun atoms => Tree.list (atoms.map Tree.atom)))]]] = some (copiedCases, final)) :
+    (deriveRecursiveMacroCopyProfileCaseSourcesDeepWithMacroCalls macros holes
+      [.list [.list [.atom firstConstructor],
+          .list [.atom lambdaHead, .list (lambdaParameters.map Tree.atom), resultTree,
+            .list (.atom macroHead :: firstAtomLists.map
+              (fun atoms => Tree.list (atoms.map Tree.atom)))]],
+       .list [.list (.atom secondConstructor :: caseParameters.map Tree.atom),
+          .list [.atom lambdaHead, .list (lambdaParameters.map Tree.atom), resultTree,
+            .list (.atom macroHead :: secondAtomLists.map
+              (fun atoms => Tree.list (atoms.map Tree.atom)))]]]).isSome = true := by
+  have rows := copyCasesWithMacros_success_caseRows macros (fuel + 1) origin holes [] fresh
+    ([.list [.list [.atom firstConstructor],
+        .list [.atom lambdaHead, .list (lambdaParameters.map Tree.atom), resultTree,
+          .list (.atom macroHead :: firstAtomLists.map
+            (fun atoms => Tree.list (atoms.map Tree.atom)))]],
+     .list [.list (.atom secondConstructor :: caseParameters.map Tree.atom),
+        .list [.atom lambdaHead, .list (lambdaParameters.map Tree.atom), resultTree,
+          .list (.atom macroHead :: secondAtomLists.map
+            (fun atoms => Tree.list (atoms.map Tree.atom)))]]]) copiedCases final accepted
+  cases rows with
+  | pattern _ _ _ tail _ _ _ tailRows =>
+      cases tailRows with
+      | pattern _ _ _ endRows rowNames secondNamesMatch secondDistinct endRowsProof =>
+          cases endRowsProof with
+          | nil =>
+              cases fuel with
+              | zero => simp [copyCasesWithMacros, operations] at accepted
+              | succ caseFuel =>
+                  obtain ⟨_copiedParameters, firstNames, afterFirstPattern,
+                    copiedFirstBody, afterFirstBody, copiedTail, _patternCopy,
+                    firstBodyCopy, tailCopy, _firstShape⟩ :=
+                    copyCasesWithMacros_pattern_parts macros (caseFuel + 1) origin fresh final
+                      holes [] (.atom firstConstructor) []
+                      (.list [.atom lambdaHead, .list (lambdaParameters.map Tree.atom), resultTree,
+                        .list (.atom macroHead :: firstAtomLists.map
+                          (fun atoms => Tree.list (atoms.map Tree.atom)))])
+                      [.list [.list (.atom secondConstructor :: caseParameters.map Tree.atom),
+                        .list [.atom lambdaHead, .list (lambdaParameters.map Tree.atom), resultTree,
+                          .list (.atom macroHead :: secondAtomLists.map
+                            (fun atoms => Tree.list (atoms.map Tree.atom)))]]]
+                      copiedCases [] (by rfl) (by decide) accepted
+                  have firstBodyAccepted :
+                      copyWithMacros macros (caseFuel + 1) origin holes firstNames
+                        afterFirstPattern
+                        (.list [.atom lambdaHead, .list (lambdaParameters.map Tree.atom),
+                          resultTree, .list (.atom macroHead :: firstAtomLists.map
+                            (fun atoms => Tree.list (atoms.map Tree.atom)))]) =
+                          some (copiedFirstBody, afterFirstBody) := by
+                    simpa [copyWithMacros] using firstBodyCopy
+                  have firstLambdaProfile :=
+                    copyWithMacros_lambda_literalMacroAtomLists_success_deepProfile_and_counter
+                      macros caseFuel origin afterFirstPattern afterFirstBody holes firstNames
+                      lambdaHead macroHead (lambdaParameters.map Tree.atom) resultTree
+                      firstAtomLists copiedFirstBody lambdaForm lambdaNotMacro lambdaNotHole
+                      macroKnown macroHeadNotHole firstArgumentsSafe firstBodyAccepted
+                  have firstCaseProfile := deriveDeepCaseProfiles_singlePattern_ofBodyProfile
+                    macros holes (.atom firstConstructor) []
+                    (.list [.atom lambdaHead, .list (lambdaParameters.map Tree.atom), resultTree,
+                      .list (.atom macroHead :: firstAtomLists.map
+                        (fun atoms => Tree.list (atoms.map Tree.atom)))]) firstLambdaProfile.1
+                  cases caseFuel with
+                  | zero => simp [copyCasesWithMacros, operations] at tailCopy
+                  | succ bodyFuel =>
+                      have secondNamesEq :
+                          rowNames = caseParameters.map Atom.name :=
+                        Option.some.inj (secondNamesMatch.symm.trans
+                          (patternNames_atomList caseParameters))
+                      have distinctCaseParameters :
+                          Lexical.distinctNames (caseParameters.map Atom.name) = true := by
+                        rw [← secondNamesEq]
+                        exact secondDistinct
+                      have tailAccepted : copyCasesWithMacros macros (bodyFuel + 1 + 1)
+                          origin holes [] afterFirstBody
+                          [.list [.list (.atom secondConstructor :: caseParameters.map Tree.atom),
+                            .list [.atom lambdaHead, .list (lambdaParameters.map Tree.atom),
+                              resultTree, .list (.atom macroHead :: secondAtomLists.map
+                                (fun atoms => Tree.list (atoms.map Tree.atom)))]]]
+                          = some (copiedTail, final) := by
+                        simpa [copyCasesWithMacros] using tailCopy
+                      obtain ⟨_copiedParameters, freshenedNames, afterSecondPattern,
+                        copiedSecondBody, afterSecondBody, _emptyTail, _patternCopy,
+                        secondBodyCopy, _emptyTailCopy, _secondShape⟩ :=
+                        copyCasesWithMacros_pattern_parts macros (bodyFuel + 1) origin afterFirstBody
+                          final holes [] (.atom secondConstructor) (caseParameters.map Tree.atom)
+                          (.list [.atom lambdaHead, .list (lambdaParameters.map Tree.atom),
+                            resultTree, .list (.atom macroHead :: secondAtomLists.map
+                              (fun atoms => Tree.list (atoms.map Tree.atom)))]) [] copiedTail
+                          (caseParameters.map Atom.name) (patternNames_atomList caseParameters)
+                          distinctCaseParameters tailAccepted
+                      have secondBodyAccepted :
+                          copyWithMacros macros (bodyFuel + 1) origin holes freshenedNames
+                            afterSecondPattern
+                            (.list [.atom lambdaHead, .list (lambdaParameters.map Tree.atom),
+                              resultTree, .list (.atom macroHead :: secondAtomLists.map
+                                (fun atoms => Tree.list (atoms.map Tree.atom)))]) =
+                            some (copiedSecondBody, afterSecondBody) := by
+                        simpa [copyWithMacros] using secondBodyCopy
+                      have secondLambdaProfile :=
+                        copyWithMacros_lambda_literalMacroAtomLists_success_deepProfile_and_counter
+                          macros bodyFuel origin afterSecondPattern afterSecondBody holes freshenedNames
+                          lambdaHead macroHead (lambdaParameters.map Tree.atom) resultTree
+                          secondAtomLists copiedSecondBody lambdaForm lambdaNotMacro lambdaNotHole
+                          macroKnown macroHeadNotHole secondArgumentsSafe secondBodyAccepted
+                      have secondCaseProfile := deriveDeepCaseProfiles_singlePattern_ofBodyProfile
+                        macros holes (.atom secondConstructor) (caseParameters.map Tree.atom)
+                        (.list [.atom lambdaHead, .list (lambdaParameters.map Tree.atom), resultTree,
+                          .list (.atom macroHead :: secondAtomLists.map
+                            (fun atoms => Tree.list (atoms.map Tree.atom)))]) secondLambdaProfile.1
+                      cases firstResult :
+                          deriveRecursiveMacroCopyProfileInitializerCounterEvidenceDeepWithMacroCalls
+                            macros holes
+                            (.list [.atom lambdaHead, .list (lambdaParameters.map Tree.atom),
+                              resultTree, .list (.atom macroHead :: firstAtomLists.map
+                                (fun atoms => Tree.list (atoms.map Tree.atom)))]) with
+                      | none =>
+                          have impossible : False := by
+                            simpa [deriveRecursiveMacroCopyProfileCaseSourcesDeepWithMacroCalls,
+                              firstResult] using firstCaseProfile
+                          exact False.elim impossible
+                      | some firstEvidence =>
+                          cases secondResult :
+                              deriveRecursiveMacroCopyProfileInitializerCounterEvidenceDeepWithMacroCalls
+                                macros holes
+                                (.list [.atom lambdaHead, .list (lambdaParameters.map Tree.atom),
+                                  resultTree, .list (.atom macroHead :: secondAtomLists.map
+                                    (fun atoms => Tree.list (atoms.map Tree.atom)))]) with
+                          | none =>
+                              have impossible : False := by
+                                simpa [deriveRecursiveMacroCopyProfileCaseSourcesDeepWithMacroCalls,
+                                  secondResult] using secondCaseProfile
+                              exact False.elim impossible
+                          | some secondEvidence =>
+                              simp [deriveRecursiveMacroCopyProfileCaseSourcesDeepWithMacroCalls,
+                                firstResult, secondResult]
+
+
+set_option maxHeartbeats 2000000 in
+/-- Successful copying of two constructor rows derives case profiles when
+    each body is a lambda around a literal macro call with recursively
+    neutral arguments. The syntax grammar generates profiles; the sequential
+    case scan supplies fuel and pattern-binder facts. -/
+theorem copyCasesWithMacros_twoPatternLambdaRecursiveNeutralArgs_success_profiles
+    (macros : List String) (holes : Holes)
+    (firstConstructor secondConstructor lambdaHead macroHead : Atom)
+    (caseParameters lambdaParameters : List Atom) (resultTree : Tree)
+    (firstArguments secondArguments : List Tree)
+    (lambdaForm : lambdaHead.name = "lambda")
+    (lambdaNotMacro : macros.contains lambdaHead.name = false)
+    (lambdaNotHole : (lookup lambdaHead.name holes).isNone = true)
+    (macroKnown : macros.contains macroHead.name = true)
+    (macroHeadNotHole : (lookup macroHead.name holes).isNone = true)
+    (firstArgumentsSafe : CounterNeutralMacroTrees macros holes firstArguments)
+    (secondArgumentsSafe : CounterNeutralMacroTrees macros holes secondArguments)
+    (fuel origin fresh final : Nat) (copiedCases : List Tree)
+    (accepted : copyCasesWithMacros macros (fuel + 1) origin holes [] fresh
+      [.list [.list [.atom firstConstructor],
+          .list [.atom lambdaHead, .list (lambdaParameters.map Tree.atom), resultTree,
+            .list (.atom macroHead :: firstArguments)]],
+       .list [.list (.atom secondConstructor :: caseParameters.map Tree.atom),
+          .list [.atom lambdaHead, .list (lambdaParameters.map Tree.atom), resultTree,
+            .list (.atom macroHead :: secondArguments)]]] = some (copiedCases, final)) :
+    (deriveRecursiveMacroCopyProfileCaseSourcesDeepWithMacroCalls macros holes
+      [.list [.list [.atom firstConstructor],
+          .list [.atom lambdaHead, .list (lambdaParameters.map Tree.atom), resultTree,
+            .list (.atom macroHead :: firstArguments)]],
+       .list [.list (.atom secondConstructor :: caseParameters.map Tree.atom),
+          .list [.atom lambdaHead, .list (lambdaParameters.map Tree.atom), resultTree,
+            .list (.atom macroHead :: secondArguments)]]]).isSome = true := by
+  have rows := copyCasesWithMacros_success_caseRows macros (fuel + 1) origin holes [] fresh
+    ([.list [.list [.atom firstConstructor],
+        .list [.atom lambdaHead, .list (lambdaParameters.map Tree.atom), resultTree,
+          .list (.atom macroHead :: firstArguments)]],
+     .list [.list (.atom secondConstructor :: caseParameters.map Tree.atom),
+        .list [.atom lambdaHead, .list (lambdaParameters.map Tree.atom), resultTree,
+          .list (.atom macroHead :: secondArguments)]]]) copiedCases final accepted
+  cases rows with
+  | pattern _ _ _ tail _ _ _ tailRows =>
+      cases tailRows with
+      | pattern _ _ _ endRows rowNames secondNamesMatch secondDistinct endRowsProof =>
+          cases endRowsProof with
+          | nil =>
+              cases fuel with
+              | zero => simp [copyCasesWithMacros, operations] at accepted
+              | succ caseFuel =>
+                  obtain ⟨_copiedParameters, firstNames, afterFirstPattern,
+                    copiedFirstBody, afterFirstBody, copiedTail, _patternCopy,
+                    firstBodyCopy, tailCopy, _firstShape⟩ :=
+                    copyCasesWithMacros_pattern_parts macros (caseFuel + 1) origin fresh final
+                      holes [] (.atom firstConstructor) []
+                      (.list [.atom lambdaHead, .list (lambdaParameters.map Tree.atom), resultTree,
+                        .list (.atom macroHead :: firstArguments)])
+                      [.list [.list (.atom secondConstructor :: caseParameters.map Tree.atom),
+                        .list [.atom lambdaHead, .list (lambdaParameters.map Tree.atom), resultTree,
+                          .list (.atom macroHead :: secondArguments)]]]
+                      copiedCases [] (by rfl) (by decide) accepted
+                  have firstBodyAccepted :
+                      copyWithMacros macros (caseFuel + 1) origin holes firstNames
+                        afterFirstPattern
+                        (.list [.atom lambdaHead, .list (lambdaParameters.map Tree.atom),
+                          resultTree, .list (.atom macroHead :: firstArguments)]) =
+                          some (copiedFirstBody, afterFirstBody) := by
+                    simpa [copyWithMacros] using firstBodyCopy
+                  have firstLambdaProfile :=
+                    copyWithMacros_lambda_literalMacroRecursiveNeutralArgs_success_deepProfile_and_counter
+                      macros caseFuel origin afterFirstPattern afterFirstBody holes firstNames
+                      lambdaHead macroHead (lambdaParameters.map Tree.atom) resultTree
+                      firstArguments copiedFirstBody lambdaForm lambdaNotMacro lambdaNotHole
+                      macroKnown macroHeadNotHole firstArgumentsSafe firstBodyAccepted
+                  have firstCaseProfile := deriveDeepCaseProfiles_singlePattern_ofBodyProfile
+                    macros holes (.atom firstConstructor) []
+                    (.list [.atom lambdaHead, .list (lambdaParameters.map Tree.atom), resultTree,
+                      .list (.atom macroHead :: firstArguments)]) firstLambdaProfile.1
+                  cases caseFuel with
+                  | zero => simp [copyCasesWithMacros, operations] at tailCopy
+                  | succ bodyFuel =>
+                      have secondNamesEq :
+                          rowNames = caseParameters.map Atom.name :=
+                        Option.some.inj (secondNamesMatch.symm.trans
+                          (patternNames_atomList caseParameters))
+                      have distinctCaseParameters :
+                          Lexical.distinctNames (caseParameters.map Atom.name) = true := by
+                        rw [← secondNamesEq]
+                        exact secondDistinct
+                      have tailAccepted : copyCasesWithMacros macros (bodyFuel + 1 + 1)
+                          origin holes [] afterFirstBody
+                          [.list [.list (.atom secondConstructor :: caseParameters.map Tree.atom),
+                            .list [.atom lambdaHead, .list (lambdaParameters.map Tree.atom),
+                              resultTree, .list (.atom macroHead :: secondArguments)]]]
+                          = some (copiedTail, final) := by
+                        simpa [copyCasesWithMacros] using tailCopy
+                      obtain ⟨_copiedParameters, freshenedNames, afterSecondPattern,
+                        copiedSecondBody, afterSecondBody, _emptyTail, _patternCopy,
+                        secondBodyCopy, _emptyTailCopy, _secondShape⟩ :=
+                        copyCasesWithMacros_pattern_parts macros (bodyFuel + 1) origin afterFirstBody
+                          final holes [] (.atom secondConstructor) (caseParameters.map Tree.atom)
+                          (.list [.atom lambdaHead, .list (lambdaParameters.map Tree.atom),
+                            resultTree, .list (.atom macroHead :: secondArguments)]) [] copiedTail
+                          (caseParameters.map Atom.name) (patternNames_atomList caseParameters)
+                          distinctCaseParameters tailAccepted
+                      have secondBodyAccepted :
+                          copyWithMacros macros (bodyFuel + 1) origin holes freshenedNames
+                            afterSecondPattern
+                            (.list [.atom lambdaHead, .list (lambdaParameters.map Tree.atom),
+                              resultTree, .list (.atom macroHead :: secondArguments)]) =
+                            some (copiedSecondBody, afterSecondBody) := by
+                        simpa [copyWithMacros] using secondBodyCopy
+                      have secondLambdaProfile :=
+                        copyWithMacros_lambda_literalMacroRecursiveNeutralArgs_success_deepProfile_and_counter
+                          macros bodyFuel origin afterSecondPattern afterSecondBody holes freshenedNames
+                          lambdaHead macroHead (lambdaParameters.map Tree.atom) resultTree
+                          secondArguments copiedSecondBody lambdaForm lambdaNotMacro lambdaNotHole
+                          macroKnown macroHeadNotHole secondArgumentsSafe secondBodyAccepted
+                      have secondCaseProfile := deriveDeepCaseProfiles_singlePattern_ofBodyProfile
+                        macros holes (.atom secondConstructor) (caseParameters.map Tree.atom)
+                        (.list [.atom lambdaHead, .list (lambdaParameters.map Tree.atom), resultTree,
+                          .list (.atom macroHead :: secondArguments)]) secondLambdaProfile.1
+                      cases firstResult :
+                          deriveRecursiveMacroCopyProfileInitializerCounterEvidenceDeepWithMacroCalls
+                            macros holes
+                            (.list [.atom lambdaHead, .list (lambdaParameters.map Tree.atom),
+                              resultTree, .list (.atom macroHead :: firstArguments)]) with
+                      | none =>
+                          have impossible : False := by
+                            simpa [deriveRecursiveMacroCopyProfileCaseSourcesDeepWithMacroCalls,
+                              firstResult] using firstCaseProfile
+                          exact False.elim impossible
+                      | some firstEvidence =>
+                          cases secondResult :
+                              deriveRecursiveMacroCopyProfileInitializerCounterEvidenceDeepWithMacroCalls
+                                macros holes
+                                (.list [.atom lambdaHead, .list (lambdaParameters.map Tree.atom),
+                                  resultTree, .list (.atom macroHead :: secondArguments)]) with
+                          | none =>
+                              have impossible : False := by
+                                simpa [deriveRecursiveMacroCopyProfileCaseSourcesDeepWithMacroCalls,
+                                  secondResult] using secondCaseProfile
+                              exact False.elim impossible
+                          | some secondEvidence =>
+                              simp [deriveRecursiveMacroCopyProfileCaseSourcesDeepWithMacroCalls,
+                                firstResult, secondResult]
+
+
+/-- A successful atomic copy supplies its own zero-advance deep profile. This
+    is the base case for deriving match profiles from the successful root
+    copy, with the copy's symbolic fuel, origin, renames, and fresh counter. -/
+theorem copyWithMacros_atom_hasDeepProfile
+    (macros : List String) (fuel origin fresh : Nat) (holes : Holes)
+    (renames : Renames) (atom : Atom) (copied : Tree) (final : Nat)
+    (accepted : copyWithMacros macros fuel origin holes renames fresh
+      (.atom atom) = some (copied, final)) :
+    ∃ profile : CMacroCopy.CounterAdvancingInitializerAt macros holes
+        (.atom atom) 0,
+      deriveRecursiveMacroCopyProfileInitializerCounterEvidenceDeepWithMacroCalls
+        macros holes (.atom atom) = some ⟨0, profile⟩ ∧
+      final = fresh := by
+  have finalEq := copyWithMacros_atom_keeps_counter macros fuel origin holes renames
+    fresh atom copied final accepted
+  have profileResult :=
+    deriveRecursiveMacroCopyProfileInitializerCounterEvidenceDeepWithMacroCalls_atom_advance
+      macros holes atom
+  cases derived : deriveRecursiveMacroCopyProfileInitializerCounterEvidenceDeepWithMacroCalls
+      macros holes (.atom atom) with
+  | none => simp [derived] at profileResult
+  | some profile =>
+      rcases profile with ⟨advance, evidence⟩
+      have advanceZero : advance = 0 := by simpa [derived] using profileResult
+      subst advance
+      exact ⟨evidence, derived, finalEq⟩
+
+/-- A successful `copyMany` of a flat atom list yields deep tree-list
+    classifier acceptance. The proof follows the copier's symbolic fuel
+    recursion and derives each head's zero-advance profile from its actual
+    atomic copy success. -/
+theorem copyManyWithMacros_atomList_deepProfiles_ofSuccess
+    (macros : List String) (fuel origin fresh : Nat) (holes : Holes)
+    (renames : Renames) (atoms : List Atom) (copied : List Tree) (final : Nat)
+    (accepted : copyManyWithMacros macros fuel origin holes renames fresh
+      (atoms.map Tree.atom) = some (copied, final)) :
+    (deriveRecursiveMacroCopyProfileTreesDeepWithMacroCalls macros holes
+      (atoms.map Tree.atom)).isSome = true := by
+  induction fuel generalizing atoms origin renames fresh copied final with
+  | zero =>
+      cases atoms with
+      | nil => rfl
+      | cons atom tail => simp [copyManyWithMacros, operations] at accepted
+  | succ childFuel ih =>
+      cases atoms with
+      | nil => rfl
+      | cons atom tail =>
+          obtain ⟨copiedHead, copiedTail, middle, headCopy, tailCopy, _shape⟩ :=
+            copyManyWithMacros_cons_parts_succ macros childFuel origin holes renames fresh
+              (.atom atom) (tail.map Tree.atom) copied final accepted
+          obtain ⟨headProfile, headEquation, _headCounter⟩ :=
+            copyWithMacros_atom_hasDeepProfile macros childFuel origin fresh holes renames atom
+              copiedHead middle (by simpa [copyWithMacros] using headCopy)
+          have headAccepted :
+              (deriveRecursiveMacroCopyProfileInitializerCounterEvidenceDeepWithMacroCalls
+                macros holes (.atom atom)).isSome = true := by
+            simp [headEquation]
+          have tailAccepted := ih origin middle renames tail copiedTail final tailCopy
+          cases headDerived : deriveRecursiveMacroCopyProfileInitializerCounterEvidenceDeepWithMacroCalls
+              macros holes (.atom atom) with
+          | none => simp [headDerived] at headAccepted
+          | some headEvidence =>
+              cases tailDerived : deriveRecursiveMacroCopyProfileTreesDeepWithMacroCalls
+                  macros holes (tail.map Tree.atom) with
+              | none => simp [tailDerived] at tailAccepted
+              | some tailEvidence =>
+                  simp [deriveRecursiveMacroCopyProfileTreesDeepWithMacroCalls,
+                    headDerived, tailDerived]
 
 /-- The deepest tree-list classifier accepts any list whose elements have
     accepted initializer profiles. This packages the head/tail profile
@@ -7536,6 +8959,8 @@ theorem deriveRecursiveMacroCopyProfileInitializerCounterEvidenceDeep_correct
       macros holes tree with
   | none => simp [derived] at accepted
   | some profile => exact ⟨profile⟩
+
+
 
 theorem RootExpansionEvidence.final_ge_fresh_ofDeepCounterProfile
     {rules : List (Nat × Tree)} {fuel fresh final : Nat} {input output : Tree}
@@ -8457,6 +9882,18 @@ mutual
           (RecursiveMacroCopySources.toProfileSources macros holes tail tailEvidence)
 end
 
+/-- Existing counter-neutral recursive-copy sources are zero-advance
+    structural profile sources, and the deepest initializer classifier accepts
+    them without an additional profile argument. -/
+theorem deriveRecursiveMacroCopyProfileInitializerCounterEvidenceDeepWithMacroCalls_accepts_ofRecursiveSource
+    (macros : List String) (holes : Holes) (tree : Tree)
+    (source : RecursiveMacroCopySource macros holes tree) :
+    (deriveRecursiveMacroCopyProfileInitializerCounterEvidenceDeepWithMacroCalls
+      macros holes tree).isSome = true :=
+  deriveRecursiveMacroCopyProfileInitializerCounterEvidenceDeepWithMacroCalls_accepts_ofSource
+    macros holes tree 0
+      (RecursiveMacroCopySource.toProfileSource macros holes tree source)
+
 theorem RecursiveMacroCopyCaseSources.profileClassifierAccepts
     (macros : List String) (holes : Holes) (cases : List Tree)
     (sources : RecursiveMacroCopyCaseSources macros holes cases) :
@@ -8651,6 +10088,59 @@ noncomputable def CTypedMatchCasesCopyEvidence.finalCounterAndBinderTokens_ofDer
             ⟨evidence.final_eq_fresh_add_advances scrutineeAdvance casesAdvance
                 scrutineeProof casesProof,
               evidence.binderTokenEvidence_ofDerivedProfileSources casesAccepted⟩⟩
+
+/-- Existing recursive copier sources now feed the profile-based match
+counter path directly. A scrutinee source supplies its zero-advance profile;
+case sources establish profile-case classifier acceptance, after which the
+classifier constructs allocating case advances and binder-token evidence. -/
+noncomputable def CTypedMatchCasesCopyEvidence.finalCounterAndBinderTokens_ofRecursiveSources
+    {macros : List String} {caseRows : List Tree}
+    (evidence : CTypedMatchCasesCopyEvidence macros caseRows)
+    (scrutineeSource : RecursiveMacroCopySource macros evidence.holes
+      (.list evidence.scrutineeItems))
+    (caseSources : RecursiveMacroCopyCaseSources macros evidence.holes caseRows) :
+    Σ scrutineeAdvance, Σ casesAdvance,
+      Σ' _endpoint : evidence.final = evidence.fresh +
+        (scrutineeAdvance + casesAdvance),
+        CTypedMatchBinderTokenEvidence macros evidence.fresh evidence.afterScrutinee
+          evidence.final evidence.copiedCases := by
+  have scrutineeProfile := RecursiveMacroCopySource.toProfileSource
+    macros evidence.holes (.list evidence.scrutineeItems) scrutineeSource
+  have scrutineeAccepted := deriveRecursiveMacroCopyProfileInitializerCounterEvidence_accepts_ofSource
+    macros evidence.holes (.list evidence.scrutineeItems) 0 scrutineeProfile
+  have casesAccepted := caseSources.profileClassifierAccepts macros evidence.holes caseRows
+  exact evidence.finalCounterAndBinderTokens_ofDerivedProfiles
+    scrutineeAccepted casesAccepted
+
+/-- Root-indexed form of the source-to-profile bridge. Once the successful root
+match copy has been decomposed into `CTypedMatchCasesCopyEvidenceAt`, callers
+provide the legacy structural sources and receive both exact counter advances
+and binder-token evidence for that root copy. -/
+noncomputable def CTypedMatchCasesCopyEvidenceAt.finalCounterAndBinderTokens_ofRecursiveSources
+    {macros : List String} {holes : Holes} {scrutineeItems caseRows : List Tree}
+    {initialFresh : Nat}
+    (indexed : CTypedMatchCasesCopyEvidenceAt macros holes scrutineeItems caseRows initialFresh)
+    (scrutineeSource : RecursiveMacroCopySource macros holes (.list scrutineeItems))
+    (caseSources : RecursiveMacroCopyCaseSources macros holes caseRows) :
+    Σ scrutineeAdvance, Σ casesAdvance,
+      Σ' _endpoint : indexed.evidence.final = initialFresh +
+        (scrutineeAdvance + casesAdvance),
+        CTypedMatchBinderTokenEvidence macros initialFresh
+          indexed.evidence.afterScrutinee indexed.evidence.final
+          indexed.evidence.copiedCases := by
+  have scrutineeSource' : RecursiveMacroCopySource macros indexed.evidence.holes
+      (.list indexed.evidence.scrutineeItems) := by
+    rw [indexed.holesEq, indexed.scrutineeItemsEq]
+    exact scrutineeSource
+  have caseSources' : RecursiveMacroCopyCaseSources macros indexed.evidence.holes caseRows := by
+    rw [indexed.holesEq]
+    exact caseSources
+  have generated := indexed.evidence.finalCounterAndBinderTokens_ofRecursiveSources
+    scrutineeSource' caseSources'
+  rcases generated with ⟨scrutineeAdvance, casesAdvance, endpoint, tokens⟩
+  have freshEq : initialFresh = indexed.evidence.fresh := indexed.freshEq.symm
+  exact ⟨scrutineeAdvance, casesAdvance, by simpa [freshEq] using endpoint,
+    by simpa [freshEq] using tokens⟩
 
 def CTypedMatchCasesCopyEvidence.binderTokenEvidence_ofRecursiveSources
     {macros : List String} {caseRows : List Tree}
@@ -8881,6 +10371,106 @@ structure CTypedProfileMatchDispatchResult
   typedStep : CTypedStep ruleSet (typedOutputCorresponds environment) source target
     arguments result
 
+/-- Any root-derived typed match dispatch result yields a one-edge finite
+    typed trace, and therefore the corresponding `Expands` proof. -/
+theorem CTypedProfileMatchDispatchResult.singleStepExpands
+    (dispatch : CTypedProfileMatchDispatchResult ruleSet scrutineeItems caseRows
+      source target environment arguments result) :
+    Expands ruleSet dispatch.typedStep.input dispatch.typedStep.output := by
+  exact c_typed_trace_simulates_expands
+    (.more dispatch.typedStep (.done dispatch.typedStep.output))
+
+/- Atomic match scrutinees need their own copy package: the older match
+   package stores a list scrutinee and therefore represents only `.list items`. -/
+structure CTypedAtomScrutineeMatchCopyEvidence (macros : List String)
+    (caseRows : List Tree) where
+  fuel : Nat
+  origin : Nat
+  fresh : Nat
+  final : Nat
+  holes : Holes
+  scrutineeAtom : Atom
+  copiedScrutinee : Tree
+  afterScrutinee : Nat
+  copiedCases : List Tree
+  scrutineeCopy : (operations macros fuel).copy origin holes [] fresh
+    (.atom scrutineeAtom) = some (copiedScrutinee, afterScrutinee)
+  casesCopy : (operations macros fuel).copyCases origin holes [] afterScrutinee
+    caseRows = some (copiedCases, final)
+
+theorem CTypedAtomScrutineeMatchCopyEvidence.caseRowsValid
+    {macros : List String} {caseRows : List Tree}
+    (evidence : CTypedAtomScrutineeMatchCopyEvidence macros caseRows) :
+    NLisp.MacroTermination.CaseRows caseRows := by
+  apply NLisp.MacroTermination.copyCasesWithMacros_success_caseRows
+    macros evidence.fuel evidence.origin evidence.holes [] evidence.afterScrutinee
+    caseRows evidence.copiedCases evidence.final
+  simpa [copyCasesWithMacros] using evidence.casesCopy
+
+theorem CTypedAtomScrutineeMatchCopyEvidence.final_eq_fresh_add_advance
+    {macros : List String} {caseRows : List Tree}
+    (evidence : CTypedAtomScrutineeMatchCopyEvidence macros caseRows)
+    (advance : Nat)
+    (sources : RecursiveMacroCopyProfileCaseSources macros evidence.holes caseRows advance) :
+    evidence.final = evidence.fresh + advance := by
+  have scrutineeCounter := copyWithMacros_atom_keeps_counter macros evidence.fuel
+    evidence.origin evidence.holes [] evidence.fresh evidence.scrutineeAtom
+    evidence.copiedScrutinee evidence.afterScrutinee (by
+      change copyWithMacros macros evidence.fuel evidence.origin evidence.holes []
+        evidence.fresh (.atom evidence.scrutineeAtom) =
+        some (evidence.copiedScrutinee, evidence.afterScrutinee)
+      exact evidence.scrutineeCopy)
+  have caseCounter := CMacroCopy.copyCasesWithMacros_advancingAt_counter macros
+    evidence.fuel evidence.origin evidence.holes [] evidence.afterScrutinee caseRows
+    evidence.copiedCases evidence.final advance
+    (sources.counterAdvancingAt macros evidence.holes caseRows advance)
+    (by simpa [copyCasesWithMacros] using evidence.casesCopy)
+  omega
+
+noncomputable def CTypedAtomScrutineeMatchCopyEvidence.binderTokenEvidence_ofProfileSources
+    {macros : List String} {caseRows : List Tree}
+    (evidence : CTypedAtomScrutineeMatchCopyEvidence macros caseRows)
+    (advance : Nat)
+    (sources : RecursiveMacroCopyProfileCaseSources macros evidence.holes caseRows advance) :
+    CTypedMatchBinderTokenEvidence macros evidence.fresh evidence.afterScrutinee
+      evidence.final evidence.copiedCases := by
+  have tokenSchedule := copyCasesWithMacros_profile_tokenSchedule macros evidence.fuel
+    evidence.origin evidence.holes [] evidence.afterScrutinee caseRows evidence.copiedCases
+    evidence.final advance sources (by simpa [copyCasesWithMacros] using evidence.casesCopy)
+  have finalCounter := CMacroCopy.copyCasesWithMacros_advancingAt_counter macros evidence.fuel
+    evidence.origin evidence.holes [] evidence.afterScrutinee caseRows evidence.copiedCases
+    evidence.final advance (sources.counterAdvancingAt macros evidence.holes caseRows advance)
+    (by simpa [copyCasesWithMacros] using evidence.casesCopy)
+  refine ⟨?_, ?_, ?_⟩
+  · rw [tokenSchedule]
+    exact sources.tokenSchedule_unique evidence.afterScrutinee
+  · intro sourceToken sourceClass
+    rw [tokenSchedule]
+    intro member
+    have generatedClass := sources.tokenSchedule_reservedClass
+      evidence.afterScrutinee sourceToken member
+    omega
+  · intro token member
+    rw [tokenSchedule] at member
+    obtain ⟨counter, lower, upper, tokenEq⟩ :=
+      sources.tokenSchedule_within_interval evidence.afterScrutinee token member
+    exact ⟨counter, lower, by rw [finalCounter]; omega, tokenEq⟩
+
+structure CTypedAtomScrutineeMatchDispatchResult
+    (ruleSet : List (Nat × Tree)) (caseRows : List Tree)
+    (source target : NLisp.ScopedSyntax.Scope)
+    (environment : TypedHoleEnvironment (NLisp.ScopedSyntax.types target))
+    (arguments : List MacroTy) (result : MacroTy) where
+  copyEvidence : CTypedAtomScrutineeMatchCopyEvidence (macroNames ruleSet) caseRows
+  caseRowsValid : NLisp.MacroTermination.CaseRows caseRows
+  caseAdvance : Nat
+  tokenEvidence : CTypedMatchBinderTokenEvidence (macroNames ruleSet)
+    copyEvidence.fresh copyEvidence.afterScrutinee copyEvidence.final
+    copyEvidence.copiedCases
+  counterEquation : copyEvidence.final = copyEvidence.fresh + caseAdvance
+  typedStep : CTypedStep ruleSet (typedOutputCorresponds environment) source target
+    arguments result
+
 noncomputable def CTypedStep.withAutoMatchTemplateOfDerivedProfiles_dispatch
     (ruleSet : List (Nat × Tree))
     (source target : NLisp.ScopedSyntax.Scope)
@@ -8973,6 +10563,2032 @@ noncomputable def CTypedStep.withAutoMatchTemplateOfDerivedProfiles_dispatch
         outputRead typedOutput duplicatedHole scopeBoundary
       exact ⟨copyEvidence, copyEvidence.caseRowsValid, scrutineeAdvance, casesAdvance, tokenEvidence,
         counterEquation, typedStep⟩
+
+/-- Profile flags are inferred for a singleton default match whose scrutinee
+    is the empty list and whose case body is atomic. This gives a root-driven
+    dispatch entry point for a small concrete template family without asking
+    the caller to restate either classifier acceptance result. -/
+noncomputable def CTypedStep.withAutoMatchTemplateOfDerivedProfiles_dispatch_emptyScrutinee_defaultAtom
+    (ruleSet : List (Nat × Tree))
+    (source target : NLisp.ScopedSyntax.Scope)
+    (environment : TypedHoleEnvironment (NLisp.ScopedSyntax.types target))
+    (arguments : List MacroTy) (result : MacroTy)
+    (fuel fresh : Nat) (input output : Tree) (final : Nat)
+    (root : NLisp.MacroReferenceModel.RootExpansionEvidence
+      ruleSet fuel fresh input output final)
+    (matchHead bodyAtom : Atom)
+    (templateShape : root.template = .list
+      [.atom matchHead, .list [], .list [.list [], .atom bodyAtom]])
+    (matchForm : matchHead.name = "match")
+    (dedicatedDispatch : (macroNames ruleSet).contains matchHead.name = false ∨
+      (lookup matchHead.name root.holes).isSome = true)
+    (typed : TypedMacroStep (NLisp.ScopedSyntax.types target) arguments result)
+    (outputExpr : MacroExpr (NLisp.ScopedSyntax.types target) result)
+    (outputRead : readTypedOutput environment output = some ⟨result, outputExpr⟩)
+    (typedOutput : typed.output.erase = outputExpr.erase)
+    (duplicatedHole : TypedHoleDuplicationCondition
+      (typedOutputCorresponds environment) root.holes root.template typed)
+    (scopeBoundary : CTypedScopeBoundary source target) :
+    CTypedProfileMatchDispatchResult ruleSet [] [.list [.list [], .atom bodyAtom]]
+      source target environment arguments result := by
+  exact CTypedStep.withAutoMatchTemplateOfDerivedProfiles_dispatch ruleSet source target
+    environment arguments result fuel fresh input output final root matchHead []
+    (.list [.list [], .atom bodyAtom]) []
+    (by simpa using templateShape) matchForm dedicatedDispatch (by rfl) (by rfl)
+    typed outputExpr outputRead typedOutput duplicatedHole scopeBoundary
+
+/-- From a successful root match copy, derive the profile flags for an empty
+    scrutinee and a singleton default case whose body is a lambda over a flat
+    atom list. This uses the match and case copier decompositions followed by
+    the lambda success theorem; no intermediate copy result or profile flag is
+    an input. -/
+theorem RootExpansionEvidence.emptyScrutinee_defaultLambdaAtomListProfiles
+    (ruleSet : List (Nat × Tree)) (fuel fresh : Nat) (input output : Tree)
+    (final : Nat)
+    (root : NLisp.MacroReferenceModel.RootExpansionEvidence
+      ruleSet fuel fresh input output final)
+    (matchHead lambdaHead : Atom) (parameters : List Tree) (resultTree : Tree)
+    (bodyAtoms : List Atom)
+    (templateShape : root.template = .list
+      [.atom matchHead, .list [],
+        .list [.list [], .list [.atom lambdaHead, .list parameters, resultTree,
+          .list (bodyAtoms.map Tree.atom)]]])
+    (matchForm : matchHead.name = "match")
+    (dedicatedDispatch : (macroNames ruleSet).contains matchHead.name = false ∨
+      (lookup matchHead.name root.holes).isSome = true)
+    (lambdaForm : lambdaHead.name = "lambda")
+    (lambdaNotMacro : (macroNames ruleSet).contains lambdaHead.name = false)
+    (lambdaNotHole : (lookup lambdaHead.name root.holes).isNone = true)
+    (bodySafe : CMacroCopy.counterNeutralListHead (macroNames ruleSet)
+      (bodyAtoms.map Tree.atom) = true) :
+    (deriveRecursiveMacroCopyProfileInitializerCounterEvidenceDeepWithMacroCalls
+      (macroNames ruleSet) root.holes (.list [])).isSome = true ∧
+    (deriveRecursiveMacroCopyProfileCaseSourcesDeepWithMacroCalls (macroNames ruleSet)
+      root.holes
+      [.list [.list [], .list [.atom lambdaHead, .list parameters, resultTree,
+        .list (bodyAtoms.map Tree.atom)]]]).isSome = true := by
+  have fuelPositive := NLisp.MacroReferenceModel.RootExpansionEvidence.fuel_positive root
+  cases fuel with
+  | zero => omega
+  | succ matchFuel =>
+      have rootCopy : copyWithMacros (macroNames ruleSet) (matchFuel + 1)
+          root.origin root.holes [] fresh
+          (.list [.atom matchHead, .list [],
+            .list [.list [], .list [.atom lambdaHead, .list parameters, resultTree,
+              .list (bodyAtoms.map Tree.atom)]]]) = some (output, final) := by
+        rw [← templateShape]
+        exact root.copied
+      have matchParts : ∃ copiedScrutinee afterScrutinee copiedCases,
+          (operations (macroNames ruleSet) matchFuel).copy root.origin root.holes [] fresh
+            (.list []) = some (copiedScrutinee, afterScrutinee) ∧
+          (operations (macroNames ruleSet) matchFuel).copyCases root.origin root.holes []
+            afterScrutinee
+            [.list [.list [], .list [.atom lambdaHead, .list parameters, resultTree,
+              .list (bodyAtoms.map Tree.atom)]]] = some (copiedCases, final) ∧
+          output = .list (.atom matchHead :: copiedScrutinee :: copiedCases) := by
+        cases matchHole : lookup matchHead.name root.holes with
+        | some substitutedHead =>
+            exact NLisp.MacroTermination.copyWithMacros_match_hole_head_default_parts
+              (macroNames ruleSet) matchFuel root.origin fresh final root.holes [] matchHead []
+              (.list [.list [], .list [.atom lambdaHead, .list parameters, resultTree,
+                .list (bodyAtoms.map Tree.atom)]]) output substitutedHead matchForm matchHole
+              rootCopy
+        | none =>
+            have matchNotMacro : (macroNames ruleSet).contains matchHead.name = false := by
+              rcases dedicatedDispatch with notMacro | matchIsHole
+              · exact notMacro
+              · simp [matchHole] at matchIsHole
+            exact NLisp.MacroTermination.copyWithMacros_match_default_parts
+              (macroNames ruleSet) matchFuel root.origin fresh final root.holes [] matchHead []
+              (.list [.list [], .list [.atom lambdaHead, .list parameters, resultTree,
+                .list (bodyAtoms.map Tree.atom)]]) output matchForm matchNotMacro
+              (by simp [matchHole]) rootCopy
+      rcases matchParts with ⟨copiedScrutinee, afterScrutinee, copiedCases,
+        _scrutineeCopy, casesCopy, _outputShape⟩
+      cases matchFuel with
+      | zero => simp [copyCasesWithMacros, operations] at casesCopy
+      | succ caseFuel =>
+          obtain ⟨copiedBody, afterBody, _copiedTail, bodyCopy, _tailCopy, _caseShape⟩ :=
+            copyCasesWithMacros_default_parts (macroNames ruleSet) caseFuel root.origin
+              afterScrutinee final root.holes []
+              (.list [.atom lambdaHead, .list parameters, resultTree,
+                .list (bodyAtoms.map Tree.atom)]) [] copiedCases casesCopy
+          cases caseFuel with
+          | zero => simp [copyWithMacros, operations] at bodyCopy
+          | succ lambdaFuel =>
+              have lambdaCopy : copyWithMacros (macroNames ruleSet) (lambdaFuel + 1)
+                  root.origin root.holes [] afterScrutinee
+                  (.list [.atom lambdaHead, .list parameters, resultTree,
+                    .list (bodyAtoms.map Tree.atom)]) = some (copiedBody, afterBody) := by
+                simpa [copyWithMacros] using bodyCopy
+              have lambdaProfile := copyWithMacros_lambda_atomListBody_success_deepProfile_and_counter
+                (macroNames ruleSet) lambdaFuel root.origin afterScrutinee afterBody root.holes []
+                lambdaHead parameters resultTree bodyAtoms copiedBody lambdaForm lambdaNotMacro
+                lambdaNotHole bodySafe lambdaCopy
+              exact ⟨by rfl,
+                deriveDeepCaseProfiles_singleDefault_ofBodyProfile (macroNames ruleSet)
+                  root.holes (.list [.atom lambdaHead, .list parameters, resultTree,
+                    .list (bodyAtoms.map Tree.atom)]) lambdaProfile.1⟩
+
+/-- Root-derived profiles for a singleton default match whose body is a
+    lambda around a literal macro call. The root copy is decomposed using the
+    existing match and case-row lemmas; the lambda theorem builds its profile
+    from the nested call syntax and composes binder allocation with the call's
+    symbolic counter advance. -/
+theorem RootExpansionEvidence.emptyScrutinee_defaultLambdaLiteralMacroAtomListsProfiles
+    (ruleSet : List (Nat × Tree)) (fuel fresh : Nat) (input output : Tree)
+    (final : Nat)
+    (root : NLisp.MacroReferenceModel.RootExpansionEvidence
+      ruleSet fuel fresh input output final)
+    (matchHead lambdaHead macroHead : Atom) (parameters : List Tree)
+    (resultTree : Tree) (atomLists : List (List Atom))
+    (templateShape : root.template = .list
+      [.atom matchHead, .list [],
+        .list [.list [], .list [.atom lambdaHead, .list parameters, resultTree,
+          .list (.atom macroHead :: atomLists.map
+            (fun atoms => Tree.list (atoms.map Tree.atom)))]]])
+    (matchForm : matchHead.name = "match")
+    (dedicatedDispatch : (macroNames ruleSet).contains matchHead.name = false ∨
+      (lookup matchHead.name root.holes).isSome = true)
+    (lambdaForm : lambdaHead.name = "lambda")
+    (lambdaNotMacro : (macroNames ruleSet).contains lambdaHead.name = false)
+    (lambdaNotHole : (lookup lambdaHead.name root.holes).isNone = true)
+    (macroKnown : (macroNames ruleSet).contains macroHead.name = true)
+    (macroHeadNotHole : (lookup macroHead.name root.holes).isNone = true)
+    (argumentsHeadSafe : ∀ atoms, atoms ∈ atomLists →
+      CMacroCopy.counterNeutralListHead (macroNames ruleSet) (atoms.map Tree.atom) = true) :
+    (deriveRecursiveMacroCopyProfileInitializerCounterEvidenceDeepWithMacroCalls
+      (macroNames ruleSet) root.holes (.list [])).isSome = true ∧
+    (deriveRecursiveMacroCopyProfileCaseSourcesDeepWithMacroCalls (macroNames ruleSet)
+      root.holes
+      [.list [.list [], .list [.atom lambdaHead, .list parameters, resultTree,
+        .list (.atom macroHead :: atomLists.map
+          (fun atoms => Tree.list (atoms.map Tree.atom)))]]]).isSome = true := by
+  have fuelPositive := NLisp.MacroReferenceModel.RootExpansionEvidence.fuel_positive root
+  cases fuel with
+  | zero => omega
+  | succ matchFuel =>
+      have rootCopy : copyWithMacros (macroNames ruleSet) (matchFuel + 1)
+          root.origin root.holes [] fresh
+          (.list [.atom matchHead, .list [],
+            .list [.list [], .list [.atom lambdaHead, .list parameters, resultTree,
+              .list (.atom macroHead :: atomLists.map
+                (fun atoms => Tree.list (atoms.map Tree.atom)))]]]) = some (output, final) := by
+        rw [← templateShape]
+        exact root.copied
+      have matchParts : ∃ copiedScrutinee afterScrutinee copiedCases,
+          (operations (macroNames ruleSet) matchFuel).copy root.origin root.holes [] fresh
+            (.list []) = some (copiedScrutinee, afterScrutinee) ∧
+          (operations (macroNames ruleSet) matchFuel).copyCases root.origin root.holes []
+            afterScrutinee
+            [.list [.list [], .list [.atom lambdaHead, .list parameters, resultTree,
+              .list (.atom macroHead :: atomLists.map
+                (fun atoms => Tree.list (atoms.map Tree.atom)))]]] = some (copiedCases, final) ∧
+          output = .list (.atom matchHead :: copiedScrutinee :: copiedCases) := by
+        cases matchHole : lookup matchHead.name root.holes with
+        | some substitutedHead =>
+            exact NLisp.MacroTermination.copyWithMacros_match_hole_head_default_parts
+              (macroNames ruleSet) matchFuel root.origin fresh final root.holes [] matchHead []
+              (.list [.list [], .list [.atom lambdaHead, .list parameters, resultTree,
+                .list (.atom macroHead :: atomLists.map
+                  (fun atoms => Tree.list (atoms.map Tree.atom))) ]]) output substitutedHead
+              matchForm matchHole rootCopy
+        | none =>
+            have matchNotMacro : (macroNames ruleSet).contains matchHead.name = false := by
+              rcases dedicatedDispatch with notMacro | matchIsHole
+              · exact notMacro
+              · simp [matchHole] at matchIsHole
+            exact NLisp.MacroTermination.copyWithMacros_match_default_parts
+              (macroNames ruleSet) matchFuel root.origin fresh final root.holes [] matchHead []
+              (.list [.list [], .list [.atom lambdaHead, .list parameters, resultTree,
+                .list (.atom macroHead :: atomLists.map
+                  (fun atoms => Tree.list (atoms.map Tree.atom))) ]]) output matchForm matchNotMacro
+              (by simp [matchHole]) rootCopy
+      rcases matchParts with ⟨_copiedScrutinee, afterScrutinee, copiedCases,
+        _scrutineeCopy, casesCopy, _outputShape⟩
+      cases matchFuel with
+      | zero => simp [copyCasesWithMacros, operations] at casesCopy
+      | succ caseFuel =>
+          have casesAccepted : copyCasesWithMacros (macroNames ruleSet) (caseFuel + 1)
+              root.origin root.holes [] afterScrutinee
+              [.list [.list [], .list [.atom lambdaHead, .list parameters, resultTree,
+                .list (.atom macroHead :: atomLists.map
+                  (fun atoms => Tree.list (atoms.map Tree.atom)))]]]
+              = some (copiedCases, final) := by
+            simpa [copyCasesWithMacros] using casesCopy
+          obtain ⟨copiedBody, afterBody, _copiedTail, bodyCopy, _tailCopy, _caseShape⟩ :=
+            copyCasesWithMacros_default_parts (macroNames ruleSet) caseFuel root.origin
+              afterScrutinee final root.holes []
+              (.list [.atom lambdaHead, .list parameters, resultTree,
+                .list (.atom macroHead :: atomLists.map
+                  (fun atoms => Tree.list (atoms.map Tree.atom)))]) [] copiedCases casesAccepted
+          cases caseFuel with
+          | zero => simp [copyWithMacros, operations] at bodyCopy
+          | succ lambdaFuel =>
+              have lambdaCopy : copyWithMacros (macroNames ruleSet) (lambdaFuel + 1)
+                  root.origin root.holes [] afterScrutinee
+                  (.list [.atom lambdaHead, .list parameters, resultTree,
+                    .list (.atom macroHead :: atomLists.map
+                      (fun atoms => Tree.list (atoms.map Tree.atom)))]) =
+                    some (copiedBody, afterBody) := by
+                simpa [copyWithMacros] using bodyCopy
+              have lambdaProfile :=
+                copyWithMacros_lambda_literalMacroAtomLists_success_deepProfile_and_counter
+                  (macroNames ruleSet) lambdaFuel root.origin afterScrutinee afterBody root.holes []
+                  lambdaHead macroHead parameters resultTree atomLists copiedBody lambdaForm
+                  lambdaNotMacro lambdaNotHole macroKnown macroHeadNotHole argumentsHeadSafe
+                  lambdaCopy
+              exact ⟨by rfl,
+                deriveDeepCaseProfiles_singleDefault_ofBodyProfile (macroNames ruleSet)
+                  root.holes
+                  (.list [.atom lambdaHead, .list parameters, resultTree,
+                    .list (.atom macroHead :: atomLists.map
+                      (fun atoms => Tree.list (atoms.map Tree.atom)))]) lambdaProfile.1⟩
+
+/-- Root-driven typed dispatch for the same recursively profiled singleton
+    match family. It removes both classifier acceptance flags from the caller;
+    the remaining typed-output, duplicate-hole, and scope premises identify the
+    typed interpretation of this selected root step. -/
+noncomputable def CTypedStep.withAutoMatchTemplateOfDerivedProfiles_dispatch_emptyScrutinee_defaultLambdaAtomList
+    (ruleSet : List (Nat × Tree))
+    (source target : NLisp.ScopedSyntax.Scope)
+    (environment : TypedHoleEnvironment (NLisp.ScopedSyntax.types target))
+    (arguments : List MacroTy) (result : MacroTy)
+    (fuel fresh : Nat) (input output : Tree) (final : Nat)
+    (root : NLisp.MacroReferenceModel.RootExpansionEvidence
+      ruleSet fuel fresh input output final)
+    (matchHead lambdaHead : Atom) (parameters : List Tree) (resultTree : Tree)
+    (bodyAtoms : List Atom)
+    (templateShape : root.template = .list
+      [.atom matchHead, .list [],
+        .list [.list [], .list [.atom lambdaHead, .list parameters, resultTree,
+          .list (bodyAtoms.map Tree.atom)]]])
+    (matchForm : matchHead.name = "match")
+    (dedicatedDispatch : (macroNames ruleSet).contains matchHead.name = false ∨
+      (lookup matchHead.name root.holes).isSome = true)
+    (lambdaForm : lambdaHead.name = "lambda")
+    (lambdaNotMacro : (macroNames ruleSet).contains lambdaHead.name = false)
+    (lambdaNotHole : (lookup lambdaHead.name root.holes).isNone = true)
+    (bodySafe : CMacroCopy.counterNeutralListHead (macroNames ruleSet)
+      (bodyAtoms.map Tree.atom) = true)
+    (typed : TypedMacroStep (NLisp.ScopedSyntax.types target) arguments result)
+    (outputExpr : MacroExpr (NLisp.ScopedSyntax.types target) result)
+    (outputRead : readTypedOutput environment output = some ⟨result, outputExpr⟩)
+    (typedOutput : typed.output.erase = outputExpr.erase)
+    (duplicatedHole : TypedHoleDuplicationCondition
+      (typedOutputCorresponds environment) root.holes root.template typed)
+    (scopeBoundary : CTypedScopeBoundary source target) :
+    CTypedProfileMatchDispatchResult ruleSet []
+      [.list [.list [], .list [.atom lambdaHead, .list parameters, resultTree,
+        .list (bodyAtoms.map Tree.atom)]]]
+      source target environment arguments result := by
+  obtain ⟨scrutineeAccepted, caseProfilesAccepted⟩ :=
+    RootExpansionEvidence.emptyScrutinee_defaultLambdaAtomListProfiles ruleSet fuel fresh
+      input output final root matchHead lambdaHead parameters resultTree bodyAtoms templateShape
+      matchForm dedicatedDispatch lambdaForm lambdaNotMacro lambdaNotHole bodySafe
+  exact CTypedStep.withAutoMatchTemplateOfDerivedProfiles_dispatch ruleSet source target
+    environment arguments result fuel fresh input output final root matchHead []
+    (.list [.list [], .list [.atom lambdaHead, .list parameters, resultTree,
+      .list (bodyAtoms.map Tree.atom)]]) []
+    (by simpa using templateShape) matchForm dedicatedDispatch scrutineeAccepted
+    caseProfilesAccepted typed outputExpr outputRead typedOutput duplicatedHole scopeBoundary
+
+/-- Typed root-driven match dispatch for a singleton default case whose body
+    is a lambda containing a literal macro call over atom lists. Both profile
+    acceptance flags are obtained from the successful root copy; only the
+    typed output, duplication, and scope boundary obligations remain explicit. -/
+noncomputable def CTypedStep.withAutoMatchTemplateOfDerivedProfiles_dispatch_emptyScrutinee_defaultLambdaLiteralMacroAtomLists
+    (ruleSet : List (Nat × Tree))
+    (source target : NLisp.ScopedSyntax.Scope)
+    (environment : TypedHoleEnvironment (NLisp.ScopedSyntax.types target))
+    (arguments : List MacroTy) (result : MacroTy)
+    (fuel fresh : Nat) (input output : Tree) (final : Nat)
+    (root : NLisp.MacroReferenceModel.RootExpansionEvidence
+      ruleSet fuel fresh input output final)
+    (matchHead lambdaHead macroHead : Atom) (parameters : List Tree)
+    (resultTree : Tree) (atomLists : List (List Atom))
+    (templateShape : root.template = .list
+      [.atom matchHead, .list [],
+        .list [.list [], .list [.atom lambdaHead, .list parameters, resultTree,
+          .list (.atom macroHead :: atomLists.map
+            (fun atoms => Tree.list (atoms.map Tree.atom)))]]])
+    (matchForm : matchHead.name = "match")
+    (dedicatedDispatch : (macroNames ruleSet).contains matchHead.name = false ∨
+      (lookup matchHead.name root.holes).isSome = true)
+    (lambdaForm : lambdaHead.name = "lambda")
+    (lambdaNotMacro : (macroNames ruleSet).contains lambdaHead.name = false)
+    (lambdaNotHole : (lookup lambdaHead.name root.holes).isNone = true)
+    (macroKnown : (macroNames ruleSet).contains macroHead.name = true)
+    (macroHeadNotHole : (lookup macroHead.name root.holes).isNone = true)
+    (argumentsHeadSafe : ∀ atoms, atoms ∈ atomLists →
+      CMacroCopy.counterNeutralListHead (macroNames ruleSet) (atoms.map Tree.atom) = true)
+    (typed : TypedMacroStep (NLisp.ScopedSyntax.types target) arguments result)
+    (outputExpr : MacroExpr (NLisp.ScopedSyntax.types target) result)
+    (outputRead : readTypedOutput environment output = some ⟨result, outputExpr⟩)
+    (typedOutput : typed.output.erase = outputExpr.erase)
+    (duplicatedHole : TypedHoleDuplicationCondition
+      (typedOutputCorresponds environment) root.holes root.template typed)
+    (scopeBoundary : CTypedScopeBoundary source target) :
+    CTypedProfileMatchDispatchResult ruleSet []
+      [.list [.list [], .list [.atom lambdaHead, .list parameters, resultTree,
+        .list (.atom macroHead :: atomLists.map
+          (fun atoms => Tree.list (atoms.map Tree.atom)))]]]
+      source target environment arguments result := by
+  obtain ⟨scrutineeAccepted, caseProfilesAccepted⟩ :=
+    RootExpansionEvidence.emptyScrutinee_defaultLambdaLiteralMacroAtomListsProfiles ruleSet fuel
+      fresh input output final root matchHead lambdaHead macroHead parameters resultTree atomLists
+      templateShape matchForm dedicatedDispatch lambdaForm lambdaNotMacro lambdaNotHole
+      macroKnown macroHeadNotHole argumentsHeadSafe
+  exact CTypedStep.withAutoMatchTemplateOfDerivedProfiles_dispatch ruleSet source target
+    environment arguments result fuel fresh input output final root matchHead []
+    (.list [.list [], .list [.atom lambdaHead, .list parameters, resultTree,
+      .list (.atom macroHead :: atomLists.map
+        (fun atoms => Tree.list (atoms.map Tree.atom))) ]]) []
+    (by simpa using templateShape) matchForm dedicatedDispatch scrutineeAccepted
+    caseProfilesAccepted typed outputExpr outputRead typedOutput duplicatedHole scopeBoundary
+
+/-- Root-driven profile derivation for a default match case whose body is a
+    literal macro call with a flat list of atomic arguments. The root success
+    supplies the actual case-copy success; the named literal-call profile
+    theorem then constructs the recursive profile without caller copy output. -/
+theorem RootExpansionEvidence.atomListScrutinee_defaultLiteralMacroAtomArgsProfiles
+    (ruleSet : List (Nat × Tree)) (fuel fresh : Nat) (input output : Tree)
+    (final : Nat)
+    (root : NLisp.MacroReferenceModel.RootExpansionEvidence
+      ruleSet fuel fresh input output final)
+    (matchHead macroHead : Atom) (scrutineeAtoms atoms : List Atom)
+    (templateShape : root.template = .list
+      [.atom matchHead, .list (scrutineeAtoms.map Tree.atom),
+        .list [.list [], .list (.atom macroHead :: atoms.map Tree.atom)]])
+    (matchForm : matchHead.name = "match")
+    (dedicatedDispatch : (macroNames ruleSet).contains matchHead.name = false ∨
+      (lookup matchHead.name root.holes).isSome = true)
+    (macroKnown : (macroNames ruleSet).contains macroHead.name = true)
+    (macroHeadNotHole : (lookup macroHead.name root.holes).isNone = true)
+    (scrutineeSafe : CMacroCopy.counterNeutralListHead (macroNames ruleSet)
+      (scrutineeAtoms.map Tree.atom) = true) :
+    (deriveRecursiveMacroCopyProfileInitializerCounterEvidenceDeepWithMacroCalls
+      (macroNames ruleSet) root.holes (.list (scrutineeAtoms.map Tree.atom))).isSome = true ∧
+    (deriveRecursiveMacroCopyProfileCaseSourcesDeepWithMacroCalls (macroNames ruleSet)
+      root.holes
+      [.list [.list [], .list (.atom macroHead :: atoms.map Tree.atom)]]).isSome = true := by
+  have fuelPositive := NLisp.MacroReferenceModel.RootExpansionEvidence.fuel_positive root
+  cases fuel with
+  | zero => omega
+  | succ matchFuel =>
+      have rootCopy : copyWithMacros (macroNames ruleSet) (matchFuel + 1)
+          root.origin root.holes [] fresh
+          (.list [.atom matchHead, .list (scrutineeAtoms.map Tree.atom),
+            .list [.list [], .list (.atom macroHead :: atoms.map Tree.atom)]]) =
+          some (output, final) := by
+        rw [← templateShape]
+        exact root.copied
+      have matchParts : ∃ copiedScrutinee afterScrutinee copiedCases,
+          (operations (macroNames ruleSet) matchFuel).copy root.origin root.holes [] fresh
+            (.list (scrutineeAtoms.map Tree.atom)) = some (copiedScrutinee, afterScrutinee) ∧
+          (operations (macroNames ruleSet) matchFuel).copyCases root.origin root.holes []
+            afterScrutinee
+            [.list [.list [], .list (.atom macroHead :: atoms.map Tree.atom)]] =
+              some (copiedCases, final) ∧
+          output = .list (.atom matchHead :: copiedScrutinee :: copiedCases) := by
+        cases matchHole : lookup matchHead.name root.holes with
+        | some substitutedHead =>
+            exact NLisp.MacroTermination.copyWithMacros_match_hole_head_default_parts
+              (macroNames ruleSet) matchFuel root.origin fresh final root.holes [] matchHead
+              (scrutineeAtoms.map Tree.atom)
+              (.list [.list [], .list (.atom macroHead :: atoms.map Tree.atom)]) output
+              substitutedHead matchForm matchHole rootCopy
+        | none =>
+            have matchNotMacro : (macroNames ruleSet).contains matchHead.name = false := by
+              rcases dedicatedDispatch with notMacro | matchIsHole
+              · exact notMacro
+              · simp [matchHole] at matchIsHole
+            exact NLisp.MacroTermination.copyWithMacros_match_default_parts
+              (macroNames ruleSet) matchFuel root.origin fresh final root.holes [] matchHead
+              (scrutineeAtoms.map Tree.atom)
+              (.list [.list [], .list (.atom macroHead :: atoms.map Tree.atom)]) output
+              matchForm matchNotMacro (by simp [matchHole]) rootCopy
+      rcases matchParts with ⟨_copiedScrutinee, afterScrutinee, copiedCases,
+        _scrutineeCopy, casesCopy, _outputShape⟩
+      cases matchFuel with
+      | zero => simp [copyCasesWithMacros, operations] at casesCopy
+      | succ caseFuel =>
+          obtain ⟨copiedBody, afterBody, _copiedTail, bodyCopy, _tailCopy, _caseShape⟩ :=
+            copyCasesWithMacros_default_parts (macroNames ruleSet) caseFuel root.origin
+              afterScrutinee final root.holes []
+              (.list (.atom macroHead :: atoms.map Tree.atom)) [] copiedCases casesCopy
+          have bodyProfile :=
+            copyWithMacros_literalMacroCall_namedAtomArgs_success_implies_deepProfile
+              (macroNames ruleSet) root.holes macroHead macroKnown macroHeadNotHole
+              caseFuel root.origin afterScrutinee afterBody atoms copiedBody bodyCopy
+          exact ⟨deriveDeepProfile_atomList_ofCounterNeutral (macroNames ruleSet)
+              root.holes scrutineeAtoms scrutineeSafe,
+            deriveDeepCaseProfiles_singleDefault_ofBodyProfile (macroNames ruleSet)
+              root.holes (.list (.atom macroHead :: atoms.map Tree.atom)) bodyProfile⟩
+
+/-- Root-driven profile derivation for a real two-constructor match shape.
+    The successful case scan supplies pattern parser/distinctness evidence;
+    sequential pattern freshening and body copies supply the case profiles. -/
+theorem RootExpansionEvidence.atomListScrutinee_twoPatternLiteralMacroAtomArgsProfiles
+    (ruleSet : List (Nat × Tree)) (fuel fresh : Nat) (input output : Tree)
+    (final : Nat)
+    (root : NLisp.MacroReferenceModel.RootExpansionEvidence
+      ruleSet fuel fresh input output final)
+    (matchHead macroHead firstConstructor secondConstructor : Atom)
+    (scrutineeAtoms parameters firstArgs secondArgs : List Atom)
+    (templateShape : root.template = .list
+      [.atom matchHead, .list (scrutineeAtoms.map Tree.atom),
+       .list [.list [.atom firstConstructor],
+         .list (.atom macroHead :: firstArgs.map Tree.atom)],
+       .list [.list (.atom secondConstructor :: parameters.map Tree.atom),
+         .list (.atom macroHead :: secondArgs.map Tree.atom)]])
+    (matchForm : matchHead.name = "match")
+    (dedicatedDispatch : (macroNames ruleSet).contains matchHead.name = false ∨
+      (lookup matchHead.name root.holes).isSome = true)
+    (macroKnown : (macroNames ruleSet).contains macroHead.name = true)
+    (macroHeadNotHole : (lookup macroHead.name root.holes).isNone = true)
+    (scrutineeSafe : CMacroCopy.counterNeutralListHead (macroNames ruleSet)
+      (scrutineeAtoms.map Tree.atom) = true) :
+    (deriveRecursiveMacroCopyProfileInitializerCounterEvidenceDeepWithMacroCalls
+      (macroNames ruleSet) root.holes (.list (scrutineeAtoms.map Tree.atom))).isSome = true ∧
+    (deriveRecursiveMacroCopyProfileCaseSourcesDeepWithMacroCalls (macroNames ruleSet)
+      root.holes
+      [.list [.list [.atom firstConstructor],
+          .list (.atom macroHead :: firstArgs.map Tree.atom)],
+       .list [.list (.atom secondConstructor :: parameters.map Tree.atom),
+          .list (.atom macroHead :: secondArgs.map Tree.atom)]]).isSome = true := by
+  have fuelPositive := NLisp.MacroReferenceModel.RootExpansionEvidence.fuel_positive root
+  cases fuel with
+  | zero => omega
+  | succ matchFuel =>
+      have rootCopy : copyWithMacros (macroNames ruleSet) (matchFuel + 1)
+          root.origin root.holes [] fresh
+          (.list [.atom matchHead, .list (scrutineeAtoms.map Tree.atom),
+            .list [.list [.atom firstConstructor],
+              .list (.atom macroHead :: firstArgs.map Tree.atom)],
+            .list [.list (.atom secondConstructor :: parameters.map Tree.atom),
+              .list (.atom macroHead :: secondArgs.map Tree.atom)]]) =
+          some (output, final) := by
+        rw [← templateShape]
+        exact root.copied
+      have matchParts : ∃ copiedScrutinee afterScrutinee copiedCases,
+          (operations (macroNames ruleSet) matchFuel).copy root.origin root.holes [] fresh
+            (.list (scrutineeAtoms.map Tree.atom)) = some (copiedScrutinee, afterScrutinee) ∧
+          (operations (macroNames ruleSet) matchFuel).copyCases root.origin root.holes []
+            afterScrutinee
+            [.list [.list [.atom firstConstructor],
+              .list (.atom macroHead :: firstArgs.map Tree.atom)],
+             .list [.list (.atom secondConstructor :: parameters.map Tree.atom),
+              .list (.atom macroHead :: secondArgs.map Tree.atom)]] =
+              some (copiedCases, final) ∧
+          output = .list (.atom matchHead :: copiedScrutinee :: copiedCases) := by
+        cases matchHole : lookup matchHead.name root.holes with
+        | some substitutedHead =>
+            exact NLisp.MacroTermination.copyWithMacros_match_hole_head_cases_parts
+              (macroNames ruleSet) matchFuel root.origin fresh final root.holes [] matchHead
+              (scrutineeAtoms.map Tree.atom)
+              (.list [.list [.atom firstConstructor],
+                .list (.atom macroHead :: firstArgs.map Tree.atom)])
+              (.list [.list (.atom secondConstructor :: parameters.map Tree.atom),
+                .list (.atom macroHead :: secondArgs.map Tree.atom)]) [] output substitutedHead
+              matchForm matchHole rootCopy
+        | none =>
+            have matchNotMacro : (macroNames ruleSet).contains matchHead.name = false := by
+              rcases dedicatedDispatch with notMacro | matchIsHole
+              · exact notMacro
+              · simp [matchHole] at matchIsHole
+            exact NLisp.MacroTermination.copyWithMacros_match_cases_parts
+              (macroNames ruleSet) matchFuel root.origin fresh final root.holes [] matchHead
+              (scrutineeAtoms.map Tree.atom)
+              (.list [.list [.atom firstConstructor],
+                .list (.atom macroHead :: firstArgs.map Tree.atom)])
+              (.list [.list (.atom secondConstructor :: parameters.map Tree.atom),
+                .list (.atom macroHead :: secondArgs.map Tree.atom)]) [] output
+              matchForm matchNotMacro (by simp [matchHole]) rootCopy
+      rcases matchParts with ⟨_copiedScrutinee, afterScrutinee, copiedCases,
+        _scrutineeCopy, casesCopy, _outputShape⟩
+      cases matchFuel with
+      | zero => simp [copyCasesWithMacros, operations] at casesCopy
+      | succ caseFuel =>
+          have casesAccepted : copyCasesWithMacros (macroNames ruleSet) (caseFuel + 1)
+              root.origin root.holes [] afterScrutinee
+              [.list [.list [.atom firstConstructor],
+                  .list (.atom macroHead :: firstArgs.map Tree.atom)],
+               .list [.list (.atom secondConstructor :: parameters.map Tree.atom),
+                  .list (.atom macroHead :: secondArgs.map Tree.atom)]] =
+                some (copiedCases, final) := by
+            simpa [copyCasesWithMacros, operations] using casesCopy
+          exact ⟨deriveDeepProfile_atomList_ofCounterNeutral (macroNames ruleSet)
+              root.holes scrutineeAtoms scrutineeSafe,
+            copyCasesWithMacros_twoPatternLiteralMacroAtomArgs_success_profiles
+              (macroNames ruleSet) root.holes macroHead firstConstructor secondConstructor
+              macroKnown macroHeadNotHole caseFuel root.origin afterScrutinee final parameters
+              firstArgs secondArgs copiedCases casesAccepted⟩
+
+set_option maxHeartbeats 2000000 in
+/-- A successful root copy derives both match profiles when each constructor
+    row contains a lambda whose body is a literal macro call over safe atom
+    lists. The root copy is decomposed into its scrutinee and sequential case
+    scan; the latter supplies the exact freshened counter and binder evidence
+    consumed by `copyCasesWithMacros_twoPatternLambdaLiteralMacroAtomLists_success_profiles`. -/
+theorem RootExpansionEvidence.atomListScrutinee_twoPatternLambdaLiteralMacroAtomListsProfiles
+    (ruleSet : List (Nat × Tree)) (fuel fresh : Nat) (input output : Tree)
+    (final : Nat)
+    (root : NLisp.MacroReferenceModel.RootExpansionEvidence
+      ruleSet fuel fresh input output final)
+    (matchHead lambdaHead macroHead firstConstructor secondConstructor : Atom)
+    (scrutineeAtoms caseParameters lambdaParameters : List Atom)
+    (resultTree : Tree) (firstAtomLists secondAtomLists : List (List Atom))
+    (templateShape : root.template = .list
+      [.atom matchHead, .list (scrutineeAtoms.map Tree.atom),
+       .list [.list [.atom firstConstructor],
+         .list [.atom lambdaHead, .list (lambdaParameters.map Tree.atom), resultTree,
+           .list (.atom macroHead :: firstAtomLists.map
+             (fun atoms => Tree.list (atoms.map Tree.atom))) ]],
+       .list [.list (.atom secondConstructor :: caseParameters.map Tree.atom),
+         .list [.atom lambdaHead, .list (lambdaParameters.map Tree.atom), resultTree,
+           .list (.atom macroHead :: secondAtomLists.map
+             (fun atoms => Tree.list (atoms.map Tree.atom)))]]])
+    (matchForm : matchHead.name = "match")
+    (dedicatedDispatch : (macroNames ruleSet).contains matchHead.name = false ∨
+      (lookup matchHead.name root.holes).isSome = true)
+    (lambdaForm : lambdaHead.name = "lambda")
+    (lambdaNotMacro : (macroNames ruleSet).contains lambdaHead.name = false)
+    (lambdaNotHole : (lookup lambdaHead.name root.holes).isNone = true)
+    (macroKnown : (macroNames ruleSet).contains macroHead.name = true)
+    (macroHeadNotHole : (lookup macroHead.name root.holes).isNone = true)
+    (scrutineeSafe : CMacroCopy.counterNeutralListHead (macroNames ruleSet)
+      (scrutineeAtoms.map Tree.atom) = true)
+    (firstArgumentsSafe : ∀ atoms, atoms ∈ firstAtomLists →
+      CMacroCopy.counterNeutralListHead (macroNames ruleSet)
+        (atoms.map Tree.atom) = true)
+    (secondArgumentsSafe : ∀ atoms, atoms ∈ secondAtomLists →
+      CMacroCopy.counterNeutralListHead (macroNames ruleSet)
+        (atoms.map Tree.atom) = true) :
+    (deriveRecursiveMacroCopyProfileInitializerCounterEvidenceDeepWithMacroCalls
+      (macroNames ruleSet) root.holes (.list (scrutineeAtoms.map Tree.atom))).isSome = true ∧
+    (deriveRecursiveMacroCopyProfileCaseSourcesDeepWithMacroCalls (macroNames ruleSet)
+      root.holes
+      [.list [.list [.atom firstConstructor],
+          .list [.atom lambdaHead, .list (lambdaParameters.map Tree.atom), resultTree,
+            .list (.atom macroHead :: firstAtomLists.map
+              (fun atoms => Tree.list (atoms.map Tree.atom))) ]],
+       .list [.list (.atom secondConstructor :: caseParameters.map Tree.atom),
+          .list [.atom lambdaHead, .list (lambdaParameters.map Tree.atom), resultTree,
+            .list (.atom macroHead :: secondAtomLists.map
+              (fun atoms => Tree.list (atoms.map Tree.atom)))]]]).isSome = true := by
+  have fuelPositive := NLisp.MacroReferenceModel.RootExpansionEvidence.fuel_positive root
+  cases fuel with
+  | zero => omega
+  | succ matchFuel =>
+      have rootCopy : copyWithMacros (macroNames ruleSet) (matchFuel + 1)
+          root.origin root.holes [] fresh
+          (.list [.atom matchHead, .list (scrutineeAtoms.map Tree.atom),
+            .list [.list [.atom firstConstructor],
+              .list [.atom lambdaHead, .list (lambdaParameters.map Tree.atom), resultTree,
+                .list (.atom macroHead :: firstAtomLists.map
+                  (fun atoms => Tree.list (atoms.map Tree.atom))) ]],
+            .list [.list (.atom secondConstructor :: caseParameters.map Tree.atom),
+              .list [.atom lambdaHead, .list (lambdaParameters.map Tree.atom), resultTree,
+                .list (.atom macroHead :: secondAtomLists.map
+                  (fun atoms => Tree.list (atoms.map Tree.atom)))]]]) =
+          some (output, final) := by
+        rw [← templateShape]
+        exact root.copied
+      have matchParts : ∃ copiedScrutinee afterScrutinee copiedCases,
+          (operations (macroNames ruleSet) matchFuel).copy root.origin root.holes [] fresh
+            (.list (scrutineeAtoms.map Tree.atom)) = some (copiedScrutinee, afterScrutinee) ∧
+          (operations (macroNames ruleSet) matchFuel).copyCases root.origin root.holes []
+            afterScrutinee
+            [.list [.list [.atom firstConstructor],
+                .list [.atom lambdaHead, .list (lambdaParameters.map Tree.atom), resultTree,
+                  .list (.atom macroHead :: firstAtomLists.map
+                    (fun atoms => Tree.list (atoms.map Tree.atom))) ]],
+             .list [.list (.atom secondConstructor :: caseParameters.map Tree.atom),
+                .list [.atom lambdaHead, .list (lambdaParameters.map Tree.atom), resultTree,
+                  .list (.atom macroHead :: secondAtomLists.map
+                    (fun atoms => Tree.list (atoms.map Tree.atom)))]]] =
+              some (copiedCases, final) ∧
+          output = .list (.atom matchHead :: copiedScrutinee :: copiedCases) := by
+        cases matchHole : lookup matchHead.name root.holes with
+        | some substitutedHead =>
+            exact NLisp.MacroTermination.copyWithMacros_match_hole_head_cases_parts
+              (macroNames ruleSet) matchFuel root.origin fresh final root.holes [] matchHead
+              (scrutineeAtoms.map Tree.atom)
+              (.list [.list [.atom firstConstructor],
+                .list [.atom lambdaHead, .list (lambdaParameters.map Tree.atom), resultTree,
+                  .list (.atom macroHead :: firstAtomLists.map
+                    (fun atoms => Tree.list (atoms.map Tree.atom))) ]])
+              (.list [.list (.atom secondConstructor :: caseParameters.map Tree.atom),
+                .list [.atom lambdaHead, .list (lambdaParameters.map Tree.atom), resultTree,
+                  .list (.atom macroHead :: secondAtomLists.map
+                    (fun atoms => Tree.list (atoms.map Tree.atom))) ]]) [] output substitutedHead
+              matchForm matchHole rootCopy
+        | none =>
+            have matchNotMacro : (macroNames ruleSet).contains matchHead.name = false := by
+              rcases dedicatedDispatch with notMacro | matchIsHole
+              · exact notMacro
+              · simp [matchHole] at matchIsHole
+            exact NLisp.MacroTermination.copyWithMacros_match_cases_parts
+              (macroNames ruleSet) matchFuel root.origin fresh final root.holes [] matchHead
+              (scrutineeAtoms.map Tree.atom)
+              (.list [.list [.atom firstConstructor],
+                .list [.atom lambdaHead, .list (lambdaParameters.map Tree.atom), resultTree,
+                  .list (.atom macroHead :: firstAtomLists.map
+                    (fun atoms => Tree.list (atoms.map Tree.atom))) ]])
+              (.list [.list (.atom secondConstructor :: caseParameters.map Tree.atom),
+                .list [.atom lambdaHead, .list (lambdaParameters.map Tree.atom), resultTree,
+                  .list (.atom macroHead :: secondAtomLists.map
+                    (fun atoms => Tree.list (atoms.map Tree.atom))) ]]) [] output
+              matchForm matchNotMacro (by simp [matchHole]) rootCopy
+      rcases matchParts with ⟨_copiedScrutinee, afterScrutinee, copiedCases,
+        _scrutineeCopy, casesCopy, _outputShape⟩
+      cases matchFuel with
+      | zero => simp [copyCasesWithMacros, operations] at casesCopy
+      | succ caseFuel =>
+          have casesAccepted : copyCasesWithMacros (macroNames ruleSet) (caseFuel + 1)
+              root.origin root.holes [] afterScrutinee
+              [.list [.list [.atom firstConstructor],
+                  .list [.atom lambdaHead, .list (lambdaParameters.map Tree.atom), resultTree,
+                    .list (.atom macroHead :: firstAtomLists.map
+                      (fun atoms => Tree.list (atoms.map Tree.atom))) ]],
+               .list [.list (.atom secondConstructor :: caseParameters.map Tree.atom),
+                  .list [.atom lambdaHead, .list (lambdaParameters.map Tree.atom), resultTree,
+                    .list (.atom macroHead :: secondAtomLists.map
+                      (fun atoms => Tree.list (atoms.map Tree.atom)))]]] =
+                some (copiedCases, final) := by
+            simpa [copyCasesWithMacros, operations] using casesCopy
+          exact ⟨deriveDeepProfile_atomList_ofCounterNeutral (macroNames ruleSet)
+              root.holes scrutineeAtoms scrutineeSafe,
+            copyCasesWithMacros_twoPatternLambdaLiteralMacroAtomLists_success_profiles
+              (macroNames ruleSet) root.holes firstConstructor secondConstructor lambdaHead
+              macroHead caseParameters lambdaParameters resultTree firstAtomLists secondAtomLists
+              lambdaForm lambdaNotMacro lambdaNotHole macroKnown macroHeadNotHole
+              firstArgumentsSafe secondArgumentsSafe caseFuel root.origin afterScrutinee final
+              copiedCases casesAccepted⟩
+
+set_option maxHeartbeats 2000000 in
+/-- A successful root copy derives both match profiles when each constructor
+    row contains a lambda whose body is a literal macro call over recursively
+    neutral argument trees. The root copy decomposition supplies the sequential
+    case scan, freshened counters, and binder facts. -/
+theorem RootExpansionEvidence.atomListScrutinee_twoPatternLambdaRecursiveNeutralArgsProfiles
+    (ruleSet : List (Nat × Tree)) (fuel fresh : Nat) (input output : Tree)
+    (final : Nat)
+    (root : NLisp.MacroReferenceModel.RootExpansionEvidence
+      ruleSet fuel fresh input output final)
+    (matchHead lambdaHead macroHead firstConstructor secondConstructor : Atom)
+    (scrutineeAtoms caseParameters lambdaParameters : List Atom)
+    (resultTree : Tree) (firstArguments secondArguments : List Tree)
+    (templateShape : root.template = .list
+      [.atom matchHead, .list (scrutineeAtoms.map Tree.atom),
+       .list [.list [.atom firstConstructor],
+         .list [.atom lambdaHead, .list (lambdaParameters.map Tree.atom), resultTree,
+           .list (.atom macroHead :: firstArguments) ]],
+       .list [.list (.atom secondConstructor :: caseParameters.map Tree.atom),
+         .list [.atom lambdaHead, .list (lambdaParameters.map Tree.atom), resultTree,
+           .list (.atom macroHead :: secondArguments)]]])
+    (matchForm : matchHead.name = "match")
+    (dedicatedDispatch : (macroNames ruleSet).contains matchHead.name = false ∨
+      (lookup matchHead.name root.holes).isSome = true)
+    (lambdaForm : lambdaHead.name = "lambda")
+    (lambdaNotMacro : (macroNames ruleSet).contains lambdaHead.name = false)
+    (lambdaNotHole : (lookup lambdaHead.name root.holes).isNone = true)
+    (macroKnown : (macroNames ruleSet).contains macroHead.name = true)
+    (macroHeadNotHole : (lookup macroHead.name root.holes).isNone = true)
+    (scrutineeSafe : CMacroCopy.counterNeutralListHead (macroNames ruleSet)
+      (scrutineeAtoms.map Tree.atom) = true)
+    (firstArgumentsSafe : CounterNeutralMacroTrees (macroNames ruleSet) root.holes firstArguments)
+    (secondArgumentsSafe : CounterNeutralMacroTrees (macroNames ruleSet) root.holes secondArguments) :
+    (deriveRecursiveMacroCopyProfileInitializerCounterEvidenceDeepWithMacroCalls
+      (macroNames ruleSet) root.holes (.list (scrutineeAtoms.map Tree.atom))).isSome = true ∧
+    (deriveRecursiveMacroCopyProfileCaseSourcesDeepWithMacroCalls (macroNames ruleSet)
+      root.holes
+      [.list [.list [.atom firstConstructor],
+          .list [.atom lambdaHead, .list (lambdaParameters.map Tree.atom), resultTree,
+            .list (.atom macroHead :: firstArguments) ]],
+       .list [.list (.atom secondConstructor :: caseParameters.map Tree.atom),
+          .list [.atom lambdaHead, .list (lambdaParameters.map Tree.atom), resultTree,
+            .list (.atom macroHead :: secondArguments)]]]).isSome = true := by
+  have fuelPositive := NLisp.MacroReferenceModel.RootExpansionEvidence.fuel_positive root
+  cases fuel with
+  | zero => omega
+  | succ matchFuel =>
+      have rootCopy : copyWithMacros (macroNames ruleSet) (matchFuel + 1)
+          root.origin root.holes [] fresh
+          (.list [.atom matchHead, .list (scrutineeAtoms.map Tree.atom),
+            .list [.list [.atom firstConstructor],
+              .list [.atom lambdaHead, .list (lambdaParameters.map Tree.atom), resultTree,
+                .list (.atom macroHead :: firstArguments) ]],
+            .list [.list (.atom secondConstructor :: caseParameters.map Tree.atom),
+              .list [.atom lambdaHead, .list (lambdaParameters.map Tree.atom), resultTree,
+                .list (.atom macroHead :: secondArguments)]]]) =
+          some (output, final) := by
+        rw [← templateShape]
+        exact root.copied
+      have matchParts : ∃ copiedScrutinee afterScrutinee copiedCases,
+          (operations (macroNames ruleSet) matchFuel).copy root.origin root.holes [] fresh
+            (.list (scrutineeAtoms.map Tree.atom)) = some (copiedScrutinee, afterScrutinee) ∧
+          (operations (macroNames ruleSet) matchFuel).copyCases root.origin root.holes []
+            afterScrutinee
+            [.list [.list [.atom firstConstructor],
+                .list [.atom lambdaHead, .list (lambdaParameters.map Tree.atom), resultTree,
+                  .list (.atom macroHead :: firstArguments) ]],
+             .list [.list (.atom secondConstructor :: caseParameters.map Tree.atom),
+                .list [.atom lambdaHead, .list (lambdaParameters.map Tree.atom), resultTree,
+                  .list (.atom macroHead :: secondArguments)]]] =
+              some (copiedCases, final) ∧
+          output = .list (.atom matchHead :: copiedScrutinee :: copiedCases) := by
+        cases matchHole : lookup matchHead.name root.holes with
+        | some substitutedHead =>
+            exact NLisp.MacroTermination.copyWithMacros_match_hole_head_cases_parts
+              (macroNames ruleSet) matchFuel root.origin fresh final root.holes [] matchHead
+              (scrutineeAtoms.map Tree.atom)
+              (.list [.list [.atom firstConstructor],
+                .list [.atom lambdaHead, .list (lambdaParameters.map Tree.atom), resultTree,
+                  .list (.atom macroHead :: firstArguments) ]])
+              (.list [.list (.atom secondConstructor :: caseParameters.map Tree.atom),
+                .list [.atom lambdaHead, .list (lambdaParameters.map Tree.atom), resultTree,
+                  .list (.atom macroHead :: secondArguments) ]]) [] output substitutedHead
+              matchForm matchHole rootCopy
+        | none =>
+            have matchNotMacro : (macroNames ruleSet).contains matchHead.name = false := by
+              rcases dedicatedDispatch with notMacro | matchIsHole
+              · exact notMacro
+              · simp [matchHole] at matchIsHole
+            exact NLisp.MacroTermination.copyWithMacros_match_cases_parts
+              (macroNames ruleSet) matchFuel root.origin fresh final root.holes [] matchHead
+              (scrutineeAtoms.map Tree.atom)
+              (.list [.list [.atom firstConstructor],
+                .list [.atom lambdaHead, .list (lambdaParameters.map Tree.atom), resultTree,
+                  .list (.atom macroHead :: firstArguments) ]])
+              (.list [.list (.atom secondConstructor :: caseParameters.map Tree.atom),
+                .list [.atom lambdaHead, .list (lambdaParameters.map Tree.atom), resultTree,
+                  .list (.atom macroHead :: secondArguments) ]]) [] output
+              matchForm matchNotMacro (by simp [matchHole]) rootCopy
+      rcases matchParts with ⟨_copiedScrutinee, afterScrutinee, copiedCases,
+        _scrutineeCopy, casesCopy, _outputShape⟩
+      cases matchFuel with
+      | zero => simp [copyCasesWithMacros, operations] at casesCopy
+      | succ caseFuel =>
+          have casesAccepted : copyCasesWithMacros (macroNames ruleSet) (caseFuel + 1)
+              root.origin root.holes [] afterScrutinee
+              [.list [.list [.atom firstConstructor],
+                  .list [.atom lambdaHead, .list (lambdaParameters.map Tree.atom), resultTree,
+                    .list (.atom macroHead :: firstArguments) ]],
+               .list [.list (.atom secondConstructor :: caseParameters.map Tree.atom),
+                  .list [.atom lambdaHead, .list (lambdaParameters.map Tree.atom), resultTree,
+                    .list (.atom macroHead :: secondArguments)]]] =
+                some (copiedCases, final) := by
+            simpa [copyCasesWithMacros, operations] using casesCopy
+          exact ⟨deriveDeepProfile_atomList_ofCounterNeutral (macroNames ruleSet)
+              root.holes scrutineeAtoms scrutineeSafe,
+            copyCasesWithMacros_twoPatternLambdaRecursiveNeutralArgs_success_profiles
+              (macroNames ruleSet) root.holes firstConstructor secondConstructor lambdaHead
+              macroHead caseParameters lambdaParameters resultTree firstArguments secondArguments
+              lambdaForm lambdaNotMacro lambdaNotHole macroKnown macroHeadNotHole
+              firstArgumentsSafe secondArgumentsSafe caseFuel root.origin afterScrutinee final
+              copiedCases casesAccepted⟩
+
+/-- The same derivation for an atomic match scrutinee, which covers the C
+    fixture's `match items` form directly. -/
+theorem RootExpansionEvidence.atomScrutinee_twoPatternLiteralMacroAtomArgsProfiles
+    (ruleSet : List (Nat × Tree)) (fuel fresh : Nat) (input output : Tree)
+    (final : Nat)
+    (root : NLisp.MacroReferenceModel.RootExpansionEvidence
+      ruleSet fuel fresh input output final)
+    (matchHead macroHead firstConstructor secondConstructor scrutineeAtom : Atom)
+    (parameters firstArgs secondArgs : List Atom)
+    (templateShape : root.template = .list
+      [.atom matchHead, .atom scrutineeAtom,
+       .list [.list [.atom firstConstructor],
+         .list (.atom macroHead :: firstArgs.map Tree.atom)],
+       .list [.list (.atom secondConstructor :: parameters.map Tree.atom),
+         .list (.atom macroHead :: secondArgs.map Tree.atom)]])
+    (matchForm : matchHead.name = "match")
+    (dedicatedDispatch : (macroNames ruleSet).contains matchHead.name = false ∨
+      (lookup matchHead.name root.holes).isSome = true)
+    (macroKnown : (macroNames ruleSet).contains macroHead.name = true)
+    (macroHeadNotHole : (lookup macroHead.name root.holes).isNone = true) :
+    (deriveRecursiveMacroCopyProfileInitializerCounterEvidenceDeepWithMacroCalls
+      (macroNames ruleSet) root.holes (.atom scrutineeAtom)).isSome = true ∧
+    (deriveRecursiveMacroCopyProfileCaseSourcesDeepWithMacroCalls (macroNames ruleSet)
+      root.holes
+      [.list [.list [.atom firstConstructor],
+          .list (.atom macroHead :: firstArgs.map Tree.atom)],
+       .list [.list (.atom secondConstructor :: parameters.map Tree.atom),
+          .list (.atom macroHead :: secondArgs.map Tree.atom)]]).isSome = true := by
+  have fuelPositive := NLisp.MacroReferenceModel.RootExpansionEvidence.fuel_positive root
+  cases fuel with
+  | zero => omega
+  | succ matchFuel =>
+      have rootCopy : copyWithMacros (macroNames ruleSet) (matchFuel + 1)
+          root.origin root.holes [] fresh
+          (.list [.atom matchHead, .atom scrutineeAtom,
+            .list [.list [.atom firstConstructor],
+              .list (.atom macroHead :: firstArgs.map Tree.atom)],
+            .list [.list (.atom secondConstructor :: parameters.map Tree.atom),
+              .list (.atom macroHead :: secondArgs.map Tree.atom)]]) =
+          some (output, final) := by
+        rw [← templateShape]
+        exact root.copied
+      have matchParts : ∃ copiedScrutinee afterScrutinee copiedCases,
+          (operations (macroNames ruleSet) matchFuel).copy root.origin root.holes [] fresh
+            (.atom scrutineeAtom) = some (copiedScrutinee, afterScrutinee) ∧
+          (operations (macroNames ruleSet) matchFuel).copyCases root.origin root.holes []
+            afterScrutinee
+            [.list [.list [.atom firstConstructor],
+              .list (.atom macroHead :: firstArgs.map Tree.atom)],
+             .list [.list (.atom secondConstructor :: parameters.map Tree.atom),
+              .list (.atom macroHead :: secondArgs.map Tree.atom)]] =
+              some (copiedCases, final) ∧
+          output = .list (.atom matchHead :: copiedScrutinee :: copiedCases) := by
+        cases matchHole : lookup matchHead.name root.holes with
+        | some substitutedHead =>
+            exact NLisp.MacroTermination.copyWithMacros_match_hole_head_tree_cases_parts
+              (macroNames ruleSet) matchFuel root.origin fresh final root.holes [] matchHead
+              (.atom scrutineeAtom)
+              (.list [.list [.atom firstConstructor],
+                .list (.atom macroHead :: firstArgs.map Tree.atom)])
+              (.list [.list (.atom secondConstructor :: parameters.map Tree.atom),
+                .list (.atom macroHead :: secondArgs.map Tree.atom)]) [] output substitutedHead
+              matchForm matchHole rootCopy
+        | none =>
+            have matchNotMacro : (macroNames ruleSet).contains matchHead.name = false := by
+              rcases dedicatedDispatch with notMacro | matchIsHole
+              · exact notMacro
+              · simp [matchHole] at matchIsHole
+            exact NLisp.MacroTermination.copyWithMacros_match_tree_cases_parts
+              (macroNames ruleSet) matchFuel root.origin fresh final root.holes [] matchHead
+              (.atom scrutineeAtom)
+              (.list [.list [.atom firstConstructor],
+                .list (.atom macroHead :: firstArgs.map Tree.atom)])
+              (.list [.list (.atom secondConstructor :: parameters.map Tree.atom),
+                .list (.atom macroHead :: secondArgs.map Tree.atom)]) [] output
+              matchForm matchNotMacro (by simp [matchHole]) rootCopy
+      rcases matchParts with ⟨_copiedScrutinee, afterScrutinee, copiedCases,
+        _scrutineeCopy, casesCopy, _outputShape⟩
+      cases matchFuel with
+      | zero => simp [copyCasesWithMacros, operations] at casesCopy
+      | succ caseFuel =>
+          have casesAccepted : copyCasesWithMacros (macroNames ruleSet) (caseFuel + 1)
+              root.origin root.holes [] afterScrutinee
+              [.list [.list [.atom firstConstructor],
+                  .list (.atom macroHead :: firstArgs.map Tree.atom)],
+               .list [.list (.atom secondConstructor :: parameters.map Tree.atom),
+                  .list (.atom macroHead :: secondArgs.map Tree.atom)]] =
+                some (copiedCases, final) := by
+            simpa [copyCasesWithMacros, operations] using casesCopy
+          exact ⟨deriveRecursiveMacroCopyProfileInitializerCounterEvidenceDeepWithMacroCalls_atom
+              (macroNames ruleSet) root.holes scrutineeAtom,
+            copyCasesWithMacros_twoPatternLiteralMacroAtomArgs_success_profiles
+              (macroNames ruleSet) root.holes macroHead firstConstructor secondConstructor
+              macroKnown macroHeadNotHole caseFuel root.origin afterScrutinee final parameters
+              firstArgs secondArgs copiedCases casesAccepted⟩
+
+/-- Root-derived counterpart for case bodies that contain one nested,
+    counter-neutral atom-list argument to the literal macro call. -/
+theorem RootExpansionEvidence.atomScrutinee_twoPatternLiteralMacroAtomListArgsProfiles
+    (ruleSet : List (Nat × Tree)) (fuel fresh : Nat) (input output : Tree)
+    (final : Nat)
+    (root : NLisp.MacroReferenceModel.RootExpansionEvidence
+      ruleSet fuel fresh input output final)
+    (matchHead macroHead firstConstructor secondConstructor scrutineeAtom : Atom)
+    (parameters firstAtoms secondAtoms : List Atom)
+    (firstArgumentSafe : CMacroCopy.counterNeutralListHead (macroNames ruleSet)
+      (firstAtoms.map Tree.atom) = true)
+    (secondArgumentSafe : CMacroCopy.counterNeutralListHead (macroNames ruleSet)
+      (secondAtoms.map Tree.atom) = true)
+    (templateShape : root.template = .list
+      [.atom matchHead, .atom scrutineeAtom,
+       .list [.list [.atom firstConstructor],
+         .list [.atom macroHead, .list (firstAtoms.map Tree.atom)]],
+       .list [.list (.atom secondConstructor :: parameters.map Tree.atom),
+         .list [.atom macroHead, .list (secondAtoms.map Tree.atom)]]])
+    (matchForm : matchHead.name = "match")
+    (dedicatedDispatch : (macroNames ruleSet).contains matchHead.name = false ∨
+      (lookup matchHead.name root.holes).isSome = true)
+    (macroKnown : (macroNames ruleSet).contains macroHead.name = true)
+    (macroHeadNotHole : (lookup macroHead.name root.holes).isNone = true) :
+    (deriveRecursiveMacroCopyProfileInitializerCounterEvidenceDeepWithMacroCalls
+      (macroNames ruleSet) root.holes (.atom scrutineeAtom)).isSome = true ∧
+    (deriveRecursiveMacroCopyProfileCaseSourcesDeepWithMacroCalls (macroNames ruleSet)
+      root.holes
+      [.list [.list [.atom firstConstructor],
+          .list [.atom macroHead, .list (firstAtoms.map Tree.atom)]],
+       .list [.list (.atom secondConstructor :: parameters.map Tree.atom),
+          .list [.atom macroHead, .list (secondAtoms.map Tree.atom)]]]).isSome = true := by
+  have fuelPositive := NLisp.MacroReferenceModel.RootExpansionEvidence.fuel_positive root
+  cases fuel with
+  | zero => omega
+  | succ matchFuel =>
+      have rootCopy : copyWithMacros (macroNames ruleSet) (matchFuel + 1)
+          root.origin root.holes [] fresh
+          (.list [.atom matchHead, .atom scrutineeAtom,
+            .list [.list [.atom firstConstructor],
+              .list [.atom macroHead, .list (firstAtoms.map Tree.atom)]],
+            .list [.list (.atom secondConstructor :: parameters.map Tree.atom),
+              .list [.atom macroHead, .list (secondAtoms.map Tree.atom)]]]) =
+          some (output, final) := by
+        rw [← templateShape]
+        exact root.copied
+      have matchParts : ∃ copiedScrutinee afterScrutinee copiedCases,
+          (operations (macroNames ruleSet) matchFuel).copy root.origin root.holes [] fresh
+            (.atom scrutineeAtom) = some (copiedScrutinee, afterScrutinee) ∧
+          (operations (macroNames ruleSet) matchFuel).copyCases root.origin root.holes []
+            afterScrutinee
+            [.list [.list [.atom firstConstructor],
+              .list [.atom macroHead, .list (firstAtoms.map Tree.atom)]],
+             .list [.list (.atom secondConstructor :: parameters.map Tree.atom),
+              .list [.atom macroHead, .list (secondAtoms.map Tree.atom)]]] =
+              some (copiedCases, final) ∧
+          output = .list (.atom matchHead :: copiedScrutinee :: copiedCases) := by
+        cases matchHole : lookup matchHead.name root.holes with
+        | some substitutedHead =>
+            exact NLisp.MacroTermination.copyWithMacros_match_hole_head_tree_cases_parts
+              (macroNames ruleSet) matchFuel root.origin fresh final root.holes [] matchHead
+              (.atom scrutineeAtom)
+              (.list [.list [.atom firstConstructor],
+                .list [.atom macroHead, .list (firstAtoms.map Tree.atom)]])
+              (.list [.list (.atom secondConstructor :: parameters.map Tree.atom),
+                .list [.atom macroHead, .list (secondAtoms.map Tree.atom)]]) [] output
+              substitutedHead matchForm matchHole rootCopy
+        | none =>
+            have matchNotMacro : (macroNames ruleSet).contains matchHead.name = false := by
+              rcases dedicatedDispatch with notMacro | matchIsHole
+              · exact notMacro
+              · simp [matchHole] at matchIsHole
+            exact NLisp.MacroTermination.copyWithMacros_match_tree_cases_parts
+              (macroNames ruleSet) matchFuel root.origin fresh final root.holes [] matchHead
+              (.atom scrutineeAtom)
+              (.list [.list [.atom firstConstructor],
+                .list [.atom macroHead, .list (firstAtoms.map Tree.atom)]])
+              (.list [.list (.atom secondConstructor :: parameters.map Tree.atom),
+                .list [.atom macroHead, .list (secondAtoms.map Tree.atom)]]) [] output
+              matchForm matchNotMacro (by simp [matchHole]) rootCopy
+      rcases matchParts with ⟨_copiedScrutinee, afterScrutinee, copiedCases,
+        _scrutineeCopy, casesCopy, _outputShape⟩
+      cases matchFuel with
+      | zero => simp [copyCasesWithMacros, operations] at casesCopy
+      | succ caseFuel =>
+          have casesAccepted : copyCasesWithMacros (macroNames ruleSet) (caseFuel + 1)
+              root.origin root.holes [] afterScrutinee
+              [.list [.list [.atom firstConstructor],
+                  .list [.atom macroHead, .list (firstAtoms.map Tree.atom)]],
+               .list [.list (.atom secondConstructor :: parameters.map Tree.atom),
+                  .list [.atom macroHead, .list (secondAtoms.map Tree.atom)]]] =
+                some (copiedCases, final) := by
+            simpa [copyCasesWithMacros, operations] using casesCopy
+          exact ⟨deriveRecursiveMacroCopyProfileInitializerCounterEvidenceDeepWithMacroCalls_atom
+              (macroNames ruleSet) root.holes scrutineeAtom,
+            copyCasesWithMacros_twoPatternLiteralMacroAtomListArgs_success_profiles
+              (macroNames ruleSet) root.holes macroHead firstConstructor secondConstructor
+              macroKnown macroHeadNotHole caseFuel root.origin afterScrutinee final parameters
+              firstAtoms secondAtoms firstArgumentSafe secondArgumentSafe copiedCases casesAccepted⟩
+
+/-- Root-derived two-pattern dispatch for any finite sequence of
+    counter-neutral atom-list arguments in each literal macro-call body. -/
+theorem RootExpansionEvidence.atomScrutinee_twoPatternLiteralMacroAtomListArgsRowsProfiles
+    (ruleSet : List (Nat × Tree)) (fuel fresh : Nat) (input output : Tree)
+    (final : Nat)
+    (root : NLisp.MacroReferenceModel.RootExpansionEvidence
+      ruleSet fuel fresh input output final)
+    (matchHead macroHead firstConstructor secondConstructor scrutineeAtom : Atom)
+    (parameters : List Atom) (firstAtomLists secondAtomLists : List (List Atom))
+    (firstArgumentsSafe : ∀ atoms, atoms ∈ firstAtomLists →
+      CMacroCopy.counterNeutralListHead (macroNames ruleSet) (atoms.map Tree.atom) = true)
+    (secondArgumentsSafe : ∀ atoms, atoms ∈ secondAtomLists →
+      CMacroCopy.counterNeutralListHead (macroNames ruleSet) (atoms.map Tree.atom) = true)
+    (templateShape : root.template = .list
+      [.atom matchHead, .atom scrutineeAtom,
+       .list [.list [.atom firstConstructor],
+         .list (.atom macroHead :: firstAtomLists.map
+           (fun atoms => Tree.list (atoms.map Tree.atom)))],
+       .list [.list (.atom secondConstructor :: parameters.map Tree.atom),
+         .list (.atom macroHead :: secondAtomLists.map
+           (fun atoms => Tree.list (atoms.map Tree.atom)))]])
+    (matchForm : matchHead.name = "match")
+    (dedicatedDispatch : (macroNames ruleSet).contains matchHead.name = false ∨
+      (lookup matchHead.name root.holes).isSome = true)
+    (macroKnown : (macroNames ruleSet).contains macroHead.name = true)
+    (macroHeadNotHole : (lookup macroHead.name root.holes).isNone = true) :
+    (deriveRecursiveMacroCopyProfileInitializerCounterEvidenceDeepWithMacroCalls
+      (macroNames ruleSet) root.holes (.atom scrutineeAtom)).isSome = true ∧
+    (deriveRecursiveMacroCopyProfileCaseSourcesDeepWithMacroCalls (macroNames ruleSet)
+      root.holes
+      [.list [.list [.atom firstConstructor],
+          .list (.atom macroHead :: firstAtomLists.map
+            (fun atoms => Tree.list (atoms.map Tree.atom)))],
+       .list [.list (.atom secondConstructor :: parameters.map Tree.atom),
+          .list (.atom macroHead :: secondAtomLists.map
+            (fun atoms => Tree.list (atoms.map Tree.atom)))]]).isSome = true := by
+  have fuelPositive := NLisp.MacroReferenceModel.RootExpansionEvidence.fuel_positive root
+  cases fuel with
+  | zero => omega
+  | succ matchFuel =>
+      have rootCopy : copyWithMacros (macroNames ruleSet) (matchFuel + 1)
+          root.origin root.holes [] fresh
+          (.list [.atom matchHead, .atom scrutineeAtom,
+            .list [.list [.atom firstConstructor],
+              .list (.atom macroHead :: firstAtomLists.map
+                (fun atoms => Tree.list (atoms.map Tree.atom)))],
+            .list [.list (.atom secondConstructor :: parameters.map Tree.atom),
+              .list (.atom macroHead :: secondAtomLists.map
+                (fun atoms => Tree.list (atoms.map Tree.atom)))]]) =
+          some (output, final) := by
+        rw [← templateShape]
+        exact root.copied
+      have matchParts : ∃ copiedScrutinee afterScrutinee copiedCases,
+          (operations (macroNames ruleSet) matchFuel).copy root.origin root.holes [] fresh
+            (.atom scrutineeAtom) = some (copiedScrutinee, afterScrutinee) ∧
+          (operations (macroNames ruleSet) matchFuel).copyCases root.origin root.holes []
+            afterScrutinee
+            [.list [.list [.atom firstConstructor],
+              .list (.atom macroHead :: firstAtomLists.map
+                (fun atoms => Tree.list (atoms.map Tree.atom)))],
+             .list [.list (.atom secondConstructor :: parameters.map Tree.atom),
+              .list (.atom macroHead :: secondAtomLists.map
+                (fun atoms => Tree.list (atoms.map Tree.atom)))]] =
+              some (copiedCases, final) ∧
+          output = .list (.atom matchHead :: copiedScrutinee :: copiedCases) := by
+        cases matchHole : lookup matchHead.name root.holes with
+        | some substitutedHead =>
+            exact NLisp.MacroTermination.copyWithMacros_match_hole_head_tree_cases_parts
+              (macroNames ruleSet) matchFuel root.origin fresh final root.holes [] matchHead
+              (.atom scrutineeAtom)
+              (.list [.list [.atom firstConstructor],
+                .list (.atom macroHead :: firstAtomLists.map
+                  (fun atoms => Tree.list (atoms.map Tree.atom)))])
+              (.list [.list (.atom secondConstructor :: parameters.map Tree.atom),
+                .list (.atom macroHead :: secondAtomLists.map
+                  (fun atoms => Tree.list (atoms.map Tree.atom)))]) [] output
+              substitutedHead matchForm matchHole rootCopy
+        | none =>
+            have matchNotMacro : (macroNames ruleSet).contains matchHead.name = false := by
+              rcases dedicatedDispatch with notMacro | matchIsHole
+              · exact notMacro
+              · simp [matchHole] at matchIsHole
+            exact NLisp.MacroTermination.copyWithMacros_match_tree_cases_parts
+              (macroNames ruleSet) matchFuel root.origin fresh final root.holes [] matchHead
+              (.atom scrutineeAtom)
+              (.list [.list [.atom firstConstructor],
+                .list (.atom macroHead :: firstAtomLists.map
+                  (fun atoms => Tree.list (atoms.map Tree.atom)))])
+              (.list [.list (.atom secondConstructor :: parameters.map Tree.atom),
+                .list (.atom macroHead :: secondAtomLists.map
+                  (fun atoms => Tree.list (atoms.map Tree.atom)))]) [] output
+              matchForm matchNotMacro (by simp [matchHole]) rootCopy
+      rcases matchParts with ⟨_copiedScrutinee, afterScrutinee, copiedCases,
+        _scrutineeCopy, casesCopy, _outputShape⟩
+      cases matchFuel with
+      | zero => simp [copyCasesWithMacros, operations] at casesCopy
+      | succ caseFuel =>
+          have casesAccepted : copyCasesWithMacros (macroNames ruleSet) (caseFuel + 1)
+              root.origin root.holes [] afterScrutinee
+              [.list [.list [.atom firstConstructor],
+                  .list (.atom macroHead :: firstAtomLists.map
+                    (fun atoms => Tree.list (atoms.map Tree.atom)))],
+               .list [.list (.atom secondConstructor :: parameters.map Tree.atom),
+                  .list (.atom macroHead :: secondAtomLists.map
+                    (fun atoms => Tree.list (atoms.map Tree.atom)))]] =
+                some (copiedCases, final) := by
+            simpa [copyCasesWithMacros, operations] using casesCopy
+          exact ⟨deriveRecursiveMacroCopyProfileInitializerCounterEvidenceDeepWithMacroCalls_atom
+              (macroNames ruleSet) root.holes scrutineeAtom,
+            copyCasesWithMacros_twoPatternLiteralMacroAtomListArgsRows_success_profiles
+              (macroNames ruleSet) root.holes macroHead firstConstructor secondConstructor
+              macroKnown macroHeadNotHole caseFuel root.origin afterScrutinee final parameters
+              firstAtomLists secondAtomLists firstArgumentsSafe secondArgumentsSafe copiedCases
+              casesAccepted⟩
+
+/-- Typed dispatch for an atomic match scrutinee and two constructor-pattern
+    rows. The root copy generates both profiles, case binder-token evidence,
+    and the final counter equation. -/
+noncomputable def CTypedStep.withAutoMatchTemplateOfDerivedProfiles_dispatch_atomScrutinee_twoPatternLiteralMacroAtomArgs
+    (ruleSet : List (Nat × Tree))
+    (source target : NLisp.ScopedSyntax.Scope)
+    (environment : TypedHoleEnvironment (NLisp.ScopedSyntax.types target))
+    (arguments : List MacroTy) (result : MacroTy)
+    (fuel fresh : Nat) (input output : Tree) (final : Nat)
+    (root : NLisp.MacroReferenceModel.RootExpansionEvidence
+      ruleSet fuel fresh input output final)
+    (matchHead macroHead firstConstructor secondConstructor scrutineeAtom : Atom)
+    (parameters firstArgs secondArgs : List Atom)
+    (templateShape : root.template = .list
+      [.atom matchHead, .atom scrutineeAtom,
+       .list [.list [.atom firstConstructor],
+         .list (.atom macroHead :: firstArgs.map Tree.atom)],
+       .list [.list (.atom secondConstructor :: parameters.map Tree.atom),
+         .list (.atom macroHead :: secondArgs.map Tree.atom)]])
+    (matchForm : matchHead.name = "match")
+    (dedicatedDispatch : (macroNames ruleSet).contains matchHead.name = false ∨
+      (lookup matchHead.name root.holes).isSome = true)
+    (macroKnown : (macroNames ruleSet).contains macroHead.name = true)
+    (macroHeadNotHole : (lookup macroHead.name root.holes).isNone = true)
+    (typed : TypedMacroStep (NLisp.ScopedSyntax.types target) arguments result)
+    (outputExpr : MacroExpr (NLisp.ScopedSyntax.types target) result)
+    (outputRead : readTypedOutput environment output = some ⟨result, outputExpr⟩)
+    (typedOutput : typed.output.erase = outputExpr.erase)
+    (duplicatedHole : TypedHoleDuplicationCondition
+      (typedOutputCorresponds environment) root.holes root.template typed)
+    (scopeBoundary : CTypedScopeBoundary source target) :
+    CTypedAtomScrutineeMatchDispatchResult ruleSet
+      [.list [.list [.atom firstConstructor],
+          .list (.atom macroHead :: firstArgs.map Tree.atom)],
+       .list [.list (.atom secondConstructor :: parameters.map Tree.atom),
+          .list (.atom macroHead :: secondArgs.map Tree.atom)]]
+      source target environment arguments result := by
+  have rootProfiles :=
+    RootExpansionEvidence.atomScrutinee_twoPatternLiteralMacroAtomArgsProfiles ruleSet
+      fuel fresh input output final root matchHead macroHead firstConstructor secondConstructor
+      scrutineeAtom parameters firstArgs secondArgs templateShape matchForm dedicatedDispatch
+      macroKnown macroHeadNotHole
+  have fuelPositive := NLisp.MacroReferenceModel.RootExpansionEvidence.fuel_positive root
+  cases fuel with
+  | zero => omega
+  | succ matchFuel =>
+      have rootCopy : copyWithMacros (macroNames ruleSet) (matchFuel + 1)
+          root.origin root.holes [] fresh
+          (.list [.atom matchHead, .atom scrutineeAtom,
+            .list [.list [.atom firstConstructor],
+              .list (.atom macroHead :: firstArgs.map Tree.atom)],
+            .list [.list (.atom secondConstructor :: parameters.map Tree.atom),
+              .list (.atom macroHead :: secondArgs.map Tree.atom)]]) =
+          some (output, final) := by
+        rw [← templateShape]
+        exact root.copied
+      have matchParts : ∃ copiedScrutinee afterScrutinee copiedCases,
+          (operations (macroNames ruleSet) matchFuel).copy root.origin root.holes [] fresh
+            (.atom scrutineeAtom) = some (copiedScrutinee, afterScrutinee) ∧
+          (operations (macroNames ruleSet) matchFuel).copyCases root.origin root.holes []
+            afterScrutinee
+            [.list [.list [.atom firstConstructor],
+              .list (.atom macroHead :: firstArgs.map Tree.atom)],
+             .list [.list (.atom secondConstructor :: parameters.map Tree.atom),
+              .list (.atom macroHead :: secondArgs.map Tree.atom)]] =
+              some (copiedCases, final) ∧
+          output = .list (.atom matchHead :: copiedScrutinee :: copiedCases) := by
+        cases matchHole : lookup matchHead.name root.holes with
+        | some substitutedHead =>
+            exact NLisp.MacroTermination.copyWithMacros_match_hole_head_tree_cases_parts
+              (macroNames ruleSet) matchFuel root.origin fresh final root.holes [] matchHead
+              (.atom scrutineeAtom)
+              (.list [.list [.atom firstConstructor],
+                .list (.atom macroHead :: firstArgs.map Tree.atom)])
+              (.list [.list (.atom secondConstructor :: parameters.map Tree.atom),
+                .list (.atom macroHead :: secondArgs.map Tree.atom)]) [] output substitutedHead
+              matchForm matchHole rootCopy
+        | none =>
+            have matchNotMacro : (macroNames ruleSet).contains matchHead.name = false := by
+              rcases dedicatedDispatch with notMacro | matchIsHole
+              · exact notMacro
+              · simp [matchHole] at matchIsHole
+            exact NLisp.MacroTermination.copyWithMacros_match_tree_cases_parts
+              (macroNames ruleSet) matchFuel root.origin fresh final root.holes [] matchHead
+              (.atom scrutineeAtom)
+              (.list [.list [.atom firstConstructor],
+                .list (.atom macroHead :: firstArgs.map Tree.atom)])
+              (.list [.list (.atom secondConstructor :: parameters.map Tree.atom),
+                .list (.atom macroHead :: secondArgs.map Tree.atom)]) [] output
+              matchForm matchNotMacro (by simp [matchHole]) rootCopy
+      let copiedScrutinee := Classical.choose matchParts
+      have matchPartsAfter := Classical.choose_spec matchParts
+      let afterScrutinee := Classical.choose matchPartsAfter
+      have matchPartsCases := Classical.choose_spec matchPartsAfter
+      let copiedCases := Classical.choose matchPartsCases
+      have matchPartsProofs := Classical.choose_spec matchPartsCases
+      rcases matchPartsProofs with ⟨scrutineeCopy, casesAndOutput⟩
+      rcases casesAndOutput with ⟨casesCopy, _outputShape⟩
+      let caseRows : List Tree :=
+        [.list [.list [.atom firstConstructor],
+            .list (.atom macroHead :: firstArgs.map Tree.atom)],
+         .list [.list (.atom secondConstructor :: parameters.map Tree.atom),
+            .list (.atom macroHead :: secondArgs.map Tree.atom)]]
+      have packagedCasesCopy : (operations (macroNames ruleSet) matchFuel).copyCases
+          root.origin root.holes [] afterScrutinee caseRows = some (copiedCases, final) := by
+        simpa [caseRows, afterScrutinee, copiedCases] using casesCopy
+      let copyEvidence : CTypedAtomScrutineeMatchCopyEvidence (macroNames ruleSet) caseRows :=
+        ⟨matchFuel, root.origin, fresh, final, root.holes, scrutineeAtom, copiedScrutinee,
+          afterScrutinee, copiedCases, scrutineeCopy, packagedCasesCopy⟩
+      have caseSourcesRoot := Classical.choice
+        (deriveRecursiveMacroCopyProfileCaseSourcesDeepWithMacroCalls_correct
+          (macroNames ruleSet) root.holes caseRows rootProfiles.2)
+      rcases caseSourcesRoot with ⟨caseAdvance, caseSources⟩
+      let tokenEvidence := copyEvidence.binderTokenEvidence_ofProfileSources
+        caseAdvance caseSources
+      let counterEquation := copyEvidence.final_eq_fresh_add_advance caseAdvance caseSources
+      let typedStep := CTypedStep.ofRootWithOutputReader ruleSet source target environment
+        arguments result (matchFuel + 1) fresh input output final root typed outputExpr outputRead
+        typedOutput duplicatedHole scopeBoundary
+      exact ⟨copyEvidence, copyEvidence.caseRowsValid, caseAdvance, tokenEvidence,
+        counterEquation, typedStep⟩
+
+/-- Typed dispatcher for atomic-scrutinee matches whose literal macro-call
+    case bodies each contain one counter-neutral atom-list argument. -/
+noncomputable def CTypedStep.withAutoMatchTemplateOfDerivedProfiles_dispatch_atomScrutinee_twoPatternLiteralMacroAtomListArgs
+    (ruleSet : List (Nat × Tree))
+    (source target : NLisp.ScopedSyntax.Scope)
+    (environment : TypedHoleEnvironment (NLisp.ScopedSyntax.types target))
+    (arguments : List MacroTy) (result : MacroTy)
+    (fuel fresh : Nat) (input output : Tree) (final : Nat)
+    (root : NLisp.MacroReferenceModel.RootExpansionEvidence
+      ruleSet fuel fresh input output final)
+    (matchHead macroHead firstConstructor secondConstructor scrutineeAtom : Atom)
+    (parameters firstAtoms secondAtoms : List Atom)
+    (firstArgumentSafe : CMacroCopy.counterNeutralListHead (macroNames ruleSet)
+      (firstAtoms.map Tree.atom) = true)
+    (secondArgumentSafe : CMacroCopy.counterNeutralListHead (macroNames ruleSet)
+      (secondAtoms.map Tree.atom) = true)
+    (templateShape : root.template = .list
+      [.atom matchHead, .atom scrutineeAtom,
+       .list [.list [.atom firstConstructor],
+         .list [.atom macroHead, .list (firstAtoms.map Tree.atom)]],
+       .list [.list (.atom secondConstructor :: parameters.map Tree.atom),
+         .list [.atom macroHead, .list (secondAtoms.map Tree.atom)]]])
+    (matchForm : matchHead.name = "match")
+    (dedicatedDispatch : (macroNames ruleSet).contains matchHead.name = false ∨
+      (lookup matchHead.name root.holes).isSome = true)
+    (macroKnown : (macroNames ruleSet).contains macroHead.name = true)
+    (macroHeadNotHole : (lookup macroHead.name root.holes).isNone = true)
+    (typed : TypedMacroStep (NLisp.ScopedSyntax.types target) arguments result)
+    (outputExpr : MacroExpr (NLisp.ScopedSyntax.types target) result)
+    (outputRead : readTypedOutput environment output = some ⟨result, outputExpr⟩)
+    (typedOutput : typed.output.erase = outputExpr.erase)
+    (duplicatedHole : TypedHoleDuplicationCondition
+      (typedOutputCorresponds environment) root.holes root.template typed)
+    (scopeBoundary : CTypedScopeBoundary source target) :
+    CTypedAtomScrutineeMatchDispatchResult ruleSet
+      [.list [.list [.atom firstConstructor],
+          .list [.atom macroHead, .list (firstAtoms.map Tree.atom)]],
+       .list [.list (.atom secondConstructor :: parameters.map Tree.atom),
+          .list [.atom macroHead, .list (secondAtoms.map Tree.atom)]]]
+      source target environment arguments result := by
+  have rootProfiles :=
+    RootExpansionEvidence.atomScrutinee_twoPatternLiteralMacroAtomListArgsProfiles ruleSet
+      fuel fresh input output final root matchHead macroHead firstConstructor secondConstructor
+      scrutineeAtom parameters firstAtoms secondAtoms firstArgumentSafe secondArgumentSafe
+      templateShape matchForm dedicatedDispatch macroKnown macroHeadNotHole
+  have fuelPositive := NLisp.MacroReferenceModel.RootExpansionEvidence.fuel_positive root
+  cases fuel with
+  | zero => omega
+  | succ matchFuel =>
+      have rootCopy : copyWithMacros (macroNames ruleSet) (matchFuel + 1)
+          root.origin root.holes [] fresh
+          (.list [.atom matchHead, .atom scrutineeAtom,
+            .list [.list [.atom firstConstructor],
+              .list [.atom macroHead, .list (firstAtoms.map Tree.atom)]],
+            .list [.list (.atom secondConstructor :: parameters.map Tree.atom),
+              .list [.atom macroHead, .list (secondAtoms.map Tree.atom)]]]) =
+          some (output, final) := by
+        rw [← templateShape]
+        exact root.copied
+      have matchParts : ∃ copiedScrutinee afterScrutinee copiedCases,
+          (operations (macroNames ruleSet) matchFuel).copy root.origin root.holes [] fresh
+            (.atom scrutineeAtom) = some (copiedScrutinee, afterScrutinee) ∧
+          (operations (macroNames ruleSet) matchFuel).copyCases root.origin root.holes []
+            afterScrutinee
+            [.list [.list [.atom firstConstructor],
+              .list [.atom macroHead, .list (firstAtoms.map Tree.atom)]],
+             .list [.list (.atom secondConstructor :: parameters.map Tree.atom),
+              .list [.atom macroHead, .list (secondAtoms.map Tree.atom)]]] =
+              some (copiedCases, final) ∧
+          output = .list (.atom matchHead :: copiedScrutinee :: copiedCases) := by
+        cases matchHole : lookup matchHead.name root.holes with
+        | some substitutedHead =>
+            exact NLisp.MacroTermination.copyWithMacros_match_hole_head_tree_cases_parts
+              (macroNames ruleSet) matchFuel root.origin fresh final root.holes [] matchHead
+              (.atom scrutineeAtom)
+              (.list [.list [.atom firstConstructor],
+                .list [.atom macroHead, .list (firstAtoms.map Tree.atom)]])
+              (.list [.list (.atom secondConstructor :: parameters.map Tree.atom),
+                .list [.atom macroHead, .list (secondAtoms.map Tree.atom)]]) [] output
+              substitutedHead matchForm matchHole rootCopy
+        | none =>
+            have matchNotMacro : (macroNames ruleSet).contains matchHead.name = false := by
+              rcases dedicatedDispatch with notMacro | matchIsHole
+              · exact notMacro
+              · simp [matchHole] at matchIsHole
+            exact NLisp.MacroTermination.copyWithMacros_match_tree_cases_parts
+              (macroNames ruleSet) matchFuel root.origin fresh final root.holes [] matchHead
+              (.atom scrutineeAtom)
+              (.list [.list [.atom firstConstructor],
+                .list [.atom macroHead, .list (firstAtoms.map Tree.atom)]])
+              (.list [.list (.atom secondConstructor :: parameters.map Tree.atom),
+                .list [.atom macroHead, .list (secondAtoms.map Tree.atom)]]) [] output
+              matchForm matchNotMacro (by simp [matchHole]) rootCopy
+      let copiedScrutinee := Classical.choose matchParts
+      have matchPartsAfter := Classical.choose_spec matchParts
+      let afterScrutinee := Classical.choose matchPartsAfter
+      have matchPartsCases := Classical.choose_spec matchPartsAfter
+      let copiedCases := Classical.choose matchPartsCases
+      have matchPartsProofs := Classical.choose_spec matchPartsCases
+      rcases matchPartsProofs with ⟨scrutineeCopy, casesAndOutput⟩
+      rcases casesAndOutput with ⟨casesCopy, _outputShape⟩
+      let caseRows : List Tree :=
+        [.list [.list [.atom firstConstructor],
+            .list [.atom macroHead, .list (firstAtoms.map Tree.atom)]],
+         .list [.list (.atom secondConstructor :: parameters.map Tree.atom),
+            .list [.atom macroHead, .list (secondAtoms.map Tree.atom)]]]
+      have packagedCasesCopy : (operations (macroNames ruleSet) matchFuel).copyCases
+          root.origin root.holes [] afterScrutinee caseRows = some (copiedCases, final) := by
+        simpa [caseRows, afterScrutinee, copiedCases] using casesCopy
+      let copyEvidence : CTypedAtomScrutineeMatchCopyEvidence (macroNames ruleSet) caseRows :=
+        ⟨matchFuel, root.origin, fresh, final, root.holes, scrutineeAtom, copiedScrutinee,
+          afterScrutinee, copiedCases, scrutineeCopy, packagedCasesCopy⟩
+      have caseSourcesRoot := Classical.choice
+        (deriveRecursiveMacroCopyProfileCaseSourcesDeepWithMacroCalls_correct
+          (macroNames ruleSet) root.holes caseRows rootProfiles.2)
+      rcases caseSourcesRoot with ⟨caseAdvance, caseSources⟩
+      let tokenEvidence := copyEvidence.binderTokenEvidence_ofProfileSources
+        caseAdvance caseSources
+      let counterEquation := copyEvidence.final_eq_fresh_add_advance caseAdvance caseSources
+      let typedStep := CTypedStep.ofRootWithOutputReader ruleSet source target environment
+        arguments result (matchFuel + 1) fresh input output final root typed outputExpr outputRead
+        typedOutput duplicatedHole scopeBoundary
+      exact ⟨copyEvidence, copyEvidence.caseRowsValid, caseAdvance, tokenEvidence,
+        counterEquation, typedStep⟩
+
+/-- Typed dispatch for two pattern rows with any finite sequence of
+    counter-neutral atom-list arguments in each literal macro call. -/
+noncomputable def CTypedStep.withAutoMatchTemplateOfDerivedProfiles_dispatch_atomScrutinee_twoPatternLiteralMacroAtomListArgsRows
+    (ruleSet : List (Nat × Tree))
+    (source target : NLisp.ScopedSyntax.Scope)
+    (environment : TypedHoleEnvironment (NLisp.ScopedSyntax.types target))
+    (arguments : List MacroTy) (result : MacroTy)
+    (fuel fresh : Nat) (input output : Tree) (final : Nat)
+    (root : NLisp.MacroReferenceModel.RootExpansionEvidence
+      ruleSet fuel fresh input output final)
+    (matchHead macroHead firstConstructor secondConstructor scrutineeAtom : Atom)
+    (parameters : List Atom) (firstAtomLists secondAtomLists : List (List Atom))
+    (firstArgumentsSafe : ∀ atoms, atoms ∈ firstAtomLists →
+      CMacroCopy.counterNeutralListHead (macroNames ruleSet) (atoms.map Tree.atom) = true)
+    (secondArgumentsSafe : ∀ atoms, atoms ∈ secondAtomLists →
+      CMacroCopy.counterNeutralListHead (macroNames ruleSet) (atoms.map Tree.atom) = true)
+    (templateShape : root.template = .list
+      [.atom matchHead, .atom scrutineeAtom,
+       .list [.list [.atom firstConstructor],
+         .list (.atom macroHead :: firstAtomLists.map
+           (fun atoms => Tree.list (atoms.map Tree.atom)))],
+       .list [.list (.atom secondConstructor :: parameters.map Tree.atom),
+         .list (.atom macroHead :: secondAtomLists.map
+           (fun atoms => Tree.list (atoms.map Tree.atom)))]])
+    (matchForm : matchHead.name = "match")
+    (dedicatedDispatch : (macroNames ruleSet).contains matchHead.name = false ∨
+      (lookup matchHead.name root.holes).isSome = true)
+    (macroKnown : (macroNames ruleSet).contains macroHead.name = true)
+    (macroHeadNotHole : (lookup macroHead.name root.holes).isNone = true)
+    (typed : TypedMacroStep (NLisp.ScopedSyntax.types target) arguments result)
+    (outputExpr : MacroExpr (NLisp.ScopedSyntax.types target) result)
+    (outputRead : readTypedOutput environment output = some ⟨result, outputExpr⟩)
+    (typedOutput : typed.output.erase = outputExpr.erase)
+    (duplicatedHole : TypedHoleDuplicationCondition
+      (typedOutputCorresponds environment) root.holes root.template typed)
+    (scopeBoundary : CTypedScopeBoundary source target) :
+    CTypedAtomScrutineeMatchDispatchResult ruleSet
+      [.list [.list [.atom firstConstructor],
+          .list (.atom macroHead :: firstAtomLists.map
+            (fun atoms => Tree.list (atoms.map Tree.atom)))],
+       .list [.list (.atom secondConstructor :: parameters.map Tree.atom),
+          .list (.atom macroHead :: secondAtomLists.map
+            (fun atoms => Tree.list (atoms.map Tree.atom)))]]
+      source target environment arguments result := by
+  have rootProfiles :=
+    RootExpansionEvidence.atomScrutinee_twoPatternLiteralMacroAtomListArgsRowsProfiles ruleSet
+      fuel fresh input output final root matchHead macroHead firstConstructor secondConstructor
+      scrutineeAtom parameters firstAtomLists secondAtomLists firstArgumentsSafe secondArgumentsSafe
+      templateShape matchForm dedicatedDispatch macroKnown macroHeadNotHole
+  have fuelPositive := NLisp.MacroReferenceModel.RootExpansionEvidence.fuel_positive root
+  cases fuel with
+  | zero => omega
+  | succ matchFuel =>
+      have rootCopy : copyWithMacros (macroNames ruleSet) (matchFuel + 1)
+          root.origin root.holes [] fresh
+          (.list [.atom matchHead, .atom scrutineeAtom,
+            .list [.list [.atom firstConstructor],
+              .list (.atom macroHead :: firstAtomLists.map
+                (fun atoms => Tree.list (atoms.map Tree.atom)))],
+            .list [.list (.atom secondConstructor :: parameters.map Tree.atom),
+              .list (.atom macroHead :: secondAtomLists.map
+                (fun atoms => Tree.list (atoms.map Tree.atom)))]]) =
+          some (output, final) := by
+        rw [← templateShape]
+        exact root.copied
+      have matchParts : ∃ copiedScrutinee afterScrutinee copiedCases,
+          (operations (macroNames ruleSet) matchFuel).copy root.origin root.holes [] fresh
+            (.atom scrutineeAtom) = some (copiedScrutinee, afterScrutinee) ∧
+          (operations (macroNames ruleSet) matchFuel).copyCases root.origin root.holes []
+            afterScrutinee
+            [.list [.list [.atom firstConstructor],
+              .list (.atom macroHead :: firstAtomLists.map
+                (fun atoms => Tree.list (atoms.map Tree.atom)))],
+             .list [.list (.atom secondConstructor :: parameters.map Tree.atom),
+              .list (.atom macroHead :: secondAtomLists.map
+                (fun atoms => Tree.list (atoms.map Tree.atom)))]] =
+              some (copiedCases, final) ∧
+          output = .list (.atom matchHead :: copiedScrutinee :: copiedCases) := by
+        cases matchHole : lookup matchHead.name root.holes with
+        | some substitutedHead =>
+            exact NLisp.MacroTermination.copyWithMacros_match_hole_head_tree_cases_parts
+              (macroNames ruleSet) matchFuel root.origin fresh final root.holes [] matchHead
+              (.atom scrutineeAtom)
+              (.list [.list [.atom firstConstructor],
+                .list (.atom macroHead :: firstAtomLists.map
+                  (fun atoms => Tree.list (atoms.map Tree.atom)))])
+              (.list [.list (.atom secondConstructor :: parameters.map Tree.atom),
+                .list (.atom macroHead :: secondAtomLists.map
+                  (fun atoms => Tree.list (atoms.map Tree.atom)))]) [] output
+              substitutedHead matchForm matchHole rootCopy
+        | none =>
+            have matchNotMacro : (macroNames ruleSet).contains matchHead.name = false := by
+              rcases dedicatedDispatch with notMacro | matchIsHole
+              · exact notMacro
+              · simp [matchHole] at matchIsHole
+            exact NLisp.MacroTermination.copyWithMacros_match_tree_cases_parts
+              (macroNames ruleSet) matchFuel root.origin fresh final root.holes [] matchHead
+              (.atom scrutineeAtom)
+              (.list [.list [.atom firstConstructor],
+                .list (.atom macroHead :: firstAtomLists.map
+                  (fun atoms => Tree.list (atoms.map Tree.atom)))])
+              (.list [.list (.atom secondConstructor :: parameters.map Tree.atom),
+                .list (.atom macroHead :: secondAtomLists.map
+                  (fun atoms => Tree.list (atoms.map Tree.atom)))]) [] output
+              matchForm matchNotMacro (by simp [matchHole]) rootCopy
+      let copiedScrutinee := Classical.choose matchParts
+      have matchPartsAfter := Classical.choose_spec matchParts
+      let afterScrutinee := Classical.choose matchPartsAfter
+      have matchPartsCases := Classical.choose_spec matchPartsAfter
+      let copiedCases := Classical.choose matchPartsCases
+      have matchPartsProofs := Classical.choose_spec matchPartsCases
+      rcases matchPartsProofs with ⟨scrutineeCopy, casesAndOutput⟩
+      rcases casesAndOutput with ⟨casesCopy, _outputShape⟩
+      let caseRows : List Tree :=
+        [.list [.list [.atom firstConstructor],
+            .list (.atom macroHead :: firstAtomLists.map
+              (fun atoms => Tree.list (atoms.map Tree.atom)))],
+         .list [.list (.atom secondConstructor :: parameters.map Tree.atom),
+            .list (.atom macroHead :: secondAtomLists.map
+              (fun atoms => Tree.list (atoms.map Tree.atom)))]]
+      have packagedCasesCopy : (operations (macroNames ruleSet) matchFuel).copyCases
+          root.origin root.holes [] afterScrutinee caseRows = some (copiedCases, final) := by
+        simpa [caseRows, afterScrutinee, copiedCases] using casesCopy
+      let copyEvidence : CTypedAtomScrutineeMatchCopyEvidence (macroNames ruleSet) caseRows :=
+        ⟨matchFuel, root.origin, fresh, final, root.holes, scrutineeAtom, copiedScrutinee,
+          afterScrutinee, copiedCases, scrutineeCopy, packagedCasesCopy⟩
+      have caseSourcesRoot := Classical.choice
+        (deriveRecursiveMacroCopyProfileCaseSourcesDeepWithMacroCalls_correct
+          (macroNames ruleSet) root.holes caseRows rootProfiles.2)
+      rcases caseSourcesRoot with ⟨caseAdvance, caseSources⟩
+      let tokenEvidence := copyEvidence.binderTokenEvidence_ofProfileSources
+        caseAdvance caseSources
+      let counterEquation := copyEvidence.final_eq_fresh_add_advance caseAdvance caseSources
+      let typedStep := CTypedStep.ofRootWithOutputReader ruleSet source target environment
+        arguments result (matchFuel + 1) fresh input output final root typed outputExpr outputRead
+        typedOutput duplicatedHole scopeBoundary
+      exact ⟨copyEvidence, copyEvidence.caseRowsValid, caseAdvance, tokenEvidence,
+        counterEquation, typedStep⟩
+
+/- Typed match dispatch using root-derived profiles when both constructor
+   rows contain lambda bodies around literal macro calls. -/
+noncomputable def CTypedStep.withAutoMatchTemplateOfDerivedProfiles_dispatch_atomListScrutinee_twoPatternLambdaLiteralMacroAtomLists
+    (ruleSet : List (Nat × Tree))
+    (source target : NLisp.ScopedSyntax.Scope)
+    (environment : TypedHoleEnvironment (NLisp.ScopedSyntax.types target))
+    (arguments : List MacroTy) (result : MacroTy)
+    (fuel fresh : Nat) (input output : Tree) (final : Nat)
+    (root : NLisp.MacroReferenceModel.RootExpansionEvidence
+      ruleSet fuel fresh input output final)
+    (matchHead lambdaHead macroHead firstConstructor secondConstructor : Atom)
+    (scrutineeAtoms caseParameters lambdaParameters : List Atom)
+    (resultTree : Tree) (firstAtomLists secondAtomLists : List (List Atom))
+    (templateShape : root.template = .list
+      [.atom matchHead, .list (scrutineeAtoms.map Tree.atom),
+       .list [.list [.atom firstConstructor],
+         .list [.atom lambdaHead, .list (lambdaParameters.map Tree.atom), resultTree,
+           .list (.atom macroHead :: firstAtomLists.map
+             (fun atoms => Tree.list (atoms.map Tree.atom))) ]],
+       .list [.list (.atom secondConstructor :: caseParameters.map Tree.atom),
+         .list [.atom lambdaHead, .list (lambdaParameters.map Tree.atom), resultTree,
+           .list (.atom macroHead :: secondAtomLists.map
+             (fun atoms => Tree.list (atoms.map Tree.atom)))]]])
+    (matchForm : matchHead.name = "match")
+    (dedicatedDispatch : (macroNames ruleSet).contains matchHead.name = false ∨
+      (lookup matchHead.name root.holes).isSome = true)
+    (lambdaForm : lambdaHead.name = "lambda")
+    (lambdaNotMacro : (macroNames ruleSet).contains lambdaHead.name = false)
+    (lambdaNotHole : (lookup lambdaHead.name root.holes).isNone = true)
+    (macroKnown : (macroNames ruleSet).contains macroHead.name = true)
+    (macroHeadNotHole : (lookup macroHead.name root.holes).isNone = true)
+    (scrutineeSafe : CMacroCopy.counterNeutralListHead (macroNames ruleSet)
+      (scrutineeAtoms.map Tree.atom) = true)
+    (firstArgumentsSafe : ∀ atoms, atoms ∈ firstAtomLists →
+      CMacroCopy.counterNeutralListHead (macroNames ruleSet) (atoms.map Tree.atom) = true)
+    (secondArgumentsSafe : ∀ atoms, atoms ∈ secondAtomLists →
+      CMacroCopy.counterNeutralListHead (macroNames ruleSet) (atoms.map Tree.atom) = true)
+    (typed : TypedMacroStep (NLisp.ScopedSyntax.types target) arguments result)
+    (outputExpr : MacroExpr (NLisp.ScopedSyntax.types target) result)
+    (outputRead : readTypedOutput environment output = some ⟨result, outputExpr⟩)
+    (typedOutput : typed.output.erase = outputExpr.erase)
+    (duplicatedHole : TypedHoleDuplicationCondition
+      (typedOutputCorresponds environment) root.holes root.template typed)
+    (scopeBoundary : CTypedScopeBoundary source target) :
+    CTypedProfileMatchDispatchResult ruleSet (scrutineeAtoms.map Tree.atom)
+      [.list [.list [.atom firstConstructor],
+          .list [.atom lambdaHead, .list (lambdaParameters.map Tree.atom), resultTree,
+            .list (.atom macroHead :: firstAtomLists.map
+              (fun atoms => Tree.list (atoms.map Tree.atom))) ]],
+       .list [.list (.atom secondConstructor :: caseParameters.map Tree.atom),
+          .list [.atom lambdaHead, .list (lambdaParameters.map Tree.atom), resultTree,
+            .list (.atom macroHead :: secondAtomLists.map
+              (fun atoms => Tree.list (atoms.map Tree.atom)))]]]
+      source target environment arguments result := by
+  obtain ⟨scrutineeAccepted, caseProfilesAccepted⟩ :=
+    RootExpansionEvidence.atomListScrutinee_twoPatternLambdaLiteralMacroAtomListsProfiles
+      ruleSet fuel fresh input output final root matchHead lambdaHead macroHead
+      firstConstructor secondConstructor scrutineeAtoms caseParameters lambdaParameters resultTree
+      firstAtomLists secondAtomLists templateShape matchForm dedicatedDispatch lambdaForm
+      lambdaNotMacro lambdaNotHole macroKnown macroHeadNotHole scrutineeSafe
+      firstArgumentsSafe secondArgumentsSafe
+  exact CTypedStep.withAutoMatchTemplateOfDerivedProfiles_dispatch ruleSet source target
+    environment arguments result fuel fresh input output final root matchHead
+    (scrutineeAtoms.map Tree.atom)
+    (.list [.list [.atom firstConstructor],
+      .list [.atom lambdaHead, .list (lambdaParameters.map Tree.atom), resultTree,
+        .list (.atom macroHead :: firstAtomLists.map
+          (fun atoms => Tree.list (atoms.map Tree.atom))) ]])
+    [.list [.list (.atom secondConstructor :: caseParameters.map Tree.atom),
+      .list [.atom lambdaHead, .list (lambdaParameters.map Tree.atom), resultTree,
+        .list (.atom macroHead :: secondAtomLists.map
+          (fun atoms => Tree.list (atoms.map Tree.atom)))]]]
+    (by simpa using templateShape) matchForm dedicatedDispatch scrutineeAccepted
+    caseProfilesAccepted typed outputExpr outputRead typedOutput duplicatedHole scopeBoundary
+
+/- Typed match dispatch using root-derived profiles when both constructor
+   rows contain lambda bodies around literal macro calls. -/
+noncomputable def CTypedStep.withAutoMatchTemplateOfDerivedProfiles_dispatch_atomListScrutinee_twoPatternLambdaRecursiveNeutralArgs
+    (ruleSet : List (Nat × Tree))
+    (source target : NLisp.ScopedSyntax.Scope)
+    (environment : TypedHoleEnvironment (NLisp.ScopedSyntax.types target))
+    (arguments : List MacroTy) (result : MacroTy)
+    (fuel fresh : Nat) (input output : Tree) (final : Nat)
+    (root : NLisp.MacroReferenceModel.RootExpansionEvidence
+      ruleSet fuel fresh input output final)
+    (matchHead lambdaHead macroHead firstConstructor secondConstructor : Atom)
+    (scrutineeAtoms caseParameters lambdaParameters : List Atom)
+    (resultTree : Tree) (firstArguments secondArguments : List Tree)
+    (templateShape : root.template = .list
+      [.atom matchHead, .list (scrutineeAtoms.map Tree.atom),
+       .list [.list [.atom firstConstructor],
+         .list [.atom lambdaHead, .list (lambdaParameters.map Tree.atom), resultTree,
+           .list (.atom macroHead :: firstArguments) ]],
+       .list [.list (.atom secondConstructor :: caseParameters.map Tree.atom),
+         .list [.atom lambdaHead, .list (lambdaParameters.map Tree.atom), resultTree,
+           .list (.atom macroHead :: secondArguments)]]])
+    (matchForm : matchHead.name = "match")
+    (dedicatedDispatch : (macroNames ruleSet).contains matchHead.name = false ∨
+      (lookup matchHead.name root.holes).isSome = true)
+    (lambdaForm : lambdaHead.name = "lambda")
+    (lambdaNotMacro : (macroNames ruleSet).contains lambdaHead.name = false)
+    (lambdaNotHole : (lookup lambdaHead.name root.holes).isNone = true)
+    (macroKnown : (macroNames ruleSet).contains macroHead.name = true)
+    (macroHeadNotHole : (lookup macroHead.name root.holes).isNone = true)
+    (scrutineeSafe : CMacroCopy.counterNeutralListHead (macroNames ruleSet)
+      (scrutineeAtoms.map Tree.atom) = true)
+    (firstArgumentsSafe : CounterNeutralMacroTrees (macroNames ruleSet) root.holes firstArguments)
+    (secondArgumentsSafe : CounterNeutralMacroTrees (macroNames ruleSet) root.holes secondArguments)
+    (typed : TypedMacroStep (NLisp.ScopedSyntax.types target) arguments result)
+    (outputExpr : MacroExpr (NLisp.ScopedSyntax.types target) result)
+    (outputRead : readTypedOutput environment output = some ⟨result, outputExpr⟩)
+    (typedOutput : typed.output.erase = outputExpr.erase)
+    (duplicatedHole : TypedHoleDuplicationCondition
+      (typedOutputCorresponds environment) root.holes root.template typed)
+    (scopeBoundary : CTypedScopeBoundary source target) :
+    CTypedProfileMatchDispatchResult ruleSet (scrutineeAtoms.map Tree.atom)
+      [.list [.list [.atom firstConstructor],
+          .list [.atom lambdaHead, .list (lambdaParameters.map Tree.atom), resultTree,
+            .list (.atom macroHead :: firstArguments) ]],
+       .list [.list (.atom secondConstructor :: caseParameters.map Tree.atom),
+          .list [.atom lambdaHead, .list (lambdaParameters.map Tree.atom), resultTree,
+            .list (.atom macroHead :: secondArguments)]]]
+      source target environment arguments result := by
+  obtain ⟨scrutineeAccepted, caseProfilesAccepted⟩ :=
+    RootExpansionEvidence.atomListScrutinee_twoPatternLambdaRecursiveNeutralArgsProfiles
+      ruleSet fuel fresh input output final root matchHead lambdaHead macroHead
+      firstConstructor secondConstructor scrutineeAtoms caseParameters lambdaParameters resultTree
+      firstArguments secondArguments templateShape matchForm dedicatedDispatch lambdaForm
+      lambdaNotMacro lambdaNotHole macroKnown macroHeadNotHole scrutineeSafe
+      firstArgumentsSafe secondArgumentsSafe
+  exact CTypedStep.withAutoMatchTemplateOfDerivedProfiles_dispatch ruleSet source target
+    environment arguments result fuel fresh input output final root matchHead
+    (scrutineeAtoms.map Tree.atom)
+    (.list [.list [.atom firstConstructor],
+      .list [.atom lambdaHead, .list (lambdaParameters.map Tree.atom), resultTree,
+        .list (.atom macroHead :: firstArguments) ]])
+    [.list [.list (.atom secondConstructor :: caseParameters.map Tree.atom),
+      .list [.atom lambdaHead, .list (lambdaParameters.map Tree.atom), resultTree,
+        .list (.atom macroHead :: secondArguments)]]]
+    (by simpa using templateShape) matchForm dedicatedDispatch scrutineeAccepted
+    caseProfilesAccepted typed outputExpr outputRead typedOutput duplicatedHole scopeBoundary
+
+/- Typed match dispatch using root-derived profiles for a two-constructor
+    pattern match. Only the semantic typed-output, duplication, and scope
+    boundary obligations remain explicit premises. -/
+noncomputable def CTypedStep.withAutoMatchTemplateOfDerivedProfiles_dispatch_atomListScrutinee_twoPatternLiteralMacroAtomArgs
+    (ruleSet : List (Nat × Tree))
+    (source target : NLisp.ScopedSyntax.Scope)
+    (environment : TypedHoleEnvironment (NLisp.ScopedSyntax.types target))
+    (arguments : List MacroTy) (result : MacroTy)
+    (fuel fresh : Nat) (input output : Tree) (final : Nat)
+    (root : NLisp.MacroReferenceModel.RootExpansionEvidence
+      ruleSet fuel fresh input output final)
+    (matchHead macroHead firstConstructor secondConstructor : Atom)
+    (scrutineeAtoms parameters firstArgs secondArgs : List Atom)
+    (templateShape : root.template = .list
+      [.atom matchHead, .list (scrutineeAtoms.map Tree.atom),
+       .list [.list [.atom firstConstructor],
+         .list (.atom macroHead :: firstArgs.map Tree.atom)],
+       .list [.list (.atom secondConstructor :: parameters.map Tree.atom),
+         .list (.atom macroHead :: secondArgs.map Tree.atom)]])
+    (matchForm : matchHead.name = "match")
+    (dedicatedDispatch : (macroNames ruleSet).contains matchHead.name = false ∨
+      (lookup matchHead.name root.holes).isSome = true)
+    (macroKnown : (macroNames ruleSet).contains macroHead.name = true)
+    (macroHeadNotHole : (lookup macroHead.name root.holes).isNone = true)
+    (scrutineeSafe : CMacroCopy.counterNeutralListHead (macroNames ruleSet)
+      (scrutineeAtoms.map Tree.atom) = true)
+    (typed : TypedMacroStep (NLisp.ScopedSyntax.types target) arguments result)
+    (outputExpr : MacroExpr (NLisp.ScopedSyntax.types target) result)
+    (outputRead : readTypedOutput environment output = some ⟨result, outputExpr⟩)
+    (typedOutput : typed.output.erase = outputExpr.erase)
+    (duplicatedHole : TypedHoleDuplicationCondition
+      (typedOutputCorresponds environment) root.holes root.template typed)
+    (scopeBoundary : CTypedScopeBoundary source target) :
+    CTypedProfileMatchDispatchResult ruleSet (scrutineeAtoms.map Tree.atom)
+      [.list [.list [.atom firstConstructor],
+          .list (.atom macroHead :: firstArgs.map Tree.atom)],
+       .list [.list (.atom secondConstructor :: parameters.map Tree.atom),
+          .list (.atom macroHead :: secondArgs.map Tree.atom)]]
+      source target environment arguments result := by
+  obtain ⟨scrutineeAccepted, caseProfilesAccepted⟩ :=
+    RootExpansionEvidence.atomListScrutinee_twoPatternLiteralMacroAtomArgsProfiles ruleSet
+      fuel fresh input output final root matchHead macroHead firstConstructor secondConstructor
+      scrutineeAtoms parameters firstArgs secondArgs templateShape matchForm dedicatedDispatch
+      macroKnown macroHeadNotHole scrutineeSafe
+  exact CTypedStep.withAutoMatchTemplateOfDerivedProfiles_dispatch ruleSet source target
+    environment arguments result fuel fresh input output final root matchHead
+    (scrutineeAtoms.map Tree.atom)
+    (.list [.list [.atom firstConstructor],
+      .list (.atom macroHead :: firstArgs.map Tree.atom)])
+    [.list [.list (.atom secondConstructor :: parameters.map Tree.atom),
+      .list (.atom macroHead :: secondArgs.map Tree.atom)]]
+    (by simpa using templateShape) matchForm dedicatedDispatch scrutineeAccepted
+    caseProfilesAccepted typed outputExpr outputRead typedOutput duplicatedHole scopeBoundary
+
+/-- Typed dispatch for the literal macro-call case family. The profile
+    acceptance flags are generated from the root copy; typed output,
+    duplication, and scope evidence remain the semantic edge obligations. -/
+noncomputable def CTypedStep.withAutoMatchTemplateOfDerivedProfiles_dispatch_atomListScrutinee_defaultLiteralMacroAtomArgs
+    (ruleSet : List (Nat × Tree))
+    (source target : NLisp.ScopedSyntax.Scope)
+    (environment : TypedHoleEnvironment (NLisp.ScopedSyntax.types target))
+    (arguments : List MacroTy) (result : MacroTy)
+    (fuel fresh : Nat) (input output : Tree) (final : Nat)
+    (root : NLisp.MacroReferenceModel.RootExpansionEvidence
+      ruleSet fuel fresh input output final)
+    (matchHead macroHead : Atom) (scrutineeAtoms atoms : List Atom)
+    (templateShape : root.template = .list
+      [.atom matchHead, .list (scrutineeAtoms.map Tree.atom),
+        .list [.list [], .list (.atom macroHead :: atoms.map Tree.atom)]])
+    (matchForm : matchHead.name = "match")
+    (dedicatedDispatch : (macroNames ruleSet).contains matchHead.name = false ∨
+      (lookup matchHead.name root.holes).isSome = true)
+    (macroKnown : (macroNames ruleSet).contains macroHead.name = true)
+    (macroHeadNotHole : (lookup macroHead.name root.holes).isNone = true)
+    (scrutineeSafe : CMacroCopy.counterNeutralListHead (macroNames ruleSet)
+      (scrutineeAtoms.map Tree.atom) = true)
+    (typed : TypedMacroStep (NLisp.ScopedSyntax.types target) arguments result)
+    (outputExpr : MacroExpr (NLisp.ScopedSyntax.types target) result)
+    (outputRead : readTypedOutput environment output = some ⟨result, outputExpr⟩)
+    (typedOutput : typed.output.erase = outputExpr.erase)
+    (duplicatedHole : TypedHoleDuplicationCondition
+      (typedOutputCorresponds environment) root.holes root.template typed)
+    (scopeBoundary : CTypedScopeBoundary source target) :
+    CTypedProfileMatchDispatchResult ruleSet (scrutineeAtoms.map Tree.atom)
+      [.list [.list [], .list (.atom macroHead :: atoms.map Tree.atom)]]
+      source target environment arguments result := by
+  obtain ⟨scrutineeAccepted, caseProfilesAccepted⟩ :=
+    RootExpansionEvidence.atomListScrutinee_defaultLiteralMacroAtomArgsProfiles ruleSet
+      fuel fresh input output final root matchHead macroHead scrutineeAtoms atoms templateShape
+      matchForm dedicatedDispatch macroKnown macroHeadNotHole scrutineeSafe
+  exact CTypedStep.withAutoMatchTemplateOfDerivedProfiles_dispatch ruleSet source target
+    environment arguments result fuel fresh input output final root matchHead
+    (scrutineeAtoms.map Tree.atom)
+    (.list [.list [], .list (.atom macroHead :: atoms.map Tree.atom)]) []
+    (by simpa using templateShape) matchForm dedicatedDispatch scrutineeAccepted
+    caseProfilesAccepted typed outputExpr outputRead typedOutput duplicatedHole scopeBoundary
+
+/-- The same root-derived profile construction supports two default case rows.
+    Each body is a literal macro call over atomic arguments, and the scrutinee
+    is a counter-neutral flat atom list. The second case is split at the next
+    symbolic fuel layer, preserving the copier's sequential counter schedule. -/
+theorem RootExpansionEvidence.atomListScrutinee_twoDefaultLiteralMacroAtomArgsProfiles
+    (ruleSet : List (Nat × Tree)) (fuel fresh : Nat) (input output : Tree)
+    (final : Nat)
+    (root : NLisp.MacroReferenceModel.RootExpansionEvidence
+      ruleSet fuel fresh input output final)
+    (matchHead macroHead : Atom) (scrutineeAtoms firstArgs secondArgs : List Atom)
+    (templateShape : root.template = .list
+      [.atom matchHead, .list (scrutineeAtoms.map Tree.atom),
+        .list [.list [], .list (.atom macroHead :: firstArgs.map Tree.atom)],
+        .list [.list [], .list (.atom macroHead :: secondArgs.map Tree.atom)]])
+    (matchForm : matchHead.name = "match")
+    (dedicatedDispatch : (macroNames ruleSet).contains matchHead.name = false ∨
+      (lookup matchHead.name root.holes).isSome = true)
+    (macroKnown : (macroNames ruleSet).contains macroHead.name = true)
+    (macroHeadNotHole : (lookup macroHead.name root.holes).isNone = true)
+    (scrutineeSafe : CMacroCopy.counterNeutralListHead (macroNames ruleSet)
+      (scrutineeAtoms.map Tree.atom) = true) :
+    (deriveRecursiveMacroCopyProfileInitializerCounterEvidenceDeepWithMacroCalls
+      (macroNames ruleSet) root.holes (.list (scrutineeAtoms.map Tree.atom))).isSome = true ∧
+    (deriveRecursiveMacroCopyProfileCaseSourcesDeepWithMacroCalls (macroNames ruleSet)
+      root.holes
+      [.list [.list [], .list (.atom macroHead :: firstArgs.map Tree.atom)],
+       .list [.list [], .list (.atom macroHead :: secondArgs.map Tree.atom)]]).isSome = true := by
+  have fuelPositive := NLisp.MacroReferenceModel.RootExpansionEvidence.fuel_positive root
+  cases fuel with
+  | zero => omega
+  | succ matchFuel =>
+      have rootCopy : copyWithMacros (macroNames ruleSet) (matchFuel + 1)
+          root.origin root.holes [] fresh
+          (.list [.atom matchHead, .list (scrutineeAtoms.map Tree.atom),
+            .list [.list [], .list (.atom macroHead :: firstArgs.map Tree.atom)],
+            .list [.list [], .list (.atom macroHead :: secondArgs.map Tree.atom)]]) =
+          some (output, final) := by
+        rw [← templateShape]
+        exact root.copied
+      have matchParts : ∃ copiedScrutinee afterScrutinee copiedCases,
+          (operations (macroNames ruleSet) matchFuel).copy root.origin root.holes [] fresh
+            (.list (scrutineeAtoms.map Tree.atom)) = some (copiedScrutinee, afterScrutinee) ∧
+          (operations (macroNames ruleSet) matchFuel).copyCases root.origin root.holes []
+            afterScrutinee
+            [.list [.list [], .list (.atom macroHead :: firstArgs.map Tree.atom)],
+             .list [.list [], .list (.atom macroHead :: secondArgs.map Tree.atom)]] =
+              some (copiedCases, final) ∧
+          output = .list (.atom matchHead :: copiedScrutinee :: copiedCases) := by
+        cases matchHole : lookup matchHead.name root.holes with
+        | some substitutedHead =>
+            exact NLisp.MacroTermination.copyWithMacros_match_hole_head_cases_parts
+              (macroNames ruleSet) matchFuel root.origin fresh final root.holes [] matchHead
+              (scrutineeAtoms.map Tree.atom)
+              (.list [.list [], .list (.atom macroHead :: firstArgs.map Tree.atom)])
+              (.list [.list [], .list (.atom macroHead :: secondArgs.map Tree.atom)])
+              [] output substitutedHead
+              matchForm matchHole rootCopy
+        | none =>
+            have matchNotMacro : (macroNames ruleSet).contains matchHead.name = false := by
+              rcases dedicatedDispatch with notMacro | matchIsHole
+              · exact notMacro
+              · simp [matchHole] at matchIsHole
+            exact NLisp.MacroTermination.copyWithMacros_match_cases_parts
+              (macroNames ruleSet) matchFuel root.origin fresh final root.holes [] matchHead
+              (scrutineeAtoms.map Tree.atom)
+              (.list [.list [], .list (.atom macroHead :: firstArgs.map Tree.atom)])
+              (.list [.list [], .list (.atom macroHead :: secondArgs.map Tree.atom)]) [] output
+              matchForm matchNotMacro (by simp [matchHole]) rootCopy
+      rcases matchParts with ⟨_copiedScrutinee, afterScrutinee, copiedCases,
+        _scrutineeCopy, casesCopy, _outputShape⟩
+      cases matchFuel with
+      | zero => simp [copyCasesWithMacros, operations] at casesCopy
+      | succ caseFuel =>
+          obtain ⟨copiedFirstBody, afterFirstBody, copiedTail, firstBodyCopy,
+            tailCopy, _firstShape⟩ :=
+            copyCasesWithMacros_default_parts (macroNames ruleSet) caseFuel root.origin
+              afterScrutinee final root.holes []
+              (.list (.atom macroHead :: firstArgs.map Tree.atom))
+              [.list [.list [], .list (.atom macroHead :: secondArgs.map Tree.atom)]]
+              copiedCases casesCopy
+          cases caseFuel with
+          | zero => simp [copyCasesWithMacros, operations] at tailCopy
+          | succ bodyFuel =>
+              obtain ⟨copiedSecondBody, afterSecondBody, _copiedLast, secondBodyCopy,
+                _lastCopy, _secondShape⟩ :=
+                copyCasesWithMacros_default_parts (macroNames ruleSet) bodyFuel root.origin
+                  afterFirstBody final root.holes []
+                  (.list (.atom macroHead :: secondArgs.map Tree.atom)) [] copiedTail tailCopy
+              have firstBodyProfile :=
+                copyWithMacros_literalMacroCall_namedAtomArgs_success_implies_deepProfile
+                  (macroNames ruleSet) root.holes macroHead macroKnown macroHeadNotHole
+                  (bodyFuel + 1) root.origin afterScrutinee afterFirstBody firstArgs copiedFirstBody
+                  firstBodyCopy
+              have secondBodyProfile :=
+                copyWithMacros_literalMacroCall_namedAtomArgs_success_implies_deepProfile
+                  (macroNames ruleSet) root.holes macroHead macroKnown macroHeadNotHole
+                  bodyFuel root.origin afterFirstBody afterSecondBody secondArgs copiedSecondBody
+                  secondBodyCopy
+              have casesProfile := deriveDeepDefaultCaseRows_ofBodyProfiles
+                (macroNames ruleSet) root.holes
+                [.list (.atom macroHead :: firstArgs.map Tree.atom),
+                 .list (.atom macroHead :: secondArgs.map Tree.atom)] (by
+                  intro body member
+                  have bodyEq : body = .list (.atom macroHead :: firstArgs.map Tree.atom) ∨
+                      body = .list (.atom macroHead :: secondArgs.map Tree.atom) := by
+                    simpa using member
+                  rcases bodyEq with rfl | rfl
+                  · exact firstBodyProfile
+                  · exact secondBodyProfile)
+              exact ⟨deriveDeepProfile_atomList_ofCounterNeutral (macroNames ruleSet)
+                  root.holes scrutineeAtoms scrutineeSafe,
+                casesProfile⟩
+
+/-- Typed dispatch for the two-default-case macro-call family. -/
+noncomputable def CTypedStep.withAutoMatchTemplateOfDerivedProfiles_dispatch_atomListScrutinee_twoDefaultLiteralMacroAtomArgs
+    (ruleSet : List (Nat × Tree))
+    (source target : NLisp.ScopedSyntax.Scope)
+    (environment : TypedHoleEnvironment (NLisp.ScopedSyntax.types target))
+    (arguments : List MacroTy) (result : MacroTy)
+    (fuel fresh : Nat) (input output : Tree) (final : Nat)
+    (root : NLisp.MacroReferenceModel.RootExpansionEvidence
+      ruleSet fuel fresh input output final)
+    (matchHead macroHead : Atom) (scrutineeAtoms firstArgs secondArgs : List Atom)
+    (templateShape : root.template = .list
+      [.atom matchHead, .list (scrutineeAtoms.map Tree.atom),
+        .list [.list [], .list (.atom macroHead :: firstArgs.map Tree.atom)],
+        .list [.list [], .list (.atom macroHead :: secondArgs.map Tree.atom)]])
+    (matchForm : matchHead.name = "match")
+    (dedicatedDispatch : (macroNames ruleSet).contains matchHead.name = false ∨
+      (lookup matchHead.name root.holes).isSome = true)
+    (macroKnown : (macroNames ruleSet).contains macroHead.name = true)
+    (macroHeadNotHole : (lookup macroHead.name root.holes).isNone = true)
+    (scrutineeSafe : CMacroCopy.counterNeutralListHead (macroNames ruleSet)
+      (scrutineeAtoms.map Tree.atom) = true)
+    (typed : TypedMacroStep (NLisp.ScopedSyntax.types target) arguments result)
+    (outputExpr : MacroExpr (NLisp.ScopedSyntax.types target) result)
+    (outputRead : readTypedOutput environment output = some ⟨result, outputExpr⟩)
+    (typedOutput : typed.output.erase = outputExpr.erase)
+    (duplicatedHole : TypedHoleDuplicationCondition
+      (typedOutputCorresponds environment) root.holes root.template typed)
+    (scopeBoundary : CTypedScopeBoundary source target) :
+    CTypedProfileMatchDispatchResult ruleSet (scrutineeAtoms.map Tree.atom)
+      [.list [.list [], .list (.atom macroHead :: firstArgs.map Tree.atom)],
+       .list [.list [], .list (.atom macroHead :: secondArgs.map Tree.atom)]]
+      source target environment arguments result := by
+  obtain ⟨scrutineeAccepted, caseProfilesAccepted⟩ :=
+    RootExpansionEvidence.atomListScrutinee_twoDefaultLiteralMacroAtomArgsProfiles ruleSet
+      fuel fresh input output final root matchHead macroHead scrutineeAtoms firstArgs secondArgs
+      templateShape matchForm dedicatedDispatch macroKnown macroHeadNotHole scrutineeSafe
+  exact CTypedStep.withAutoMatchTemplateOfDerivedProfiles_dispatch ruleSet source target
+    environment arguments result fuel fresh input output final root matchHead
+    (scrutineeAtoms.map Tree.atom)
+    (.list [.list [], .list (.atom macroHead :: firstArgs.map Tree.atom)])
+    [.list [.list [], .list (.atom macroHead :: secondArgs.map Tree.atom)]]
+    (by simpa using templateShape) matchForm dedicatedDispatch scrutineeAccepted
+    caseProfilesAccepted typed outputExpr outputRead typedOutput duplicatedHole scopeBoundary
+
+/-- Arbitrary-length default-case version of the preceding family. Every
+    case body is a literal macro call with a flat atomic argument list; the
+    root copy itself supplies the sequential case-scan successes. -/
+theorem RootExpansionEvidence.atomListScrutinee_defaultLiteralMacroAtomArgsRowsProfiles
+    (ruleSet : List (Nat × Tree)) (fuel fresh : Nat) (input output : Tree)
+    (final : Nat)
+    (root : NLisp.MacroReferenceModel.RootExpansionEvidence
+      ruleSet fuel fresh input output final)
+    (matchHead macroHead : Atom) (scrutineeAtoms firstArgs secondArgs : List Atom)
+    (tailArgs : List (List Atom))
+    (templateShape : root.template = .list
+      (.atom matchHead :: .list (scrutineeAtoms.map Tree.atom) ::
+        (.list [.list [], .list (.atom macroHead :: firstArgs.map Tree.atom)] ::
+          .list [.list [], .list (.atom macroHead :: secondArgs.map Tree.atom)] ::
+          tailArgs.map (fun atoms =>
+            Tree.list [.list [], .list (.atom macroHead :: atoms.map Tree.atom)]))))
+    (matchForm : matchHead.name = "match")
+    (dedicatedDispatch : (macroNames ruleSet).contains matchHead.name = false ∨
+      (lookup matchHead.name root.holes).isSome = true)
+    (macroKnown : (macroNames ruleSet).contains macroHead.name = true)
+    (macroHeadNotHole : (lookup macroHead.name root.holes).isNone = true)
+    (scrutineeSafe : CMacroCopy.counterNeutralListHead (macroNames ruleSet)
+      (scrutineeAtoms.map Tree.atom) = true) :
+    (deriveRecursiveMacroCopyProfileInitializerCounterEvidenceDeepWithMacroCalls
+      (macroNames ruleSet) root.holes (.list (scrutineeAtoms.map Tree.atom))).isSome = true ∧
+    (deriveRecursiveMacroCopyProfileCaseSourcesDeepWithMacroCalls (macroNames ruleSet)
+      root.holes
+      (.list [.list [], .list (.atom macroHead :: firstArgs.map Tree.atom)] ::
+        .list [.list [], .list (.atom macroHead :: secondArgs.map Tree.atom)] ::
+        tailArgs.map (fun atoms =>
+          Tree.list [.list [], .list (.atom macroHead :: atoms.map Tree.atom)]))).isSome = true := by
+  have fuelPositive := NLisp.MacroReferenceModel.RootExpansionEvidence.fuel_positive root
+  cases fuel with
+  | zero => omega
+  | succ matchFuel =>
+      have rootCopy : copyWithMacros (macroNames ruleSet) (matchFuel + 1)
+          root.origin root.holes [] fresh
+          (.list (.atom matchHead :: .list (scrutineeAtoms.map Tree.atom) ::
+            (.list [.list [], .list (.atom macroHead :: firstArgs.map Tree.atom)] ::
+              .list [.list [], .list (.atom macroHead :: secondArgs.map Tree.atom)] ::
+              tailArgs.map (fun atoms =>
+                Tree.list [.list [], .list (.atom macroHead :: atoms.map Tree.atom)])))) =
+          some (output, final) := by
+        rw [← templateShape]
+        exact root.copied
+      have matchParts : ∃ copiedScrutinee afterScrutinee copiedCases,
+          (operations (macroNames ruleSet) matchFuel).copy root.origin root.holes [] fresh
+            (.list (scrutineeAtoms.map Tree.atom)) = some (copiedScrutinee, afterScrutinee) ∧
+          (operations (macroNames ruleSet) matchFuel).copyCases root.origin root.holes []
+            afterScrutinee
+            (.list [.list [], .list (.atom macroHead :: firstArgs.map Tree.atom)] ::
+              .list [.list [], .list (.atom macroHead :: secondArgs.map Tree.atom)] ::
+              tailArgs.map (fun atoms =>
+                Tree.list [.list [], .list (.atom macroHead :: atoms.map Tree.atom)])) =
+              some (copiedCases, final) ∧
+          output = .list (.atom matchHead :: copiedScrutinee :: copiedCases) := by
+        cases matchHole : lookup matchHead.name root.holes with
+        | some substitutedHead =>
+            exact NLisp.MacroTermination.copyWithMacros_match_hole_head_cases_parts
+              (macroNames ruleSet) matchFuel root.origin fresh final root.holes [] matchHead
+              (scrutineeAtoms.map Tree.atom)
+              (.list [.list [], .list (.atom macroHead :: firstArgs.map Tree.atom)])
+              (.list [.list [], .list (.atom macroHead :: secondArgs.map Tree.atom)])
+              (tailArgs.map (fun atoms =>
+                Tree.list [.list [], .list (.atom macroHead :: atoms.map Tree.atom)]))
+              output substitutedHead matchForm matchHole rootCopy
+        | none =>
+            have matchNotMacro : (macroNames ruleSet).contains matchHead.name = false := by
+              rcases dedicatedDispatch with notMacro | matchIsHole
+              · exact notMacro
+              · simp [matchHole] at matchIsHole
+            exact NLisp.MacroTermination.copyWithMacros_match_cases_parts
+              (macroNames ruleSet) matchFuel root.origin fresh final root.holes [] matchHead
+              (scrutineeAtoms.map Tree.atom)
+              (.list [.list [], .list (.atom macroHead :: firstArgs.map Tree.atom)])
+              (.list [.list [], .list (.atom macroHead :: secondArgs.map Tree.atom)])
+              (tailArgs.map (fun atoms =>
+                Tree.list [.list [], .list (.atom macroHead :: atoms.map Tree.atom)]))
+              output matchForm matchNotMacro (by simp [matchHole]) rootCopy
+      rcases matchParts with ⟨_copiedScrutinee, afterScrutinee, copiedCases,
+        _scrutineeCopy, casesCopy, _outputShape⟩
+      have casesAccepted : copyCasesWithMacros (macroNames ruleSet) matchFuel root.origin
+          root.holes [] afterScrutinee
+          (.list [.list [], .list (.atom macroHead :: firstArgs.map Tree.atom)] ::
+            .list [.list [], .list (.atom macroHead :: secondArgs.map Tree.atom)] ::
+            tailArgs.map (fun atoms =>
+              Tree.list [.list [], .list (.atom macroHead :: atoms.map Tree.atom)])) =
+            some (copiedCases, final) := by
+        simpa [copyCasesWithMacros] using casesCopy
+      exact ⟨deriveDeepProfile_atomList_ofCounterNeutral (macroNames ruleSet)
+          root.holes scrutineeAtoms scrutineeSafe,
+        copyCases_defaultLiteralMacroAtomArgs_success_profiles (macroNames ruleSet) root.holes
+          macroHead macroKnown macroHeadNotHole matchFuel root.origin afterScrutinee final
+          (firstArgs :: secondArgs :: tailArgs) copiedCases casesAccepted⟩
+
+/-- Typed dispatch generated for any number (at least two) of default
+literal-macro-call cases in the supported atom-list family. -/
+noncomputable def CTypedStep.withAutoMatchTemplateOfDerivedProfiles_dispatch_atomListScrutinee_defaultLiteralMacroAtomArgsRows
+    (ruleSet : List (Nat × Tree))
+    (source target : NLisp.ScopedSyntax.Scope)
+    (environment : TypedHoleEnvironment (NLisp.ScopedSyntax.types target))
+    (arguments : List MacroTy) (result : MacroTy)
+    (fuel fresh : Nat) (input output : Tree) (final : Nat)
+    (root : NLisp.MacroReferenceModel.RootExpansionEvidence
+      ruleSet fuel fresh input output final)
+    (matchHead macroHead : Atom) (scrutineeAtoms firstArgs secondArgs : List Atom)
+    (tailArgs : List (List Atom))
+    (templateShape : root.template = .list
+      (.atom matchHead :: .list (scrutineeAtoms.map Tree.atom) ::
+        (.list [.list [], .list (.atom macroHead :: firstArgs.map Tree.atom)] ::
+          .list [.list [], .list (.atom macroHead :: secondArgs.map Tree.atom)] ::
+          tailArgs.map (fun atoms =>
+            Tree.list [.list [], .list (.atom macroHead :: atoms.map Tree.atom)]))))
+    (matchForm : matchHead.name = "match")
+    (dedicatedDispatch : (macroNames ruleSet).contains matchHead.name = false ∨
+      (lookup matchHead.name root.holes).isSome = true)
+    (macroKnown : (macroNames ruleSet).contains macroHead.name = true)
+    (macroHeadNotHole : (lookup macroHead.name root.holes).isNone = true)
+    (scrutineeSafe : CMacroCopy.counterNeutralListHead (macroNames ruleSet)
+      (scrutineeAtoms.map Tree.atom) = true)
+    (typed : TypedMacroStep (NLisp.ScopedSyntax.types target) arguments result)
+    (outputExpr : MacroExpr (NLisp.ScopedSyntax.types target) result)
+    (outputRead : readTypedOutput environment output = some ⟨result, outputExpr⟩)
+    (typedOutput : typed.output.erase = outputExpr.erase)
+    (duplicatedHole : TypedHoleDuplicationCondition
+      (typedOutputCorresponds environment) root.holes root.template typed)
+    (scopeBoundary : CTypedScopeBoundary source target) :
+    CTypedProfileMatchDispatchResult ruleSet (scrutineeAtoms.map Tree.atom)
+      (.list [.list [], .list (.atom macroHead :: firstArgs.map Tree.atom)] ::
+        .list [.list [], .list (.atom macroHead :: secondArgs.map Tree.atom)] ::
+        tailArgs.map (fun atoms =>
+          Tree.list [.list [], .list (.atom macroHead :: atoms.map Tree.atom)]))
+      source target environment arguments result := by
+  obtain ⟨scrutineeAccepted, caseProfilesAccepted⟩ :=
+    RootExpansionEvidence.atomListScrutinee_defaultLiteralMacroAtomArgsRowsProfiles ruleSet
+      fuel fresh input output final root matchHead macroHead scrutineeAtoms firstArgs secondArgs
+      tailArgs templateShape matchForm dedicatedDispatch macroKnown macroHeadNotHole scrutineeSafe
+  exact CTypedStep.withAutoMatchTemplateOfDerivedProfiles_dispatch ruleSet source target
+    environment arguments result fuel fresh input output final root matchHead
+    (scrutineeAtoms.map Tree.atom)
+    (.list [.list [], .list (.atom macroHead :: firstArgs.map Tree.atom)])
+    (.list [.list [], .list (.atom macroHead :: secondArgs.map Tree.atom)] ::
+      tailArgs.map (fun atoms =>
+        Tree.list [.list [], .list (.atom macroHead :: atoms.map Tree.atom)]))
+    (by simpa using templateShape) matchForm dedicatedDispatch scrutineeAccepted
+    caseProfilesAccepted typed outputExpr outputRead typedOutput duplicatedHole scopeBoundary
 
 mutual
   def classifyRecursiveMacroCopy (macros : List String) (holes : Holes)

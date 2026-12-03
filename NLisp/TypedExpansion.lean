@@ -742,6 +742,7 @@ inductive Term where
   | some : Term → Term
   | matchOption : Term → Term → Term → Term
   | fix : Term → Term
+  deriving DecidableEq
 
 inductive HasType : List Ty → Term → Ty → Prop where
   | var : Member Γ index t → HasType Γ (.var index) t

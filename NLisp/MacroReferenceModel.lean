@@ -1125,6 +1125,31 @@ def rankTraceStatus (edges : List Edge) (ranks : List Nat) : List Nat → RankSt
         rankTraceStatus edges ranks (child :: tail)
       else .unproved
 
+/- C reports completed calls as events in completion order, so adjacent events
+   need not be parent/child calls. Check the actual call-tree edges instead. -/
+def rankEventEdgesStatus (edges : List Edge) (ranks : List Nat)
+    (eventEdges : List Edge) : RankStatus :=
+  if eventEdges.all (fun edge => decide (edge ∈ edges)) &&
+      checkRanks eventEdges ranks then .proven else .unproved
+
+theorem checkRanks_subset (edges eventEdges : List Edge) (ranks : List Nat)
+    (accepted : checkRanks edges ranks = true)
+    (subset : ∀ edge, edge ∈ eventEdges → edge ∈ edges) :
+    checkRanks eventEdges ranks = true := by
+  unfold checkRanks at accepted ⊢
+  apply List.all_eq_true.mpr
+  intro edge member
+  have allEdges := List.all_eq_true.mp accepted
+  have ranked := allEdges edge (subset edge member)
+  simpa using ranked
+
+theorem rankEventEdgesStatus_proven (edges eventEdges : List Edge)
+    (ranks : List Nat) (included : eventEdges.all
+      (fun edge => decide (edge ∈ edges)) = true)
+    (ranked : checkRanks eventEdges ranks = true) :
+    rankEventEdgesStatus edges ranks eventEdges = .proven := by
+  simp [rankEventEdgesStatus, included, ranked]
+
 def GoodRankTrace (edges : List Edge) (ranks : List Nat) : List Nat → Prop
   | [] | [_] => True
   | parent :: child :: tail =>

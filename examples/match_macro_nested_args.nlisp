@@ -1,0 +1,21 @@
+; Exercise match copying when literal macro-call arguments contain nested lists.
+(define-macro identity
+  (syntax-rules/typed
+    ((identity value)
+     ((value (Syntax Integer)))
+     (Syntax Integer)
+     value)))
+
+(define (items (List Integer)) (Cons Integer 7 (Nil Integer)))
+
+(define-macro choose-list-value
+  (syntax-rules/typed
+    ((choose-list-value)
+     ()
+     (Syntax Integer)
+     (match items
+       ((Nil) (identity (+ 0 0)))
+       ((Cons head tail) (identity (+ head 0)))))))
+
+(defun main () Integer
+  (choose-list-value))

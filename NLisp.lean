@@ -14,6 +14,11 @@ import NLisp.CertificateSize
 import NLisp.MacroTermination
 import NLisp.MacroReferenceModel
 import NLisp.MacroContractPreservation
+import NLisp.MacroLetProfileBridge
+import NLisp.MatchTypedNestedRowsProof
+import NLisp.MatchTypedNestedLetRowsProof
+import NLisp.MatchTypedLambdaRowsProof
+import NLisp.MatchTypedNestedMatchRowsProof
 import NLisp.MacroCopyFuelBound
 import NLisp.MacroStepSimulation
 import NLisp.SourceReader

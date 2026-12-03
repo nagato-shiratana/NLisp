@@ -1,0 +1,27 @@
+; Root expansion returns a typed match whose literal macro calls are read as
+; unary functions in the typed output environment before their own C steps.
+(define-macro identity-int
+  (syntax-rules/typed
+    ((identity-int value)
+     ((value (Syntax Integer)))
+     (Syntax Integer)
+     value)))
+
+(define-macro identity
+  (syntax-rules/typed
+    ((identity value)
+     ((value (Syntax Integer)))
+     (Syntax Integer)
+     value)))
+
+(define-macro choose-constant
+  (syntax-rules/typed
+    ((choose-constant)
+     ()
+     (Syntax Integer)
+     (match (Cons Integer 7 (Nil Integer))
+       ((Nil) (identity-int 0))
+       ((Cons head tail) (identity-int head))))))
+
+(defun main () Integer
+  (choose-constant))

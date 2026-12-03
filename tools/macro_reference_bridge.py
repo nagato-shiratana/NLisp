@@ -415,7 +415,8 @@ def first_macro_call(value, names):
 
 
 def run_lean(lake, source, fuel, input_term, rules_term, expected,
-             graph_fuel, edges_term, ranks_term, trace_term):
+             graph_fuel, edges_term, ranks_term, trace_term, event_edges_term,
+             initial_fresh=0):
     program = f'''import NLisp.MacroReferenceModel
  open NLisp.CMacroCopy NLisp.CExpansion NLisp.MacroTermination NLisp.MacroReferenceModel
 private def rules : List (Nat × Tree) := {rules_term}
@@ -423,8 +424,9 @@ private def input : Tree := {input_term}
 private def edges : List Edge := {edges_term}
 private def ranks : List Nat := {ranks_term}
 private def trace : List Nat := {trace_term}
-#eval "MRM:" ++ resultKey (run rules {fuel} 0 input) ++
-  "|rank=" ++ rankStatusName (rankTraceStatus edges ranks trace) ++
+private def eventEdges : List Edge := {event_edges_term}
+#eval "MRM:" ++ resultKey (run rules {fuel} {initial_fresh} input) ++
+  "|rank=" ++ rankStatusName (rankEventEdgesStatus edges ranks eventEdges) ++
   "|graph=" ++ (if graph {graph_fuel} rules == some edges then "proven" else "mismatch") ++
   "|ranks=" ++ (if checkRanks edges ranks then "proven" else "unproved")
 '''
@@ -516,7 +518,7 @@ def main():
             graph_fuel = 4 * verify_lean.syntax_nodes(document["normalized_ast"]) + 4
             lean_fuel = args.c_max_expansions if args.c_max_expansions is not None else args.fuel
             actual, _ = run_lean(args.lake, args.source, lean_fuel, tree_term(input_node),
-                                 rules_term, "", graph_fuel, edges_term, ranks_term, "[]")
+                                 rules_term, "", graph_fuel, edges_term, ranks_term, "[]", "[]")
             lean_status = actual.split("|rank=", 1)[0]
         elif category == "failed":
             lean_status = run_external_failure(args.lake)
@@ -557,6 +559,16 @@ def main():
     trace_indices = [rule_indices[(trace["definition_index"], canonical(trace["rule"]))]
                      for trace in reversed(traces)]
     trace_term = "[" + ", ".join(str(index) for index in trace_indices) + "]"
+    rule_index_by_call = {
+        event["call_id"]: rule_indices[(event["definition_index"], canonical(event["rule"]))]
+        for event in traces
+    }
+    event_edges = [
+        (rule_index_by_call[event["call_id"]], rule_index_by_call[event["parent_call_id"]])
+        for event in traces if event["parent_call_id"] != 0
+    ]
+    event_edges_term = "[" + ", ".join(
+        f"({child}, {parent})" for child, parent in event_edges) + "]"
 
     results = []
     for trace in traces:
@@ -565,7 +577,9 @@ def main():
             expected += "-tampered"
         actual, _ = run_lean(args.lake, args.source, args.fuel,
                              tree_term(trace["input"]), rules_term, expected,
-                             graph_fuel, edges_term, ranks_term, trace_term)
+                             graph_fuel, edges_term, ranks_term, trace_term,
+                             event_edges_term,
+                             initial_fresh=trace["fresh_start"])
         result, rank_info = actual.split("|rank=", 1)
         rank_status, graph_info, ranks_info = rank_info.split("|graph=", 1)[0], "", ""
         rank_status, rest = rank_info.split("|graph=", 1)

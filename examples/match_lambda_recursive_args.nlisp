@@ -1,0 +1,21 @@
+; Lambda bodies pass a recursively nested literal macro call as an argument.
+(define-macro identity-int
+  (syntax-rules/typed
+    ((identity-int value)
+     ((value (Syntax Integer)))
+     (Syntax Integer)
+     value)))
+
+(define-macro make-function
+  (syntax-rules/typed
+    ((make-function)
+     ()
+     (Syntax (Function (Integer) Integer))
+     (match (Nil Integer)
+       ((Nil) (lambda ((n Integer)) Integer
+         (identity-int (+ n (identity-int (+ 1 2))))))
+       ((Cons head tail) (lambda ((n Integer)) Integer
+         (identity-int (+ n (identity-int (+ head 2))))))))))
+
+(defun main () Integer
+  ((make-function) 41))

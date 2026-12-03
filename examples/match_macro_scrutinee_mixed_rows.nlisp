@@ -1,0 +1,37 @@
+; Exercise mixed literal macro-call and let bodies across two match rows.
+(define-macro identity-list
+  (syntax-rules/typed
+    ((identity-list value)
+     ((value (Syntax (List Integer))))
+     (Syntax (List Integer))
+     value)))
+
+(define-macro identity-int
+  (syntax-rules/typed
+    ((identity-int value)
+     ((value (Syntax Integer)))
+     (Syntax Integer)
+     value)))
+
+(define-macro identity
+  (syntax-rules/typed
+    ((identity value)
+     ((value (Syntax Integer)))
+     (Syntax Integer)
+     value)))
+
+(define (items (List Integer)) (Cons Integer 7 (Nil Integer)))
+
+(define-macro choose-list-value
+  (syntax-rules/typed
+    ((choose-list-value)
+     ()
+     (Syntax Integer)
+     (match (identity-list items)
+       ((Nil) (identity-int (+ 0 (identity-int (+ 1 2)))))
+       ((Cons head tail)
+        (let (((value Integer) (identity head)))
+          (identity value)))))))
+
+(defun main () Integer
+  (choose-list-value))

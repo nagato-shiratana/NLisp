@@ -1,0 +1,22 @@
+; The first root match row contains a recursively copied nested match.
+(define-macro identity-int
+  (syntax-rules/typed
+    ((identity-int value)
+     ((value (Syntax Integer)))
+     (Syntax Integer)
+     value)))
+
+(define-macro choose-nested
+  (syntax-rules/typed
+    ((choose-nested)
+     ()
+     (Syntax Integer)
+     (match (Cons Integer 7 (Nil Integer))
+       ((Nil)
+        (match (Nil Integer)
+          ((Nil) (identity-int 0))
+          ((Cons inner-head inner-tail) (identity-int inner-head))))
+       ((Cons head tail) (identity-int head))))))
+
+(defun main () Integer
+  (choose-nested))

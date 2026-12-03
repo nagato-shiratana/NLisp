@@ -1,0 +1,21 @@
+; Exercise match case copying with nested literal macro calls in both branches.
+(define-macro identity
+  (syntax-rules/typed
+    ((identity value)
+     ((value (Syntax Integer)))
+     (Syntax Integer)
+     value)))
+
+(define (items (List Integer)) (Cons Integer 7 (Nil Integer)))
+
+(define-macro choose-list-value
+  (syntax-rules/typed
+    ((choose-list-value)
+     ()
+     (Syntax Integer)
+     (match items
+       ((Nil) (identity 0))
+       ((Cons head tail) (identity head))))))
+
+(defun main () Integer
+  (choose-list-value))

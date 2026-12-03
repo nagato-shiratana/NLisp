@@ -1,0 +1,21 @@
+; Exercise match copying with multiple literal macro-call arguments that are nested lists.
+(define-macro add-syntax
+  (syntax-rules/typed
+    ((add-syntax left right)
+     ((left (Syntax Integer)) (right (Syntax Integer)))
+     (Syntax Integer)
+     (+ left right))))
+
+(define (items (List Integer)) (Cons Integer 7 (Nil Integer)))
+
+(define-macro choose-list-sum
+  (syntax-rules/typed
+    ((choose-list-sum)
+     ()
+     (Syntax Integer)
+     (match items
+       ((Nil) (add-syntax (+ 0 0) (+ 0 0)))
+       ((Cons head tail) (add-syntax (+ head 0) (+ 0 0)))))))
+
+(defun main () Integer
+  (choose-list-sum))
