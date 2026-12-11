@@ -287,6 +287,26 @@ theorem binder_success_counter (holes : Holes) (renames : Renames) (fresh : Nat)
         rcases accepted with ⟨rfl, _, rfl⟩
         exact ⟨_, rfl, rfl, rfl⟩
 
+/-- A successful atom binder records its source spelling in the returned
+rename environment, pointing to exactly the generated atom it emitted. -/
+theorem binder_atom_success_records_lookup (holes : Holes) (renames : Renames)
+    (fresh : Nat) (source : Atom) (copied : Tree) (finalNames : Renames) (final : Nat)
+    (accepted : binder holes renames fresh (.atom source) =
+      some (copied, finalNames, final)) :
+    ∃ generated, copied = .atom generated ∧
+      finalNames = (source.name, generated) :: renames ∧ final = fresh + 1 := by
+  unfold binder at accepted
+  by_cases invalid : (!Lexical.identifier source.name ||
+      (lookup source.name holes).isSome)
+  · simp [invalid] at accepted
+  · simp only [invalid, ↓reduceIte, Option.some.injEq, Prod.mk.injEq] at accepted
+    rcases accepted with ⟨copiedEq, namesEq, finalEq⟩
+    subst copied
+    subst final
+    refine ⟨⟨"#%nlisp" ++ toString (fresh + 1), source.origin,
+      3 * (fresh + 1) + 2⟩, rfl, ?_, rfl⟩
+    exact namesEq.symm
+
 /- C stores generated identities in size_t using 3*counter+2. The C helper
 rejects a step when the next counter would make that identity unrepresentable. -/
 def nextFreshScope (sizeMax fresh : Nat) : Option Nat :=

@@ -71,6 +71,11 @@ class Syntax(unittest.TestCase):
     def test_duplicate_arity_and_declaration(self):
         self.expect_rejected('''
 (define-macro m (syntax-rules/typed
+ ((m x x) ((x (Syntax Integer)) (x (Syntax Integer))) (Syntax Integer) x)))
+(defun main () Integer 0)
+''', 4, 'duplicate macro parameter')
+        self.expect_rejected('''
+(define-macro m (syntax-rules/typed
  ((m x) ((x (Syntax Integer))) (Syntax Integer) x)
  ((m y) ((y (Syntax Integer))) (Syntax Integer) y)))
 (defun main () Integer 0)

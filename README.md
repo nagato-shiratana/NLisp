@@ -152,6 +152,18 @@ build/nlisp check input.nlisp --max-expansions 1000 --max-generated-nodes 100000
 
 証明書変換には `--max-certificate-bytes` と `--max-conversion-steps` も指定できる。証明書はLean検査に成功してから公開する。Lean自身の既知の資源上限に達した場合もUnknownとなる。
 
+展開証拠の形式は `--expansion-format tree|shared` で選べる。既定値は `tree` で、従来の動作と `--mode` の選択は変わらない。`shared` は有限展開履歴を後方参照DAGにして直接検査する。停止性モードは構造上の展開証拠を持たないため `shared` と併用できない。
+
+```sh
+python3 tools/verify_lean.py examples/recursive_expansion.nlisp \
+  --mode core --expansion-format shared --nlisp build/nlisp \
+  --output build/SharedMacroCertificate.lean
+python3 tools/verify_lean.py --verify-certificate build/SharedMacroCertificate.lean \
+  --independent --nlisp build/nlisp
+```
+
+旧 `--shared-expansion-certificate` フラグも互換用に受け付ける。DAGの共有方式は現在の構造的な導出参照に固定されており、利用者が選ぶ戦略や統一された統計出力はまだない。共有化は展開結果そのものを小さくする保証ではなく、一般的な束縛インタフェース共有の形式でもない。
+
 
 ## 単一ファイルの過程付き証明書
 

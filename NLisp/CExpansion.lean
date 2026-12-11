@@ -363,6 +363,32 @@ def treeAtPath : Tree → List Nat → Option Tree
       let child ← items.get? index
       treeAtPath child path
 
+/-- Selecting a path in two stages agrees with selecting the concatenated
+path. This is the path-composition law used when typed AST child addresses
+are translated to child addresses in the original C tree. -/
+theorem treeAtPath_append (root : Tree) (initialPath suffix : List Nat) :
+    treeAtPath root (initialPath ++ suffix) =
+      (treeAtPath root initialPath).bind (fun subtree => treeAtPath subtree suffix) := by
+  induction initialPath generalizing root with
+  | nil => simp [treeAtPath]
+  | cons index rest ih =>
+      cases root with
+      | atom atom => simp [treeAtPath]
+      | list items =>
+          simp only [List.cons_append, treeAtPath]
+          cases selected : items.get? index with
+          | none => simp [selected, treeAtPath]
+          | some child => simp [selected, ih child]
+
+/-- If a parent path selects a child subtree, appending a relative path to
+that parent path is equivalent to selecting the relative path in the child. -/
+theorem treeAtPath_append_eq_of_selected (root subtree : Tree)
+    (initialPath suffix : List Nat)
+    (selected : treeAtPath root initialPath = some subtree) :
+    treeAtPath root (initialPath ++ suffix) = treeAtPath subtree suffix := by
+  rw [treeAtPath_append, selected]
+  rfl
+
 def setTreeAtPath : Tree → List Nat → Tree → Tree
   | tree, [], replacement => replacement
   | .atom atom, _ :: _, _ => .atom atom

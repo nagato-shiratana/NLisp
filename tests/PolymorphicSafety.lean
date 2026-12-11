@@ -12,6 +12,30 @@ private def assignment : Nat → Surface.Ty := fun _ => .unit
 private theorem programTyped : PolyIR.ProgramTyped signatures definitions :=
   Surface.elaborateProgram_programTyped (fuel := 50) (by decide)
 
+example {elaborated :
+    (index : Fin signatures.length) →
+      PolyIR.Definition signatures signatures[index]}
+    (success : Surface.elaborateDefinitions 50 signatures signatures bodies =
+      some elaborated) :
+    (elaborated ⟨0, by simp [signatures]⟩).body.expression = .var 0 := by
+  obtain ⟨body, bodyFound, bodyPreserved⟩ :=
+    Surface.elaborateDefinitions_body_at elaborated success ⟨0, by simp [signatures]⟩
+  simp [bodies] at bodyFound
+  cases bodyFound
+  exact bodyPreserved
+
+#print axioms Surface.elaborateDefinitions_body_at
+
+example {program : PolyIR.Program}
+    (success : Surface.elaborateProgram 50 signatures bodies = some program)
+    (index : Fin program.signatures.length) :
+    ∃ body, bodies.get? index.val = some body ∧
+      (program.definitions index).body.expression = body :=
+  Surface.elaborateProgram_body_at success index
+
+#print axioms Surface.elaborateProgram_body_at
+#print axioms Surface.elaborateProgram_signatures
+
 private theorem expressionTyped : Surface.HasType signatures 0 [] expression .integer :=
   Surface.elaborate_typed (fuel := 50) (by decide)
 

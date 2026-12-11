@@ -238,9 +238,60 @@ def elaborateDefinitions (fuel : Nat) (globals : List Signature) : (signatures :
       | succ index => exact tail ⟨index, by simp only [List.length_cons] at bound; omega⟩)
   | _, _ => none
 
+/-- Pointwise success evidence for aligned function signatures and bodies. -/
+def DefinitionsChecked (fuel : Nat) (globals : List Signature) :
+    List Signature → List Expr → Prop
+  | [], [] => True
+  | signature :: signatures, body :: bodies =>
+      (elaborateDefinition fuel globals signature body).isSome = true ∧
+        DefinitionsChecked fuel globals signatures bodies
+  | _, _ => False
+
+/-- Assemble independently checked definitions without reevaluating the
+entire program checker as one large decision procedure. -/
+theorem elaborateDefinitions_isSome_of_checked
+    (fuel : Nat) (globals : List Signature) (signatures : List Signature)
+    (bodies : List Expr)
+    (checked : DefinitionsChecked fuel globals signatures bodies) :
+    (elaborateDefinitions fuel globals signatures bodies).isSome = true := by
+  induction signatures generalizing bodies with
+  | nil =>
+      cases bodies with
+      | nil => simp [elaborateDefinitions]
+      | cons body bodies => simp [DefinitionsChecked] at checked
+  | cons signature signatures ih =>
+      cases bodies with
+      | nil => simp [DefinitionsChecked] at checked
+      | cons body bodies =>
+          have headChecked := checked.1
+          have tailChecked := ih bodies checked.2
+          cases headResult : elaborateDefinition fuel globals signature body with
+          | none => simp [headResult] at headChecked
+          | some head =>
+              cases tailResult : elaborateDefinitions fuel globals signatures bodies with
+              | none =>
+                  have impossible : False := by simp [tailResult] at tailChecked
+                  exact impossible.elim
+              | some tail => simp [elaborateDefinitions, headResult, tailResult]
+
 def elaborateProgram (fuel : Nat) (signatures : List Signature) (bodies : List Expr) :
     Option PolyIR.Program := do
   let definitions ← elaborateDefinitions fuel signatures signatures bodies
   pure ⟨signatures, definitions⟩
+
+/-- Pointwise body evidence is sufficient for successful whole-program
+elaboration. -/
+theorem elaborateProgram_isSome_of_checked
+    (fuel : Nat) (signatures : List Signature) (bodies : List Expr)
+    (checked : DefinitionsChecked fuel signatures signatures bodies) :
+    (elaborateProgram fuel signatures bodies).isSome = true := by
+  unfold elaborateProgram
+  cases result : elaborateDefinitions fuel signatures signatures bodies with
+  | none =>
+      have resultSome := elaborateDefinitions_isSome_of_checked fuel signatures
+        signatures bodies checked
+      have impossible : False := by simp [result] at resultSome
+      exact impossible.elim
+  | some definitions => simp [result]
 
 end NLisp.Surface

@@ -472,6 +472,81 @@ theorem elaborateDefinitions_typed
           · simpa [elaborateDefinition_expression head] using checked.body.typing
           · exact ih (by simp [tail])
 
+/-- Successful recursive elaboration preserves the source expression at every
+function-table index. This projection avoids normalizing the complete
+dependent elaborator result when a consumer needs only an individual body. -/
+theorem elaborateDefinitions_body_at
+    {fuel : Nat} {globals : List Signature} {signatures : List Signature}
+    {bodies : List Expr}
+    (definitions : (index : Fin signatures.length) →
+      PolyIR.Definition globals signatures[index])
+    (success : elaborateDefinitions fuel globals signatures bodies = some definitions) :
+    ∀ index : Fin signatures.length,
+      ∃ body, bodies.get? index.val = some body ∧
+        (definitions index).body.expression = body := by
+  induction signatures generalizing bodies with
+  | nil =>
+      intro index
+      exact Fin.elim0 index
+  | cons signature signatures ih =>
+      cases bodies with
+      | nil => simp [elaborateDefinitions] at success
+      | cons body bodies =>
+          unfold elaborateDefinitions at success
+          cases headResult : elaborateDefinition fuel globals signature body with
+          | none => simp [headResult, bind, Option.bind] at success
+          | some head =>
+              cases tailResult : elaborateDefinitions fuel globals signatures bodies with
+              | none => simp [headResult, tailResult, bind, Option.bind] at success
+              | some tail =>
+                  simp only [headResult, tailResult, bind, Option.bind, pure] at success
+                  have functionsEqual := Option.some.inj success
+                  subst definitions
+                  intro index
+                  refine Fin.cases ?_ ?_ index
+                  · refine ⟨body, rfl, ?_⟩
+                    exact elaborateDefinition_expression headResult
+                  · intro index
+                    obtain ⟨tailBody, tailAt, tailExpression⟩ :=
+                      ih tail tailResult index
+                    refine ⟨tailBody, ?_, ?_⟩
+                    · simpa using tailAt
+                    · simpa using tailExpression
+
+/-- The successful program option exposes the same pointwise body-preservation
+fact without requiring callers to unfold the dependent elaborator result. -/
+theorem elaborateProgram_body_at
+    {fuel : Nat} {signatures : List Signature} {bodies : List Expr}
+    {program : PolyIR.Program}
+    (success : elaborateProgram fuel signatures bodies = some program)
+    (index : Fin program.signatures.length) :
+    ∃ body, bodies.get? index.val = some body ∧
+      (program.definitions index).body.expression = body := by
+  unfold elaborateProgram at success
+  cases result : elaborateDefinitions fuel signatures signatures bodies with
+  | none => simp [result, bind, Option.bind] at success
+  | some definitions =>
+      simp only [result, bind, Option.bind, pure] at success
+      have programEq : (⟨signatures, definitions⟩ : PolyIR.Program) = program :=
+        Option.some.inj success
+      subst program
+      exact elaborateDefinitions_body_at definitions result index
+
+/-- Successful program elaboration preserves the source signature table. -/
+theorem elaborateProgram_signatures
+    {fuel : Nat} {signatures : List Signature} {bodies : List Expr}
+    {program : PolyIR.Program}
+    (success : elaborateProgram fuel signatures bodies = some program) :
+    program.signatures = signatures := by
+  unfold elaborateProgram at success
+  cases result : elaborateDefinitions fuel signatures signatures bodies with
+  | none => simp [result, bind, Option.bind] at success
+  | some definitions =>
+      simp only [result, bind, Option.bind, pure] at success
+      have programEq : (⟨signatures, definitions⟩ : PolyIR.Program) = program :=
+        Option.some.inj success
+      exact (congrArg (fun p : PolyIR.Program => p.signatures) programEq).symm
+
 theorem elaborateProgram_typed
     (success : (elaborateProgram fuel signatures bodies).isSome = true) :
     BodiesHaveTypes signatures signatures bodies := by

@@ -319,6 +319,23 @@ theorem readTypedLet_corresponds (environment : TypedHoleEnvironment Γ)
     typedLetCorresponds environment tree expr.erase :=
   ⟨type, expr, read, rfl⟩
 
+/-- Assemble a typed option match after the scrutinee and both case bodies
+have been read in their respective environments. -/
+def assembleTypedOptionMatch
+    {Γ : List MacroTy} {elementType : MacroTy}
+    (scrutineeExpr : MacroExpr Γ (.option elementType))
+    (emptyRead : Option (Σ type, MacroExpr Γ type))
+    (fullRead : Option (Σ type, MacroExpr (elementType :: Γ) type)) :
+    Option (Σ type, MacroExpr Γ type) :=
+  match emptyRead, fullRead with
+  | some ⟨emptyType, emptyExpr⟩, some ⟨fullType, fullExpr⟩ =>
+      if equal : fullType = emptyType then
+        by
+          subst fullType
+          exact some ⟨emptyType, .matchOption scrutineeExpr emptyExpr fullExpr⟩
+      else none
+  | _, _ => none
+
 /- Unified output reader for trace composition. Ordinary expressions use the
    core reader; ordinary let forms use the binder-aware reader. A single
    correspondence relation lets successive C steps mix both forms. -/
@@ -380,17 +397,9 @@ mutual
                     let fullEnvironment : TypedHoleEnvironment (elementType :: Γ) :=
                       (valueName.name, ⟨elementType, .var .zero⟩) ::
                         liftTypedEnvironment environment
-                    match readTypedOutput environment emptyBranch,
-                        readTypedOutput fullEnvironment fullBranch with
-                    | some ⟨emptyType, emptyExpr⟩,
-                        some ⟨fullType, fullExpr⟩ =>
-                        if equal : fullType = emptyType then
-                          by
-                            subst fullType
-                            exact some ⟨emptyType,
-                              .matchOption scrutineeExpr emptyExpr fullExpr⟩
-                        else none
-                    | _, _ => none
+                    assembleTypedOptionMatch scrutineeExpr
+                      (readTypedOutput environment emptyBranch)
+                      (readTypedOutput fullEnvironment fullBranch)
                 | _ => none
               else none
           | _, _ => none
@@ -7651,7 +7660,7 @@ theorem copyBindingsWithMacros_deepProfiles_ofValueCopyProfiles
       | zero => simp [copyBindingsWithMacros, operations] at accepted
       | succ childFuel =>
           obtain ⟨copiedName, names', next, copiedValue, afterValue, copiedTail,
-            finalNames', _binderCopy, valueCopy, tailCopy, _shape⟩ :=
+            finalNames', _binderCopy, valueCopy, tailCopy, _shape, _finalNamesEq⟩ :=
             copyBindingsWithMacros_cons_parts macros childFuel origin holes outside names
               finalNames fresh final name typ value tail copiedBindings accepted
           have valueAccepted := valueProfiles childFuel origin outside names' next value copiedValue

@@ -10,6 +10,65 @@ def position (id : Nat) : List Nat → Nat
   | [] => 0
   | key :: tail => if key = id then 0 else position id tail + 1
 
+inductive DistinctIds : List Nat → Prop where
+  | nil : DistinctIds []
+  | cons {head : Nat} {tail : List Nat} : head ∉ tail → DistinctIds tail →
+      DistinctIds (head :: tail)
+
+private theorem getElem?_eq_get? {α : Type} (items : List α) (index : Nat) :
+    items[index]? = items.get? index := by
+  by_cases h : index < items.length
+  · simp only [getElem?_def, dif_pos h]
+    exact (List.get?_eq_some).2 ⟨h, rfl⟩ |>.symm
+  · simp only [getElem?_def, dif_neg h]
+    exact (List.get?_eq_none).2 (Nat.le_of_not_gt h) |>.symm
+
+private theorem getElem?_some_mem {α : Type} {items : List α} {index : Nat} {value : α}
+    (found : items[index]? = some value) : value ∈ items := by
+  rw [getElem?_eq_get?] at found
+  induction items generalizing index with
+  | nil =>
+      simp at found
+  | cons head tail ih =>
+      cases index with
+      | zero =>
+          simp at found
+          subst value
+          simp
+      | succ index =>
+          have tailFound : tail.get? index = some value := by simpa using found
+          exact List.mem_cons_of_mem head (ih tailFound)
+
+/-- With distinct lexical identities, the selected binding at a concrete
+environment index lowers back to that exact de Bruijn index. -/
+theorem position_eq_index_of_getElem? {locals : List Nat} {index identity : Nat}
+    (distinct : DistinctIds locals)
+    (found : locals[index]? = some identity) :
+    position identity locals = index := by
+  rw [getElem?_eq_get?] at found
+  induction locals generalizing index with
+  | nil => simp at found
+  | cons head tail ih =>
+      cases index with
+      | zero =>
+          simp at found
+          cases found
+          simp [position]
+      | succ index =>
+          have tailFound : tail.get? index = some identity := by simpa using found
+          have tailFoundElem : tail[index]? = some identity := by
+            rw [getElem?_eq_get?]
+            exact tailFound
+          have identityInTail : identity ∈ tail := getElem?_some_mem tailFoundElem
+          cases distinct with
+          | cons headAbsent tailDistinct =>
+              have headDifferent : head ≠ identity := by
+                intro same
+                subst identity
+                exact headAbsent identityInTail
+              have positionTail := ih tailDistinct tailFound
+              simp [position, headDifferent, positionTail]
+
 theorem position_eq_length_of_not_mem (id : Nat) (locals : List Nat)
     (absent : id ∉ locals) : position id locals = locals.length := by
   induction locals with
@@ -103,6 +162,15 @@ theorem lower_eq (locals : List Nat) (expression : Expr) :
       .matchOption (lower locals target) (lower locals empty) (lower (id :: locals) full)
     | .floatBin op left right => .floatBin op (lower locals left) (lower locals right) := by
   cases expression <;> rfl
+
+/-- A selected lexical binding lowers to the index at which the source
+checker resolved it, provided the identity context is unambiguous. -/
+theorem lower_var_eq_of_getElem? {locals : List Nat} {index identity : Nat}
+    (distinct : DistinctIds locals)
+    (found : locals[index]? = some identity) :
+    lower locals (.var identity) = .var index := by
+  rw [lower_eq]
+  simp [position_eq_index_of_getElem? distinct found]
 
 theorem lowerMany_eq (locals : List Nat) (expressions : List Expr) :
     lowerMany locals expressions = match expressions with

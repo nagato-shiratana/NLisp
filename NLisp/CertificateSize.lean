@@ -2231,7 +2231,7 @@ private theorem parameterShape_nodeCount (head : Atom) (parameters : List Tree)
   simp [treeNodeCount, treeListNodeCount] at parametersBound ⊢
   omega
 
-private theorem matchRuleParameterCount_le_treeNodeCount (rule : Tree) :
+theorem matchRuleParameterCount_le_treeNodeCount (rule : Tree) :
     matchRuleParameterCount rule ≤ treeNodeCount rule := by
   by_cases shape : ∃ (head : Atom) (parameters : List Tree)
       (macroName replacement template : Tree),

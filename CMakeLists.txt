@@ -55,6 +55,8 @@ if(BUILD_TESTING)
       ${CMAKE_CURRENT_SOURCE_DIR}/tests/global_initialization.py $<TARGET_FILE:nlisp>)
     add_test(NAME independent_certificate COMMAND ${Python3_EXECUTABLE}
       ${CMAKE_CURRENT_SOURCE_DIR}/tests/independent_certificate.py)
+    add_test(NAME benchmark_certificate_metrics COMMAND ${Python3_EXECUTABLE}
+      ${CMAKE_CURRENT_SOURCE_DIR}/tests/benchmark_certificates.py)
     find_program(NLISP_LAKE lake HINTS ${CMAKE_CURRENT_SOURCE_DIR}/.tools/lean-4.8.0/bin
       ${CMAKE_CURRENT_SOURCE_DIR}/.tools/elan-home/bin)
     if(NLISP_LAKE)
@@ -79,6 +81,7 @@ if(BUILD_TESTING)
       set_tests_properties(lean_bridge macro_termination macro_reference_bridge macro_reference_bridge_diagnostics source_reader poly_bridge PROPERTIES
         FIXTURES_REQUIRED lean_library)
       set_tests_properties(builtins_run syntax_run global_initialization independent_certificate
+        benchmark_certificate_metrics
         lean_bridge macro_termination macro_reference_bridge source_reader poly_bridge PROPERTIES
         ENVIRONMENT "PYTHONUTF8=1")
       foreach(model SurfaceIR Erasure ErasureMagnitude EvaluatorCorrectness ErasureExecution SurfaceChecker ExpansionLowering NameLowering TypeArguments PolymorphicSafety GlobalIR CheckerCompleteness MacroContractPreservation)
@@ -86,6 +89,102 @@ if(BUILD_TESTING)
         set_tests_properties(lean_${model} PROPERTIES
           WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR} FIXTURES_REQUIRED lean_library)
       endforeach()
+      add_test(NAME lean_proof_sharing_abstraction COMMAND ${NLISP_LAKE} env lean
+        tests/ProofSharing/Abstraction.lean)
+      set_tests_properties(lean_proof_sharing_abstraction PROPERTIES
+        WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR} FIXTURES_REQUIRED lean_library)
+      add_test(NAME lean_proof_sharing_interface_size COMMAND ${NLISP_LAKE} env lean
+        tests/ProofSharing/InterfaceSize.lean)
+      set_tests_properties(lean_proof_sharing_interface_size PROPERTIES
+        WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR} FIXTURES_REQUIRED lean_library)
+      add_test(NAME lean_proof_sharing_typed_reader_paths COMMAND ${NLISP_LAKE} env lean
+        tests/ProofSharing/TypedReaderPaths.lean)
+      set_tests_properties(lean_proof_sharing_typed_reader_paths PROPERTIES
+        WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR} FIXTURES_REQUIRED lean_library)
+      add_test(NAME lean_proof_sharing_necessity COMMAND ${NLISP_LAKE} env lean
+        tests/ProofSharing/Necessity.lean)
+      set_tests_properties(lean_proof_sharing_necessity PROPERTIES
+        WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR} FIXTURES_REQUIRED lean_library)
+      add_test(NAME lean_proof_sharing_derivation_template COMMAND ${NLISP_LAKE} env lean
+        tests/ProofSharing/DerivationTemplate.lean)
+      set_tests_properties(lean_proof_sharing_derivation_template PROPERTIES
+        WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR} FIXTURES_REQUIRED lean_library)
+      add_test(NAME lean_proof_sharing_rule_transport COMMAND ${NLISP_LAKE} env lean
+        tests/ProofSharing/RuleTransport.lean)
+      set_tests_properties(lean_proof_sharing_rule_transport PROPERTIES
+        WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR} FIXTURES_REQUIRED lean_library)
+      add_test(NAME lean_proof_sharing_reference_tree COMMAND ${NLISP_LAKE} env lean
+        tests/ProofSharing/ReferenceTree.lean)
+      set_tests_properties(lean_proof_sharing_reference_tree PROPERTIES
+        WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR} FIXTURES_REQUIRED lean_library)
+      add_test(NAME lean_proof_sharing_interface_extraction COMMAND ${NLISP_LAKE} env lean
+        tests/ProofSharing/InterfaceExtraction.lean)
+      set_tests_properties(lean_proof_sharing_interface_extraction PROPERTIES
+        WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR} FIXTURES_REQUIRED lean_library)
+      add_test(NAME lean_proof_sharing_shared_interface_extraction COMMAND ${NLISP_LAKE} env lean
+        tests/ProofSharing/SharedInterfaceExtraction.lean)
+      set_tests_properties(lean_proof_sharing_shared_interface_extraction PROPERTIES
+        WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR} FIXTURES_REQUIRED lean_library)
+      add_test(NAME lean_proof_sharing_process_shared_certificate COMMAND ${NLISP_LAKE} env lean
+        tests/ProofSharing/ProcessSharedDAGCertificate.lean)
+      set_tests_properties(lean_proof_sharing_process_shared_certificate PROPERTIES
+        WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR} FIXTURES_REQUIRED lean_library)
+      add_test(NAME lean_proof_sharing_template_footprint COMMAND ${NLISP_LAKE} env lean
+        tests/ProofSharing/TemplateFootprint.lean)
+      set_tests_properties(lean_proof_sharing_template_footprint PROPERTIES
+        WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR} FIXTURES_REQUIRED lean_library)
+      add_test(NAME lean_proof_sharing_compressed_certificate COMMAND ${NLISP_LAKE} env lean
+        tests/ProofSharing/CompressedCertificate.lean)
+      set_tests_properties(lean_proof_sharing_compressed_certificate PROPERTIES
+        WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR} FIXTURES_REQUIRED lean_library)
+      add_test(NAME lean_proof_sharing_shared_dag COMMAND ${NLISP_LAKE} env lean
+        tests/ProofSharing/SharedDAG.lean)
+      set_tests_properties(lean_proof_sharing_shared_dag PROPERTIES
+        WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR} FIXTURES_REQUIRED lean_library)
+      add_test(NAME lean_proof_sharing_certificate_size COMMAND ${NLISP_LAKE} env lean
+        tests/ProofSharing/CertificateSize.lean)
+      set_tests_properties(lean_proof_sharing_certificate_size PROPERTIES
+        WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR} FIXTURES_REQUIRED lean_library)
+      add_test(NAME lean_proof_sharing_shared_dag_cost COMMAND ${NLISP_LAKE} env lean
+        tests/ProofSharing/SharedDAGCost.lean)
+      set_tests_properties(lean_proof_sharing_shared_dag_cost PROPERTIES
+        WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR} FIXTURES_REQUIRED lean_library)
+      add_test(NAME lean_proof_sharing_families COMMAND ${NLISP_LAKE} env lean
+        tests/ProofSharing/SharingFamilies.lean)
+      set_tests_properties(lean_proof_sharing_families PROPERTIES
+        WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR} FIXTURES_REQUIRED lean_library)
+      add_test(NAME lean_proof_sharing_terminating_family COMMAND ${NLISP_LAKE} env lean
+        tests/ProofSharing/TerminatingFamily.lean)
+      set_tests_properties(lean_proof_sharing_terminating_family PROPERTIES
+        WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR} FIXTURES_REQUIRED lean_library)
+      add_test(NAME lean_proof_sharing_generated_binder_family COMMAND ${NLISP_LAKE} env lean
+        tests/ProofSharing/GeneratedBinderFamily.lean)
+      set_tests_properties(lean_proof_sharing_generated_binder_family PROPERTIES
+        WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR} FIXTURES_REQUIRED lean_library)
+      add_test(NAME lean_proof_sharing_parametric_generated_binder_family COMMAND ${NLISP_LAKE} env lean
+        tests/ProofSharing/ParametricGeneratedBinderFamily.lean)
+      set_tests_properties(lean_proof_sharing_parametric_generated_binder_family PROPERTIES
+        WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR} FIXTURES_REQUIRED lean_library)
+      add_test(NAME lean_proof_sharing_generated_family_code COMMAND ${NLISP_LAKE} env lean
+        tests/ProofSharing/GeneratedFamilyCode.lean)
+      set_tests_properties(lean_proof_sharing_generated_family_code PROPERTIES
+        WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR} FIXTURES_REQUIRED lean_library)
+      add_test(NAME lean_proof_sharing_generated_family_code_cost COMMAND ${NLISP_LAKE} env lean
+        tests/ProofSharing/GeneratedFamilyCodeCost.lean)
+      set_tests_properties(lean_proof_sharing_generated_family_code_cost PROPERTIES
+        WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR} FIXTURES_REQUIRED lean_library)
+      add_test(NAME lean_proof_sharing_abstract_copier_transport COMMAND ${NLISP_LAKE} env lean
+        tests/ProofSharing/AbstractCopierTransport.lean)
+      set_tests_properties(lean_proof_sharing_abstract_copier_transport PROPERTIES
+        WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR} FIXTURES_REQUIRED lean_library)
+      add_test(NAME lean_proof_sharing_generated_dag_cost COMMAND ${NLISP_LAKE} env lean
+        tests/ProofSharing/GeneratedDAGCost.lean)
+      set_tests_properties(lean_proof_sharing_generated_dag_cost PROPERTIES
+        WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR} FIXTURES_REQUIRED lean_library)
+      add_test(NAME lean_proof_sharing_negative COMMAND ${NLISP_LAKE} env lean
+        tests/ProofSharing/Negative.lean)
+      set_tests_properties(lean_proof_sharing_negative PROPERTIES
+        WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR} FIXTURES_REQUIRED lean_library)
     endif()
   endif()
   add_test(NAME factorial_check COMMAND nlisp check ${CMAKE_CURRENT_SOURCE_DIR}/examples/factorial.nlisp)

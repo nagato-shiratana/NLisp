@@ -313,15 +313,17 @@ theorem copyBindingsWithMacros_cons_parts (macros : List String) (fuel origin : 
           some (copiedValue, afterValue) ∧
         (operations macros fuel).copyBindings origin holes outside names' afterValue tail =
           some (copiedTail, finalNames', final) ∧
-        copied = .list [.list [copiedName, typ], copiedValue] :: copiedTail := by
+        copied = .list [.list [copiedName, typ], copiedValue] :: copiedTail ∧
+        finalNames' = finalNames := by
   simp [copyBindingsWithMacros, operations] at accepted
   rcases accepted with ⟨⟨copiedName, names', next⟩, binderAccepted,
     ⟨copiedValue, afterValue⟩, valueAccepted, ⟨copiedTail, finalNames', final'⟩,
     tailAccepted, copiedEq, finalEq⟩
   simp only [Prod.fst, Prod.snd] at finalEq copiedEq binderAccepted valueAccepted tailAccepted
+  have namesEq : finalNames' = finalNames := finalEq.1
   rcases finalEq with ⟨rfl, rfl⟩
   exact ⟨copiedName, names', next, copiedValue, afterValue, copiedTail, finalNames',
-    binderAccepted, valueAccepted, tailAccepted, copiedEq.symm⟩
+    binderAccepted, valueAccepted, tailAccepted, copiedEq.symm, namesEq⟩
 
 /-- Split a successful `copyCases` scan at a default case with an empty
 pattern. Its body uses the current rename environment directly. -/
@@ -1479,7 +1481,7 @@ theorem copyBindingsWithMacros_preserves_BindingRows (macros : List String)
       | zero => simp [copyBindingsWithMacros, operations] at accepted
       | succ fuel =>
           obtain ⟨copiedName, names', next, copiedValue, afterValue, copiedTail,
-            finalNames', binderAccepted, valueAccepted, tailAccepted, outputShape⟩ :=
+            finalNames', binderAccepted, valueAccepted, tailAccepted, outputShape, _finalNamesEq⟩ :=
             copyBindingsWithMacros_cons_parts macros fuel origin holes outside names
               finalNames fresh final name typ value tail copied accepted
           have copiedTailRows : BindingRows copiedTail :=
@@ -1509,7 +1511,7 @@ theorem copyBindingsWithMacros_extract_initializer (macros : List String)
           (.list [.list [name, typ], value] :: suffix) = some (copied, finalNames, final) := by
         simpa using accepted
       obtain ⟨copiedName, namesAfter, next, copiedValue, afterValue, _copiedSuffix,
-        _tailNames, binderAccepted, valueAccepted, _tailAccepted, _shape⟩ :=
+        _tailNames, binderAccepted, valueAccepted, _tailAccepted, _shape, _finalNamesEq⟩ :=
         copyBindingsWithMacros_cons_parts macros fuel origin holes outside names finalNames fresh
           final name typ value suffix copied accepted'
       exact ⟨names, fresh, copiedName, namesAfter, next, copiedValue, afterValue,
@@ -1523,7 +1525,7 @@ theorem copyBindingsWithMacros_extract_initializer (macros : List String)
         simpa [List.length, Nat.add_assoc] using accepted
       obtain ⟨_copiedPreviousName, namesAfterPrevious, _nextAfterPrevious,
         _copiedPreviousValue, afterPreviousValue, copiedRest, restNames,
-        _previousBinder, _previousValue, restAccepted, _outerShape⟩ :=
+        _previousBinder, _previousValue, restAccepted, _outerShape, _finalNamesEq⟩ :=
         copyBindingsWithMacros_cons_parts macros (fuel + tail.length + 1) origin holes outside
           names finalNames fresh final previousName previousType previousValue
           (tail ++ .list [.list [name, typ], value] :: suffix) copied accepted'
@@ -2912,7 +2914,8 @@ theorem let_first_initializer_call_to_next_macro_step (rules : List (Nat × Tree
         some (copiedBindings', namesAfterBindings, afterBindings) := by
     simpa [copyBindingsWithMacros] using bindingsCopied
   obtain ⟨_copiedName, _namesAfterBinder, next, copiedInitializer, afterInitializer,
-    _tail, _finalNames, _binderCopied, initializerCopied, _tailCopied, _shape⟩ :=
+    _tail, _finalNames, _binderCopied, initializerCopied, _tailCopied, _shape,
+    _finalNamesEq⟩ :=
     copyBindingsWithMacros_cons_parts macros (bodyFuel + cost + 1) origin copyHoles renames
       renames namesAfterBindings fresh afterBindings (.atom bindingName) bindingType
       (.list initializerItems) [] copiedBindings'

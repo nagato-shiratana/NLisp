@@ -28,6 +28,28 @@ def integerLiteral (characters : List Char) : Bool :=
   | first :: tail => ('1' ≤ first && first ≤ '9') && tail.all asciiDigit
   | [] => false
 
+/-- Integer spellings cannot coincide with the three atom keywords that the
+operational decoder checks before numeric literals. -/
+theorem integerLiteral_not_keywords (text : String)
+    (integer : integerLiteral text.toList = true) :
+    text ≠ "true" ∧ text ≠ "false" ∧ text ≠ "unit" := by
+  refine ⟨?_, ?_, ?_⟩
+  · intro equal
+    subst text
+    have impossible : integerLiteral "true".toList = false := by decide
+    rw [impossible] at integer
+    cases integer
+  · intro equal
+    subst text
+    have impossible : integerLiteral "false".toList = false := by decide
+    rw [impossible] at integer
+    cases integer
+  · intro equal
+    subst text
+    have impossible : integerLiteral "unit".toList = false := by decide
+    rw [impossible] at integer
+    cases integer
+
 def exponentLiteral (characters : List Char) : Bool :=
   match characters with
   | [] => true
@@ -49,6 +71,76 @@ def floatLiteral (characters : List Char) : Bool :=
           | [] => false
       | _ => false
   | [] => false
+
+/-- Decimal float syntax cannot coincide with the atom keywords that precede
+numeric literals in the operational decoder. -/
+theorem floatLiteral_not_keywords (text : String)
+    (float : floatLiteral text.toList = true) :
+    text ≠ "true" ∧ text ≠ "false" ∧ text ≠ "unit" := by
+  refine ⟨?_, ?_, ?_⟩
+  · intro equal
+    subst text
+    have impossible : floatLiteral "true".toList = false := by decide
+    rw [impossible] at float
+    cases float
+  · intro equal
+    subst text
+    have impossible : floatLiteral "false".toList = false := by decide
+    rw [impossible] at float
+    cases float
+  · intro equal
+    subst text
+    have impossible : floatLiteral "unit".toList = false := by decide
+    rw [impossible] at float
+    cases float
+
+private theorem dropWhile_asciiDigit_eq_nil {characters : List Char}
+    (allDigits : ∀ c ∈ characters, asciiDigit c = true) :
+    characters.dropWhile asciiDigit = [] := by
+  induction characters with
+  | nil => rfl
+  | cons head tail ih =>
+      have headDigit := allDigits head (by simp)
+      have tailDigits : ∀ c ∈ tail, asciiDigit c = true := by
+        intro c member
+        exact allDigits c (by simp [member])
+      simp [List.dropWhile, headDigit, ih tailDigits]
+
+/-- Integer syntax consumes all unsigned characters as decimal digits, so it
+cannot also satisfy the decimal-point requirement of float syntax. -/
+theorem integerLiteral_not_floatLiteral (characters : List Char)
+    (integer : integerLiteral characters = true) :
+    floatLiteral characters = false := by
+  unfold integerLiteral at integer
+  unfold floatLiteral
+  generalize unsignedCharacters characters = unsigned at integer ⊢
+  cases unsigned with
+  | nil => simp at integer
+  | cons first tail =>
+      cases tail with
+      | nil =>
+          simp only [List.dropWhile]
+          simp_all [integerLiteral, asciiDigit, unsignedCharacters]
+      | cons second rest =>
+          simp [integerLiteral, Bool.and_eq_true, List.all_cons] at integer
+          have firstLower : '0' ≤ first := by
+            change ('0'.val).val ≤ first.val.val
+            apply Nat.le_trans (m := ('1'.val).val)
+              (by decide : ('0'.val).val ≤ ('1'.val).val)
+            have firstLower := integer.1.1
+            change ('1'.val).val ≤ first.val.val at firstLower
+            exact firstLower
+          have firstDigit : asciiDigit first = true := by
+            simp [asciiDigit]
+            exact ⟨firstLower, integer.1.2⟩
+          have secondDigit : asciiDigit second = true := integer.2.1
+          have restDigits : ∀ c ∈ rest, asciiDigit c = true := by
+            intro c member
+            exact integer.2.2 c member
+          have dropped : (first :: second :: rest).dropWhile asciiDigit = [] := by
+            simp only [List.dropWhile, firstDigit, secondDigit]
+            exact dropWhile_asciiDigit_eq_nil restDigits
+          simp [dropped, firstDigit]
 
 private def cFloatSignDigits : List Char → List Char
   | '+' :: tail | '-' :: tail => tail
@@ -240,6 +332,8 @@ def readStringLiteral (text : String) : Option String := do
   let decoded ← decodeStringBody text.toList.length body
   pure (String.mk decoded)
 
+
+
 /-- The Lean string reader implements C's complete literal escape table:
 newline, carriage return, tab, quote, backslash, and braced Unicode scalar.
 Unknown escapes, malformed Unicode escapes, and an unescaped quote in the
@@ -268,6 +362,8 @@ def readCharacterLiteral (text : String) : Option Char := do
       if tail.isEmpty then pure scalar else none
   | [scalar] => pure scalar
   | _ => none
+
+
 
 /-- Lean's reader accepts the ordinary source spelling for every Unicode
 scalar as exactly that character. The C byte-decoder half is

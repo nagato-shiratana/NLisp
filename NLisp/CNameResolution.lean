@@ -14,6 +14,32 @@ def findName : List Entry → String → Option Entry
   | [], _ => none
   | entry :: tail, name => if name = entry.name then some entry else findName tail name
 
+theorem findName_entry_name (environment : List Entry) (name : String) (entry : Entry)
+    (found : findName environment name = some entry) : entry.name = name := by
+  induction environment with
+  | nil => simp [findName] at found
+  | cons head tail ih =>
+      by_cases same : name = head.name
+      · simp [findName, same] at found
+        subst entry
+        exact same.symm
+      · have tailFound : findName tail name = some entry := by
+          simpa [findName, same] using found
+        exact ih tailFound
+
+theorem findName_entry_mem (environment : List Entry) (name : String) (entry : Entry)
+    (found : findName environment name = some entry) : entry ∈ environment := by
+  induction environment with
+  | nil => simp [findName] at found
+  | cons head tail ih =>
+      by_cases same : name = head.name
+      · simp [findName, same] at found
+        subst entry
+        simp
+      · have tailFound : findName tail name = some entry := by
+          simpa [findName, same] using found
+        exact List.mem_cons_of_mem _ (ih tailFound)
+
 /- Source index returned by the same left-to-right scan as C `rfind`. -/
 def findNameIndex : List Entry → String → Option Nat
   | [], _ => none

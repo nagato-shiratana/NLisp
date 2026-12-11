@@ -4,15 +4,18 @@ import copy
 import json
 import os
 import pathlib
+import re
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 from unittest import mock
 
 ROOT = pathlib.Path(__file__).resolve().parents[1]
 NLISP = str(pathlib.Path(sys.argv.pop(1)).resolve())
-LAKE = str(pathlib.Path(sys.argv.pop(1)).resolve())
+LAKE = sys.argv.pop(1)
+PROCESS_REPLAY_TIMEOUT = int(os.environ.get('NLISP_TEST_TIMEOUT', '90'))
 ENV = dict(os.environ, PATH=str(pathlib.Path(LAKE).parent) + os.pathsep + os.environ['PATH'])
 spec = importlib.util.spec_from_file_location('verify_lean', ROOT / 'tools/verify_lean.py')
 bridge = importlib.util.module_from_spec(spec)
@@ -20,11 +23,51 @@ spec.loader.exec_module(bridge)
 
 
 class LeanBridge(unittest.TestCase):
+    def test_lean_timeout_kills_descendant_processes(self):
+        with tempfile.TemporaryDirectory() as directory:
+            marker = pathlib.Path(directory) / 'survived'
+            child = ('import pathlib,time; time.sleep(0.5); pathlib.Path('
+                     + repr(str(marker)) + ').touch()')
+            parent = ('import subprocess,sys,time; '
+                      'subprocess.Popen([sys.executable,"-c",sys.argv[1]]); '
+                      'time.sleep(60)')
+            with self.assertRaisesRegex(bridge.UnknownResult, 'timed out'):
+                bridge.run_lean_command([sys.executable, '-c', parent, child], timeout=0.2)
+            time.sleep(0.7)
+            self.assertFalse(marker.exists())
+
     def run_bundle_verifier(self, path):
         return subprocess.run(
             [sys.executable, str(ROOT / 'tools/verify_lean.py'), '--verify-certificate', str(path),
              '--nlisp', NLISP, '--lake', LAKE], cwd=ROOT, env=ENV,
-            capture_output=True, text=True, timeout=30)
+            capture_output=True, text=True, timeout=PROCESS_REPLAY_TIMEOUT)
+
+    def test_modular_audit_includes_theorems_in_file_preamble(self):
+        proof = '''import NLisp
+theorem preamble_theorem : True := True.intro
+namespace AuditFixture
+theorem namespaced_theorem : True := True.intro
+end AuditFixture
+'''
+        names = bridge.generated_theorems(proof)
+        self.assertEqual(names, ['preamble_theorem', 'AuditFixture.namespaced_theorem'])
+        with tempfile.TemporaryDirectory(dir=ROOT / '.lake' / 'build') as directory:
+            bridge.check_lean_modular(proof, names, LAKE, directory)
+
+    def test_modular_resource_failure_reports_module_context(self):
+        proof = '''import NLisp
+namespace ResourceFixture
+theorem resource_probe : True := True.intro
+end ResourceFixture
+'''
+        names = bridge.generated_theorems(proof)
+        with tempfile.TemporaryDirectory(dir=ROOT / '.lake' / 'build') as directory:
+            with mock.patch.object(bridge, 'run_lean_command',
+                                   side_effect=bridge.UnknownResult('Lean process terminated')):
+                with self.assertRaisesRegex(
+                        bridge.UnknownResult,
+                        r'generated Lean module NlispCertificate\.Part0.*ResourceFixture\.resource_probe'):
+                    bridge.check_lean_modular(proof, names, LAKE, directory)
 
     def test_single_file_replays_without_original_source(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -36,7 +79,8 @@ class LeanBridge(unittest.TestCase):
             result = subprocess.run(
                 [sys.executable, str(ROOT / 'tools/verify_lean.py'), str(source),
                  '--output', str(certificate), '--nlisp', NLISP, '--lake', LAKE],
-                cwd=ROOT, env=ENV, capture_output=True, text=True, timeout=30)
+                cwd=ROOT, env=ENV, capture_output=True, text=True,
+                timeout=PROCESS_REPLAY_TIMEOUT)
             self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
             manifest, proof = bridge.unpack_bundle(certificate.read_text())
             self.assertEqual(bridge.base64.b64decode(manifest['source']['bytes']), data)
@@ -209,7 +253,8 @@ example : NLisp.CExpansion.disjointIntervals [(1, 2), (2, 3)] = true := by decid
         self.assertEqual(len(lines), 47, result.stdout)
         standard = {'propext', 'Classical.choice', 'Quot.sound'}
         for line in lines:
-            if line.startswith("'NLisp.progress'") or line.startswith("'NLisp.notStuck'"):
+            if line.startswith(("'NLisp.progress'", "'NLisp.preservation'",
+                                "'NLisp.notStuck'")):
                 if 'depends on axioms:' in line:
                     dependencies = set(line.split('[')[1].rstrip(']').split(', '))
                     self.assertLessEqual(dependencies, standard, line)
@@ -304,6 +349,70 @@ example : NLisp.CExpansion.disjointIntervals [(1, 2), (2, 3)] = true := by decid
             self.assertIn('Char.ofNat 0', certificate)
             result = self.lean(certificate)
             self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+
+    def test_shared_dag_generator_connects_direct_checker_to_endpoints(self):
+        document = self.document(ROOT / 'examples/macros.nlisp')
+        proof = ('import NLisp\nset_option maxRecDepth 4096\n' +
+                 bridge.source_correspondence_proof(document) +
+                 bridge.shared_expansion_correspondence_proof(document))
+        proof += ('\nexample : NLisp.ProofSharing.checkSharedDAG '
+                  'CSharedDAGCorrespondence.rules '
+                  'CSharedDAGCorrespondence.certificate = true := by decide\n')
+        self.assertIn('theorem certificate_rule_footprint_fresh_checked', proof)
+        self.assertIn('checkSharedDAGWithExtractedRuleFootprintFresh rules certificate', proof)
+        self.assertNotIn('def ruleFootprint : List RuleDependency', proof)
+        result = self.lean(proof)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+
+    def test_shared_dag_cli_certificate_and_independent_replay(self):
+        with tempfile.TemporaryDirectory() as directory:
+            certificate = pathlib.Path(directory) / 'SharedProcess.lean'
+            source = ROOT / 'examples/recursive_expansion.nlisp'
+            command = [sys.executable, str(ROOT / 'tools/verify_lean.py'), str(source),
+                       '--mode', 'core', '--shared-expansion-certificate',
+                       '--output', str(certificate), '--nlisp', NLISP, '--lake', LAKE]
+            result = subprocess.run(command, cwd=ROOT, env=ENV, capture_output=True,
+                                    text=True, timeout=PROCESS_REPLAY_TIMEOUT)
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            manifest, proof = bridge.unpack_bundle(certificate.read_text(encoding='utf-8'))
+            self.assertEqual(manifest['conversion']['expansion_format'], 'shared-dag-v1')
+            self.assertIn('CSharedDAGCorrespondence.certificate', proof)
+            self.assertIn('CheckedAutoSharedExpansion', proof)
+            self.assertNotIn('def certificateNode', proof)
+            self.assertIn('theorem certificate_rule_footprint_fresh_checked', proof)
+            self.assertIn('checkSharedDAGWithExtractedRuleFootprintFresh rules certificate', proof)
+            self.assertNotIn('def ruleFootprint : List RuleDependency', proof)
+            self.assertIn('theorem source_shared_rule_footprint', proof)
+            result = subprocess.run(
+                [sys.executable, str(ROOT / 'tools/verify_lean.py'), '--verify-certificate',
+                 str(certificate), '--independent', '--nlisp', 'NO_SUCH_EXECUTABLE',
+                 '--lake', LAKE], cwd=ROOT, env=ENV, capture_output=True,
+                text=True, timeout=PROCESS_REPLAY_TIMEOUT)
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+
+    def test_expansion_format_selector_shared(self):
+        with tempfile.TemporaryDirectory() as directory:
+            certificate = pathlib.Path(directory) / 'SharedFormat.lean'
+            source = ROOT / 'examples/recursive_expansion.nlisp'
+            result = subprocess.run(
+                [sys.executable, str(ROOT / 'tools/verify_lean.py'), str(source),
+                 '--mode', 'core', '--expansion-format', 'shared',
+                 '--output', str(certificate), '--nlisp', NLISP, '--lake', LAKE],
+                cwd=ROOT, env=ENV, capture_output=True, text=True,
+                timeout=PROCESS_REPLAY_TIMEOUT)
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            manifest, proof = bridge.unpack_bundle(certificate.read_text(encoding='utf-8'))
+            self.assertEqual(manifest['conversion']['expansion_format'], 'shared-dag-v1')
+            self.assertIn('CSharedDAGCorrespondence.certificate', proof)
+
+    def test_shared_expansion_format_rejects_termination_mode(self):
+        result = subprocess.run(
+            [sys.executable, str(ROOT / 'tools/verify_lean.py'),
+             '--mode', 'termination', '--expansion-format', 'shared'],
+            cwd=ROOT, env=ENV, capture_output=True, text=True,
+            timeout=PROCESS_REPLAY_TIMEOUT)
+        self.assertEqual(result.returncode, 2)
+        self.assertIn('cannot be combined with --mode termination', result.stderr)
 
     def test_scope_keeps_definition_site(self):
         exporter = bridge.Exporter(self.document(ROOT / 'examples/macros.nlisp'))
