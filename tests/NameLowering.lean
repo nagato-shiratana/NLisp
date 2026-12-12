@@ -4,6 +4,20 @@ import NLisp.EvaluatorCompleteness
 
 open NLisp
 
+example : Named.decodeExprChecked 1 [] (.atom ⟨"true", none, 0⟩ 0) = some (.bool true) := by
+  apply Named.decodeExprChecked_of_decodeExpr_aligned
+  · rfl
+  · rfl
+
+#print axioms NLisp.Named.decodeExprChecked_of_decodeExpr_aligned
+
+example : Named.decodeExprChecked_int_shape
+    (fuel := 0) (headers := []) (variables := []) (locals := [])
+    (atom := ⟨"12", none, 0⟩) (selected := 0) (value := 12) (named := .int 12)
+    (checked := by decide) (notString := by decide) (notCharacter := by decide)
+    (decoded := by rfl) = rfl := by
+  rfl
+
 example : Named.lower [7] (.var 7) = .var 0 := by
   exact Named.checked_local_atom_lowering
     (fuel := 0) (headers := []) (variables := []) (locals := [7])
@@ -1733,6 +1747,65 @@ example {bindings : List CBindingWalk.Node} {ids : List Nat} {values : List CBin
     ids.length = values.length :=
   Named.letParts_lengths decoded
 
+example : ∃ binderNode typeNode,
+    ([.list [.list [a "x" 16 16, a "Integer"], a "1"],
+      .list [.list [a "y" 19 19, a "Integer"], a "2"]] : List CBindingWalk.Node).get? 1 =
+        some (.list [.list [binderNode, typeNode], a "2"]) ∧
+      ExpansionLowering.binder binderNode = some 19 := by
+  apply Named.letParts_get?_source_row
+    (bindings := [.list [.list [a "x" 16 16, a "Integer"], a "1"],
+      .list [.list [a "y" 19 19, a "Integer"], a "2"]])
+    (ids := [16, 19]) (values := [a "1", a "2"])
+  · rfl
+  · rfl
+  · rfl
+
+example : ∃ binderNode typeNode,
+    ([.list [.list [a "x" 16 16, a "Integer"], a "1"],
+      .list [.list [a "y" 19 19, a "Integer"], a "2"]] : List CBindingWalk.Node).get? 1 =
+        some (.list [.list [binderNode, typeNode], a "2"]) ∧
+      ExpansionLowering.binder binderNode = some 19 ∧
+      ([((16, Surface.Ty.integer)), ((19, Surface.Ty.integer))] :
+        List (Nat × Surface.Ty)).get? 1 = some (19, .integer) := by
+  apply Named.readBindings_get?_source_row
+    (fuel := 3) (variables := [])
+    (bindings := [.list [.list [a "x" 16 16, a "Integer"], a "1"],
+      .list [.list [a "y" 19 19, a "Integer"], a "2"]])
+    (parameters := [(16, Surface.Ty.integer), (19, Surface.Ty.integer)])
+    (values := [a "1", a "2"])
+    (parsed := by rfl)
+    (index := 1) (identity := 19) (type := .integer) (value := a "2")
+  · rfl
+  · rfl
+
+example : ∃ identity type restParameters restValues,
+    ExpansionLowering.binder (a "y" 19 19) = some identity ∧
+    ExpansionLowering.readType 1 [] (a "Integer") = some type ∧
+    ExpansionLowering.readBindings 1 [] [] = some (restParameters, restValues) ∧
+    [(19, Surface.Ty.integer)] = (identity, type) :: restParameters ∧
+    [a "2"] = a "2" :: restValues := by
+  exact ExpansionLowering.readBindings_row_inv (fuel := 1) (parsed := by rfl)
+
+example : ∃ binderNode typeNode,
+    ([.list [.list [a "x" 16 16, a "Integer"], a "1"],
+      .list [.list [a "y" 19 19, a "Integer"], a "2"]] : List CBindingWalk.Node).get? 1 =
+        some (.list [.list [binderNode, typeNode], a "2"]) ∧
+      ExpansionLowering.binder binderNode = some 19 ∧
+      ExpansionLowering.readType 1 [] typeNode = some Surface.Ty.integer := by
+  apply ExpansionLowering.readBindings_get?_typed_row
+    (fuel := 1) (index := 1) (variables := [])
+    (bindings := [.list [.list [a "x" 16 16, a "Integer"], a "1"],
+      .list [.list [a "y" 19 19, a "Integer"], a "2"]])
+    (parameters := [(16, Surface.Ty.integer), (19, Surface.Ty.integer)])
+    (values := [a "1", a "2"]) (identity := 19) (type := .integer)
+    (value := a "2") (parsed := by rfl)
+  · rfl
+  · rfl
+
+#print axioms Named.readBindings_get?_source_row
+#print axioms ExpansionLowering.readBindings_row_inv
+#print axioms ExpansionLowering.readBindings_get?_typed_row
+
 example : (Named.decodeProgram 40 [sourceForm]).isSome = true := by decide
 example : ExpansionLowering.checkMain 40 [sourceForm] 0 = true := by decide
 example : ExpansionLowering.checkMain 40 [sourceForm] 1 = false := by decide
@@ -2034,6 +2107,17 @@ example : ∃ value, Named.Evaluates [] [] (.cons (.int 4) .nil) value ∧
 def globalHeaderExample : ExpansionLowering.Header :=
   ⟨7, [], [], .integer, .atom ⟨"0", none, 0⟩ 0, 0, "f"⟩
 
+example : Named.decodeExpr 1 [globalHeaderExample] (.atom ⟨"f", none, 7⟩ 7) =
+    some (.global 0) := by
+  exact Named.decodeExpr_atom_global_of_facts
+    (fuel := 0) (headers := [globalHeaderExample]) (atom := ⟨"f", none, 7⟩)
+    (selected := 7) (index := 0)
+    (by decide) (by decide) (by decide) (by decide) (by decide)
+    (by decide) (by decide) (by decide)
+    (by simp [Named.globalIndex, globalHeaderExample])
+
+#print axioms Named.decodeExpr_atom_global_of_facts
+
 example : Named.decodeExprLoweringAgreement 1 [globalHeaderExample] []
     (.atom ⟨"f", none, 7⟩ 7) (.global 0 []) := by
   exact Named.decodeExprLoweringAgreement.checkedGlobalNode_of_checkedDecodeAtFuel
@@ -2200,3 +2284,4 @@ example : ∃ subfuel localSites,
 #print axioms NLisp.Named.decodeExprChecked_ite_shape
 #print axioms NLisp.Named.decodeExprChecked_some_shape
 #print axioms NLisp.Named.decodeExprChecked_bool_shape
+#print axioms NLisp.Named.decodeExprChecked_int_shape

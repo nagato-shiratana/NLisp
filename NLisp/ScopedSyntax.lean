@@ -28,6 +28,21 @@ def uniqueIds : Scope → Bool
 
 def Valid (scope : Scope) : Prop := uniqueIds scope = true
 
+/-- Extending a valid lexical scope with a fresh head identity preserves
+scope validity. The freshness premise compares numeric binding identities,
+independently of their types and printed names. -/
+theorem valid_cons_of_identity_not_mem (head : Binding) (tail : Scope)
+    (tailValid : Valid tail)
+    (headFresh : ∀ binding, binding ∈ tail → head.identity ≠ binding.identity) :
+    Valid (head :: tail) := by
+  have headDistinct : tail.all (fun binding => head.identity != binding.identity) = true := by
+    apply List.all_eq_true.mpr
+    intro binding member
+    have different := headFresh binding member
+    simpa [beq_iff_eq] using decide_eq_true different
+  change uniqueIds tail = true at tailValid
+  simp [Valid, uniqueIds, tailValid, headDistinct]
+
 /- A metered version of `uniqueIds`. It deliberately scans each tail in full,
 so its comparison count is an upper bound for `List.all`, which can stop at
 the first collision. -/

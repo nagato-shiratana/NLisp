@@ -4,6 +4,28 @@
 the current evidence; it is not a claim that general binding-interface reuse
 or end-to-end compressed certificates have been completed.
 
+## Current poly certificate and tree/shared comparison (2026-12-12)
+
+The `polymorphism.nlisp` certificate now passes the normal `verify_lean.py`
+generation and verification path in tree format. Its generated proof compiles
+and audits 253 Lean theorems. The formerly resource-bound
+`lowered_source_matches` composition now uses per-function lookups and small
+list-length goals; its audited dependencies are the existing standard axioms
+`propext`, `Lean.ofReduceBool`, `Quot.sound`, and `Classical.choice`.
+
+Ran `tools/benchmark_certificates.py` for one repetition of both formats on
+this example, recording raw measurements in
+`benchmarks/tree-vs-shared-dag-polymorphism-2026-12-12.csv`. Both certificate
+generation, verification with C reexecution, and independent verification
+passed. Tree measured 195,442 certificate bytes and 59.20 s generation; shared
+DAG measured 209,763 bytes and 63.25 s. Sampled peak RSS was about 857 MB in
+both cases. The shared proof contained 3 DAG entries; the tree proof contained
+1 certificate node. This input has no macro trace steps, so the 7.3% shared
+certificate size increase is an expected non-shareable case, not evidence of
+a general compression gain. The harness records interface bits as
+`not_measured`; the run uses one repetition and does not replace the required
+multi-family, repeated-run evaluation. Lean 4.8.0 / Lake 5.0.0 were used.
+
 ## r29 three-edge heterogeneous chain checked by direct shared-DAG verifier (2026-12-08)
 
 Extended direct shared-DAG construction to three heterogeneous parameterized
@@ -18,6 +40,59 @@ to Termux `NLisp-verify-r7`; all four local/remote SHA-256 values matched.
 Debian PRoot Lean 4.8.0 built the target and elaborated the regression
 successfully. A recursive arbitrary-length producer and size-reduction result
 remain open.
+
+## Structural shared-DAG size measurement (2026-12-12)
+
+The Python generator now mirrors the Lean `sharedDAGBits` recurrence and writes
+the resulting value as `shared-dag-model-bits` in generated proof metadata.
+Benchmark metrics report this structural bit count alongside emitted
+certificate bytes, proof-body bytes, and shared-DAG payload bytes. A UTF-8
+sample with all four entry constructors agrees exactly at 198 bits between Python and Lean; the direct
+Lean test, Python regression, generator/checker integration test on
+`examples/macros.nlisp`, and Python syntax checks pass. A full `by decide`
+equation for the larger macro example exceeded Lean's default 200000-heartbeat
+limit, so the production proof does not include that redundant computation.
+This count describes the reconstructed Lean DAG structure; it is not the
+emitted source byte count and excludes the textual effect of named shared-tree
+aliases. The complete wire-format size theorem remains open.
+
+Reran one updated-harness shared-DAG measurement for `examples/macros.nlisp`
+after adding the explicit rule dependency list to the checked process
+certificate. Generation, verification with C reexecution, and independent
+verification all passed. The artifact is 231432 bytes, its proof body is
+463648 bits, its shared-DAG payload text is 26712 bits, and the structural
+Lean/Python model reports 23364 bits over 39 entries with four rule
+dependencies. Times were 46.233 s for generation, 46.421 s for verification
+with reexecution, and 46.281 s for independent verification. Raw rows and the
+emitted certificate are saved in
+`benchmarks/shared-dag-model-size-macros-2026-12-12/`. This is a single-run,
+single-example measurement, not a repeated benchmark result.
+
+The shared process wrapper now uses `CheckedSharedExpansion` instead of the
+auto-extraction wrapper and stores the emitted `ruleFootprint` in its checked
+`ruleDependencies` field. Lean checks that every DAG macro row has a matching
+record, no unused record is present, each typed macro name/arity matches its
+rule AST, and each origin/rule pair belongs to the normalized source rule
+environment. Both the generator/checker integration test and end-to-end CLI
+generation plus independent replay pass. This wires the rule dependency slice
+of the binding interface into the checked process structure. Hole contracts,
+external/rigid/generated bindings, and input/output type fields remain to be
+emitted and checked.
+
+`TypedRuleContractInfo.holeContracts` derives zero-based hole descriptors from
+each dependency's ordered input-type list. `shared_typed_rule_hole_contracts`
+proves that every checked process dependency decodes to matching macro name
+and arity, that the slots form a consecutive sequence from zero, and that the
+hole-contract types retain exactly the input-type sequence. The process module
+build and direct test pass; axiom dependencies are
+`[propext, Classical.choice, Quot.sound]`. The theorem is kept generic instead
+of being instantiated in every large generated certificate: adding that
+per-certificate theorem pushed `recursive_expansion.nlisp` beyond the bridge's
+90-second subprocess timeout. Explicit `BindingInterface.holeContracts`
+serialization and binding-use extraction remain open. Following this Lean
+change, the complete `lean_build` fixture passed in 138.46 s and the focused
+process-certificate CTest passed (2/2 including `lean_build`). The complete
+CLI generation and independent replay test passed afterward in 41.09 s.
 
 The symmetric right-operand theorem,
 `readTyped_add_right_variable_selects_nameEntry`, now maps a direct typed
@@ -1368,6 +1443,18 @@ regression passed under Termux Debian PRoot Lean 4.8.0; available RAM was
 from checked rule/interface evidence and whole-derivation T1 transport remain
 open.
 
+`NLisp.ProofSharing.ReuseCertificateSize` composes the shared-DAG, full
+binding-interface, and finite instantiation-witness bit measures. It proves
+that the combined reusable certificate is smaller than a tree certificate
+exactly when the interface plus instantiation overhead fits within the base
+DAG's savings, and that overhead at least equal to the savings erases the
+compression. The Lean 4.8.0 target and direct test pass; focused CTest passes
+2/2 including `lean_build`. Its axiom audit is
+`[propext, Quot.sound, Classical.choice]`. This is still a mathematical bit
+model rather than a proof about emitted bytes: `verify_lean.py` currently emits
+Lean source for the shared DAG and does not emit the new reuse-data fields.
+Serialization, decoding, and correspondence remain open.
+
 The source parser supplies a useful well-formedness condition: its
 `syntax-rules/typed` parser rejects duplicate macro parameter names. A new
 negative CLI regression checks that error. The Lean rule metadata checker now
@@ -2122,6 +2209,40 @@ and combines those checks with direct DAG acceptance and structural interface
 well-formedness. A two-row shared DAG that uses the same typed macro rule twice
 is accepted with a single interface dependency; its soundness theorem reports
 `[propext, Quot.sound]`.
+
+## Abstract macro-aware admissibility and unconditional recoding (2026-12-12)
+
+Replaced the destination-safety premise with
+`AbstractMacroAwareCopyTreeSafe`, whose dispatch condition depends only on
+abstract spellings, registered macro names, and abstract hole keys. Its
+`instantiate` theorem derives the production `MacroAwareCopyTreeSafe` evidence
+for any `BindingCode`; list-dispatch invariance and lookup preservation prove
+the ordinary-list and protected macro-call cases. The finite-chain relation
+now stores this abstract evidence, and
+`MacroAwareParameterizedExpansionChainInEnvironment.recode` transports the
+chain between realizations of one abstract rule environment without a
+destination-specific safety premise. Special-form dispatch and generated
+binder scope/freshness remain outside the predicate. Lean 4.8.0 module build
+and direct regression elaboration passed. Axiom audits report `[propext]` for
+`AbstractMacroAwareCopyTreeSafe.instantiate` and `[propext, Quot.sound]` for
+chain recoding. `expands_macroAware_parameters_cross_instantiations` packages
+the production `Expands` result in both binding realizations; its axiom audit
+is `[propext, Quot.sound, Classical.choice]`.
+
+## Generated binding scope rejection fixture (2026-12-12)
+
+Extended `tests/ProofSharing/Negative.lean` with a concrete
+`BindingInstantiation` at fresh base 4, where generated offset 0 realizes to
+token 17. The actual `checkTypedBindingUseAtScopedVar` accepts a typed
+occurrence whose scope resolves to that identity and rejects a same-typed
+scope resolving to identity 20. The positive and negative cases are now also
+checked through the list-level `checkTypedScopedBindingUses` interface gate.
+This exercises the checker over real `ScopedSyntax` variables and a positive
+control, rather than only the restricted token/scope observation witness.
+Direct Lean elaboration passed;
+the registered `lean_proof_sharing_negative` CTest passed 2/2 including
+`lean_build`. Complete destination-scope freshness inside compressed DAG
+semantics remains open.
 
 The module is imported by `NLisp.lean` and has a registered CTest. The focused
 test passed 2/2 including `lean_build` (1.68s), and the full proof-sharing
@@ -7139,3 +7260,640 @@ result. The regression and axiom audit are in
 stated abstract payload model. It does not provide complete typed
 `BindingInterface` extraction from arbitrary C syntax, generated-binder
 scope/freshness transport, or the whole-T1 result.
+
+## Tree/shared-DAG benchmark expansion (2026-12-12)
+
+Ran `tools/benchmark_certificates.py` with one repetition for `factorial` and
+`macros`, both `tree-v1` and `shared-dag-v1`. All 16 measured modes succeeded:
+no-certificate execution, certificate generation, verification with
+reexecution, and independent verification for each example/format. The full
+raw CSV, including Lean/Lake/Python versions, platform, source and tool
+digests, elapsed times, sampled peak RSS, encoded certificate bits, node or
+entry counts, and checker steps, is
+`benchmarks/tree-vs-shared-dag-factorial-macros-2026-12-12.csv`.
+
+For this one-run sample, `factorial` generated a 91,019-byte tree certificate
+in 24.78s and a 95,087-byte shared-DAG certificate in 25.33s (3 DAG entries).
+`macros` generated a 234,749-byte tree certificate in 49.19s and a 228,994-byte
+shared-DAG certificate in 47.22s (39 DAG entries). Thus sharing loses on the
+small no-macro sample and slightly reduces encoded bytes on `macros`; these
+single measurements are descriptive only. `interface_bits` remains
+`not_measured`, RSS is sampled, and repeated-run statistics plus the
+alpha-normalized, rule-lemma, and interface-sharing comparisons remain open.
+
+Repeated the same two-example matrix twice. All 32 rows succeeded, including
+independent checking in both repetitions. Raw results are in
+`benchmarks/tree-vs-shared-dag-factorial-macros-repeats2-2026-12-12.csv`.
+Certificate-generation means (sample standard deviation) were: factorial
+tree 21.728s (0.797s), factorial shared 23.579s (0.214s), macros tree
+47.105s (0.381s), and macros shared 47.039s (3.216s). Certificate byte counts
+were stable across repetitions at 91,019 / 95,087 for factorial tree/shared
+and 234,749 / 228,994 for macros tree/shared. Sampled mean peak RSS was
+810.5 / 808.0 MB for factorial and 878.2 / 876.2 MB for macros, respectively.
+The two repetitions reduce dependence on one timed run but remain a small
+sample; `interface_bits` is still unavailable.
+
+## Macro-aware forward copier and one-step transport (2026-12-12)
+
+`ReferenceTree.copyWithMacros_macroAware_tree_structure` now proves forward
+success for the production copier from `MacroAwareCopyTreeSafe` plus the
+structural fuel bound. In particular, its registered-macro-call branch copies
+the arguments recursively, preserves the protected macro head, and retains
+the counter. `AbstractCopierTransport.copyWithMacros_abstract_external_environments_macroaware_instantiates`
+then proves abstract/concrete output commutation for captured holes and
+external rename targets, assuming registered macro names are not renamed.
+
+This is connected to
+`checkStep_parameters_macroAware_instantiation_in_environment` and
+`expands_parameters_macroAware_instantiation_in_environment`, which accept a
+selected parameterized rule in an arbitrary concrete rule environment and
+derive its `CExpansion.Expands` one-step result for recursively nested macro
+calls in the template. Lean 4.8.0 builds of `ReferenceTree` and
+`AbstractCopierTransport`, plus direct regression elaboration, passed. The
+semantic theorem audit is `[propext, Quot.sound, Classical.choice]`. This
+still excludes dedicated let/lambda/match copying and generated-binder
+scope/freshness; it does not yet give finite-chain recoding.
+
+Added `MacroAwareParameterizedExpansionChainInEnvironment` on top of that
+one-step result. `expands_macroAware_parameters_finite_chain_in_environment`
+inductively translates its edges and composes each adjacent pair with
+`CExpansion.Expands.trans`. Lean 4.8.0 module build and direct regression
+elaboration passed; the chain theorem's axiom audit is
+`[propext, Quot.sound, Classical.choice]`. The chain stays in one concrete
+rule/binding environment, so cross-environment recoding and binder transport
+remain outside this theorem.
+
+## Conditional recoding of macro-aware chains (2026-12-12)
+
+Added `MacroAwareParameterizedExpansionChainInEnvironment.recode_when_safe`.
+Given two binding realizations of one abstract rule environment, the theorem
+reconstructs the finite chain in the destination realization. It transports
+selected-rule membership and fuel bounds; the caller supplies destination
+`MacroAwareCopyTreeSafe` evidence for every abstract hole environment produced
+by a successful match of the fixed parameter list. The theorem therefore
+covers nested registered macro calls across realizations subject to destination
+copier admissibility. It does not
+yet prove that admissibility from a code-independent interface, nor cover
+special-form dispatch or generated-binder scope/freshness. Lean 4.8.0 module
+build and direct regression elaboration passed. `#print axioms` reports
+`[propext, Quot.sound]`.
+
+## Combined-input bound for the SharedDAG operation model (2026-12-12)
+
+Added `sharedDAGCheckInputBits`, the sum of `rulesBits` and
+`sharedDAGBits`, and proved `checkSharedDAGWithCost_cost_le_quadratic_totalBits`:
+successful current-checker traversals cost at most `2N + 4N²` in the existing
+explicit operation model for combined encoded input size `N`. The model
+charges entry traversal, bounded prefix lookup, macro match/membership,
+summary payload construction, and endpoint equality as documented. It still
+does not charge `copyWithMacros` internals or atom/string comparison bit
+costs, so this is a quadratic guarantee for the instrumented model, not yet a
+complete runtime checker bound. Lean 4.8.0 module build and direct regression
+elaboration passed; the focused registered CTest passed 2/2 including
+`lean_build`. Axiom audit: `[propext, Quot.sound, Classical.choice]`.
+
+## Rejection-inclusive SharedDAG cost bound (2026-12-12)
+
+Generalized the combined-input result to every checker input, including
+rejected certificates. `verifySharedDAGAuxWithCost_le_globalEnvelope` bounds
+the work up to the first failing row using the original table's total endpoint
+payload as a cap on intermediate verified summaries. This yields
+`checkSharedDAGWithCost_cost_le_quadratic_totalBits_unconditionally`: the
+current explicit operation model costs at most `2N + 4N²` for combined input
+size `N`, whether the checker accepts or rejects. The focused Lean regression
+and CTest passed (2/2 including `lean_build`). Its axiom audit is
+`[propext, Quot.sound, Classical.choice]`. The previously documented runtime
+model limitation remains: copier internals and atom/string comparison bit
+costs are not yet charged.
+
+## Generated typed scope binding bridge (2026-12-12)
+
+Added `checkTypedGeneratedBindingAtHead_complete` in `Instantiation.lean`.
+When an interface declares a generated offset with matching name and type,
+the declaration is visible at the occurrence path, and that occurrence names
+the same generated offset, the typed scoped-use checker accepts a head binding
+whose identity is the token scheduled by the instantiation's fresh base. This
+joins interface visibility, a real de Bruijn variable, and the generated
+token formula in one checker result. The `Instantiation` target builds; an
+isolated concrete Lean 4.8.0 regression with fresh base 4, offset 0, and scope
+identity 17 passes, as does direct elaboration of
+`tests/ProofSharing/Negative.lean`. The axiom audit is
+`[propext, Quot.sound]`. This is a
+single head-scope bridge; it does not yet extract scope paths or typed uses
+from arbitrary generated `let`, `lambda`, or `match` copier derivations.
+
+Follow-up: composed the production atom-pattern and renamed body-reference
+result with this scoped-use checker in
+`copyPatternWithMacros_atom_environment_typed_scope_reference`. The theorem
+requires `typedProfile` to connect the emitted binder/offset pair to an
+interface descriptor with matching name, type, and visible scope path; that is
+the remaining interface-extraction boundary. A concrete one-binder fixture
+checks the actual `copyPatternWithMacros` result at fresh base 4 (token 17),
+copies a body reference through the emitted rename table, and checks the
+corresponding typed scope. Lean 4.8.0 builds the new module and direct test;
+CTest passes 2/2 including `lean_build`. Axiom audit:
+`[propext, Quot.sound, Classical.choice]`, inherited from production copier
+and tree equality infrastructure. Compound/nested binders, shadowing, and
+derivation-wide typed scope extraction remain open.
+
+Follow-up: added `copyPatternWithMacros_materialized_typed_scope_reference`.
+It obtains the binder/offset-to-interface-descriptor correspondence from
+`materializeGeneratedBindings` and its metadata name alignment, so callers no
+longer need to supply a `typedProfile` mapping for each produced token. The
+remaining typing premise is local and explicit: metadata at the
+shadowing-selected source position must have the occurrence type and a scope
+path visible at the use. The one-binder regression also exercises this
+materialized route. Lean 4.8.0 direct elaboration and focused CTest pass; the
+axiom audit remains `[propext, Quot.sound, Classical.choice]`. This does not
+derive the local typing/visibility premise from arbitrary source derivations,
+nor handle compound patterns or whole-derivation scope transport.
+The focused axiom audit identifies `Classical.choice` in
+`patternBinderStackLookup_token_offset`; the head-scope checker itself uses
+only `[propext, Quot.sound]`. A full `lake build` completed successfully
+across 88 targets. A full CTest run was started but its result was not
+recovered, so only the focused 2/2 CTest result is claimed here.
+
+Follow-up: extended the checked two-case `Cons` regression in
+`tests/ProofSharing/RuleTransport.lean`. For the second case's shadowing-aware
+`ys` selection, the test now combines the actual copied body token (26), the
+materialized descriptor at offset 3, its type `.list .integer`, and scope path
+`[1]` with `checkTypedGeneratedBindingAtHead_complete`. The corresponding
+typed scoped use is accepted. Direct Lean elaboration passes and the focused
+`lean_proof_sharing_rule_transport` CTest passes 2/2 including `lean_build`.
+This validates the match-metadata-to-checker path at the concrete fixture; it
+does not yet derive typed occurrences throughout arbitrary expansion
+derivations.
+
+Formalized this match bridge in `T1Composition.lean` as
+`copyCasesWithMacros_profile_selected_descriptor_typed_use`. Given the
+shadowing-selected descriptor correspondence, it proves the typed scoped-use
+check at the declared match path and uses `freshBase = fresh` to align the
+checker identity with the token formula from the copier. The two-case
+regression now obtains the accepted-use result through this theorem instead
+of calling the head checker directly. `lake build
+NLisp.ProofSharing.T1Composition`, direct `RuleTransport.lean` elaboration,
+focused CTest (2/2 including `lean_build`), and `git diff --check` pass. Its
+scope is selected checked-match descriptors; arbitrary derivation-wide typed
+occurrence extraction remains open.
+
+Negative visibility control: `tests/ProofSharing/Negative.lean` now rejects an
+otherwise correct generated token and type when the interface declares the
+binder only at scope path `[1]` while the use is at the outer path `[]`.
+Direct Lean elaboration passes, and focused `lean_proof_sharing_negative`
+CTest passes 2/2 including `lean_build`. This checks visibility enforcement
+at the typed-use boundary; it does not yet validate destination-scope
+freshness for complete DAG expansion records.
+
+Shared-format resource classification: added `lean_bridge.py` tests for
+shared-certificate generation that exceeds the C expansion-step limit or
+Python `max_conversion_steps`, and for
+independent replay classification. A malformed shared proof body is rejected
+with exit 1 under the default policy; the same bundle with a conversion budget
+over the verifier policy returns `Unknown` (exit 7) before mutation. Shared
+generation over either limit returns `Unknown` without publishing a
+certificate. An invalid expansion-format manifest is rejected with exit 1
+even when its conversion budget exceeds policy, because manifest validation
+precedes the policy check. Both targeted unittest cases pass. Other malformed
+shared manifests/DAGs in combination with resource policies still need
+complete path coverage.
+
+Added `sharedDAGBitsWithInterface` to make the interface-cost boundary
+explicit. `sharedDAGBitsWithInterface_lt_tree_iff` proves that an interface
+encoding preserves compression exactly when its encoded size is below
+`treeCertificateBits - sharedDAGBits`; the companion theorem proves that
+overhead at or above this savings eliminates the size win. A one-entry
+reflexivity regression shows the current DAG list header/terminator make the
+shared encoding larger than the legacy tree encoding when there is no repeated
+structure, even with zero interface bits. Generalized this to
+`sharedDAG_reflexivity_bits_gt_tree` for arbitrary trees, and proved that any
+nonnegative interface bit count preserves the strict loss. Lean 4.8.0 module
+build, direct test, focused CTest (2/2 including `lean_build`), axiom audit,
+and diff check pass.
+This is a parametric accounting result: the current exact-environment format
+does not serialize an interface, so actual interface bits and full-family
+tree/DAG comparisons remain open.
+
+Applied the break-even accounting to the depth-16 doubling family in
+`doublingFamily_seed_depth16_with_interface_compresses`: for any supplied
+interface encoding of at most 130307 bits, the interface-bearing DAG remains
+strictly smaller than its unfolded tree certificate. The proof uses the
+verified bounds of at most 763 DAG bits and at least 131071 tree-certificate
+bits. `lake build NLisp.ProofSharing.SharingFamilies`, direct test elaboration,
+focused `lean_proof_sharing_families` CTest (2/2 including `lean_build`), and
+`git diff --check` pass. This is a conservative sufficient budget for this
+family, not a measurement of an interface encoding.
+
+## Instantiation and combined reuse-data size extensions (2026-12-12)
+
+`NLisp.ProofSharing.InstantiationSize` measures the finite realization data
+needed by a particular `BindingInterface`: fresh counter base, concrete
+external identities at the interface's declared slots, and the rigid identity
+list. It proves positivity and a lower bound of one encoded bit per external
+slot. The unrestricted `externalIdentity : Nat → Nat` function cannot itself
+have a finite general encoding, so only its finite interface observations are
+counted. The Lean target, direct test, and focused CTest pass (2/2 including
+`lean_build`); theorem axioms are `[propext, Quot.sound, Classical.choice]`.
+
+`NLisp.ProofSharing.ReuseCertificateSize` composes the shared-DAG,
+binding-interface, and finite instantiation-witness measures. It proves that
+the combined reusable certificate is smaller than a tree certificate exactly
+when interface and instantiation overhead fit within the base DAG's savings,
+and that overhead at least equal to the savings erases compression. The Lean
+target and direct test pass; focused CTest passes 2/2 including `lean_build`.
+Its break-even theorem audit is `[propext, Quot.sound, Classical.choice]`.
+This is a mathematical bit model rather than a proof about emitted bytes:
+`verify_lean.py` currently emits Lean source for the shared DAG and does not
+emit these reuse-data fields. Serialization, decoding, and correspondence
+remain open.
+
+## Generated-reference scope-tail transport extension (2026-12-12)
+
+The typed generated-pattern reference theorems in
+`NLisp.ProofSharing.GeneratedScopeTransport` now quantify over an arbitrary
+outer `ScopedSyntax.Scope` tail. Their checked reference context puts the
+copied generated binder at the head and retains the outer bindings below it;
+the regression uses a nonempty tail containing a Boolean binding while the
+generated reference has integer type. This confirms the theorem works in a
+nonempty lexical context and continues to select the generated head binding.
+Direct Lean 4.8.0 module compilation and test elaboration pass. The theorem
+audits remain `[propext, Quot.sound, Classical.choice]` from existing
+copier/profile machinery. A separate
+`ScopedSyntax.valid_cons_of_identity_not_mem` lemma
+proves that adding a fresh head identity to a valid tail preserves scope
+validity, and `generatedHeadScope_valid` connects this condition to a
+generated token. `instantiateGeneratedToken_gt_baseFresh` proves that every
+generated token is above the base fresh token; `generatedHeadScope_valid_of_bounded_tail`
+therefore derives the per-offset collision proof when all identities in the
+outer scope are bounded by that base token. The regression checks token 17
+against outer identity 42 and checks this bounded-tail route at fresh base 4.
+`generatedHeadScope_valid_of_encoded_counter_bound` accepts the existing
+`MacroContractPreservation.ScopeIdentitiesBelowEncodedCounter` invariant,
+which is the scope-bound component of
+`MacroStepSimulation.ScopeCounterStateRelation`.
+`generatedHeadScope_valid_of_scopeCounterStateRelation` now consumes the full
+state relation and its counter equality, deriving the bound internally.
+`copyPatternWithMacros_typed_scope_reference_state_valid` then composes that
+scope result with successful production pattern copying and typed scoped-use
+checking. Its conclusion retains the actual copied binder and offset, reference
+copy result, typed-use acceptance, and `Valid` for the concrete generated-head
+scope. It audits to `[propext, Quot.sound, Classical.choice]`, inherited from
+the established copier/profile bridge. A concrete regression constructs
+`ScopeCounterStateRelation` with fresh counter 4, outer-scope identity 12, and
+a typed integer machine state; the composed theorem returns the copied token
+17, accepts the typed reference, and proves the resulting concrete scope valid.
+The follow-up theorem
+`copyPatternWithMacros_typed_scope_reference_abstracted` takes a `BindingCode`
+compatible with the invocation's generated-token realization and proves the
+same copied atom abstracts to `.generated offset`. A generic regression applies
+it under that explicit compatibility premise. Its axiom audit is also
+`[propext, Quot.sound, Classical.choice]`.
+`valid_cons_of_identity_not_mem` and `generatedHeadScope_valid` audit to
+`[propext, Quot.sound]`; the token-bound and bounded-scope theorems audit to
+`[propext, Quot.sound, Classical.choice]`. The reference theorem itself does not require
+the tail to be valid or collision-free; callers must establish those premises
+separately. The first full-build attempt was interrupted during the lengthy
+transitive rebuild. A resumed focused CTest then rebuilt the complete NLisp
+target successfully in 553.98 seconds and passed
+`lean_proof_sharing_generated_scope_transport` in 2.00 seconds (2/2 total).
+The target module build and direct test elaboration also pass. A repeat CTest
+run after the abstract-role composition passed the cached fixture in 1.00
+second and the focused test in 2.94 seconds (2/2). Nested
+syntax-path scope extraction and whole-derivation T1 transport remain open.
+
+## Instantiation encoding extension (2026-12-12)
+
+`NLisp.ProofSharing.InstantiationSize` now measures the finite realization
+data needed by a particular `BindingInterface`: fresh counter base, concrete
+external identities at the interface's declared slots, and the rigid identity
+list. It proves positivity and a lower bound of one encoded bit per external
+slot. Lean 4.8.0 module build, direct test elaboration, and focused CTest pass
+(2/2 with `lean_build`). Axiom dependencies are
+`[propext, Quot.sound, Classical.choice]`, inherited from existing definitions.
+Because `BindingInstantiation.externalIdentity` is an unrestricted function,
+the theorem measures only the finite values observed at interface slots; it
+does not claim a finite encoding of the function over all natural inputs.
+Connecting this model to the runtime serialized certificate format is still
+open.
+
+## Interface component-count lower bound (2026-12-12)
+
+Added `bindingInterfaceBits_ge_component_count` to `InterfaceSize.lean`. Under
+the existing prefix-code accounting, the encoded interface is at least as
+large as the combined number of rule dependencies, hole contracts, external
+bindings, rigid bindings, generated-binder descriptors, and input types. This
+is an aggregate structural lower bound, not a complete bit-size or runtime
+serialization claim. The target module build, direct `InterfaceSize.lean`
+elaboration, and focused CTest passed (2/2 including the `lean_build` fixture).
+The theorem's axiom audit is `[propext, Quot.sound, Classical.choice]`,
+inherited from the current size definitions.
+
+The same verification pass narrowed the generated-role realization premise in
+`copyPatternWithMacros_typed_scope_reference_abstracted` to offsets below
+`sources.length`, which is the range established and consumed by the copier
+theorem. The focused `GeneratedScopeTransport` target build, direct test,
+CTest, and CRLF-aware whitespace check passed. General derivation transport
+remains open.
+
+## Typed let-binding reference bridge (2026-12-12)
+
+Added `copyBindingsWithMacros_typed_scope_reference_state_valid`. It composes
+the successful production let-binding copier, `CheckedBindingSchedule`, and
+the source-name lookup theorem to recover the generated binder and its
+relative offset. A typed interface descriptor then validates the body
+reference at the copied token, while `ScopeCounterStateRelation` proves the
+generated identity does not collide with the outer scope. The schedule may
+include fresh allocations from initializers, so offsets are taken from the
+checked profile rather than assumed to match binder position. Module build,
+direct test elaboration, focused CTest (2/2 including `lean_build`), and
+CRLF-aware diff check passed. Its axiom audit is
+`[propext, Quot.sound, Classical.choice]`. The theorem retains a typed
+descriptor/profile premise; automatic scope-path extraction and general
+let/match derivation transport remain open.
+
+The focused regression now exercises an actual one-binding `copyBindingsWithMacros`
+run at fresh base 4. Its copied rename entry resolves `x` to generated token
+17, and the composed theorem accepts that reference against an integer
+descriptor while retaining the outer scope identity 12. Direct elaboration
+and the dedicated CTest pass with this concrete case.
+
+The follow-up `copyBindingsWithMacros_typed_scope_reference_abstracted`
+composes the same production-backed result with `BindingCode` abstraction.
+Its compatibility premise is limited to generated offsets below the checked
+binding schedule's total fresh advance. The regression is now polymorphic in
+the binding code and proves that the copied let reference abstracts to
+`.generated offset` under that bounded premise. The target module build,
+direct elaboration, focused CTest, and diff check passed. The theorem has no
+custom axioms; its audit is `[propext, Quot.sound, Classical.choice]` from
+existing copier/scope infrastructure.
+
+## Repository-wide Lean verification (2026-12-12)
+
+After the let-binding abstraction bridge was added, `.tools/lean-4.8.0/bin/lake
+build` completed successfully for all 90 targets. The focused proof-sharing CTest
+selection passed 28/28 tests, including the `lean_build` fixture; total elapsed
+time was 178.71 seconds. This covers the registered Lean proof-sharing module
+tests, not the C/Python integration suite. The full 61-test CTest run was then
+started; at the time of this entry it is still executing `lean_bridge`, which
+generates and checks multiple certificates, and no full-suite result is yet
+claimed.
+
+Full-suite follow-up: the `lean_bridge` test initially failed three assertions
+because the tests still mocked `subprocess.run`, while the verifier now uses
+`run_lean_command`/`Popen`. The wrong-version test also supplied a top-level
+theorem without the generated certificate's required `import NLisp` namespace
+structure, so it failed before reaching the version guard. Updated these tests
+to mock the current verifier boundary and use a valid namespaced certificate.
+The three targeted regression tests now pass. The original full CTest run
+continued afterward; its `lean_bridge` failure reflects the pre-edit test
+process, so a fresh full run is needed for a definitive suite result.
+
+### Updated integration and resource status (2026-12-12)
+
+The original repository-wide run finished with 59/61 tests passing. Its
+`lean_bridge` failure is stale because the three failing tests were corrected
+after that process started. The original `poly_bridge` failure had three
+causes: its `polymorphism` command exceeded the test's 180-second subprocess
+limit, its source assertion expected `private theorem program_body_at` while
+the verifier emits `theorem program_body_at`, and Lean exited 137 while
+checking `math_macros` at `VerifiedPolyProgram.program_body_at`. The assertion
+now matches the emitted theorem, and generation/recheck have a 600-second
+limit. Python syntax and diff checks pass, but this revised bridge test still
+needs a full run; the prior successful direct polymorphism certificate does
+not verify the complete three-example suite.
+
+The local machine reported 3.7 GiB RAM, 712 MiB available, and 3.0 GiB swap
+used out of 3.0 GiB. Its session cgroup's OOM-kill counter is 40, but this
+counter is historical and not attributable to the current Lean process. A
+read-only Termux memory probe was attempted with the documented connection
+settings; the identity file `/tmp/nlisp_termax_id` was absent and SSH returned
+`No route to host` for 192.168.40.62:8022. Therefore no Termux memory reading,
+transfer, or remote Lean 4.8.0 result is claimed. The fresh `lean_bridge`
+CTest target has now passed 2/2 (including its `lean_build` fixture) in
+922.89 seconds. Rerun the entire CTest suite after the updated `poly_bridge`
+test is exercised. The earlier `math_macros` status-137 failure has been
+cleared in direct and independent verification.
+
+### Poly verifier proof-size and resource follow-up (2026-12-12)
+
+The generated `program_body_at` helper previously asked Lean to establish a
+generic body-preservation statement directly from the whole elaborated table.
+The verifier now generates a preservation theorem for each concrete function
+body, then derives the generic theorem by finite index cases. The modular
+compiler also places source-body decode/alignment/lowering theorems in
+individual Lean modules. Finally, named lowering for `if` now applies the
+existing lowering equation and the three child proofs directly, instead of
+asking `simp` to reduce the complete conditional term.
+
+These changes move the `math_macros` example past the earlier Part8 status 137
+and a subsequent 600-second timeout in a 16-declaration Part25 module. The
+structural and individually modular run completed `examples/math_macros.nlisp
+--mode poly`, audited its generated theorem axioms, and published a 266 KiB
+certificate. The new finite-body proof shape also completed the
+`polymorphic_recursion` example. Independent certificate replay for
+`math_macros` passed with `--independent --nlisp NO_SUCH_EXECUTABLE`, confirming
+that no C expander is needed for replay. The revised three-example
+`poly_bridge` CTest initially reached its third example but CTest terminated
+the 25-minute run at its default timeout. CMake now grants this test a
+60-minute limit. The focused target passed 2/2, including `lean_build`, in
+2342.39 seconds; all three examples completed generation and independent
+replay. The repository-wide 61-test CTest run is now in progress.
+
+The resulting repository-wide run passed **61/61 tests** in 3382.50 seconds.
+`lean_build` passed; `lean_bridge` passed in 613.60 seconds; and `poly_bridge`
+passed in 2347.90 seconds. All registered Lean model and ProofSharing tests
+passed, including negative-certificate checks, the interface and certificate
+size/cost theorems, generated-scope transport, and typed copier transport. The
+C runtime examples and rejection checks also passed. This is local Lean 4.8.0
+evidence. Termux verification is still absent: the private-key path was not
+present and SSH to the documented address returned `No route to host`.
+
+## T1 let binder source-position transport (2026-12-12)
+
+The generated-scope work now exposes the exact source-list index selected by
+the production positional binder lookup. `patternBinderCopyLookup_profiled_token_offset_index`
+joins a selected copied atom and its sparse allocation offset at that index;
+`copyBindingsWithMacros_atom_environment_generated_lookup_index` carries the
+same evidence through successful checked-schedule copying and final rename
+resolution. A regression with offsets `[0, 3]` confirms that the second name
+selects index 1 and offset 3. Lean 4.8.0 module build and direct regression
+elaboration pass. This provides the positional half of the metadata join; the
+typed let-scope theorem still requires a caller profile, and extracting its
+type and lexical visibility from the checked typed derivation remains open.
+
+Materialized typed-let metadata is now exposed in the same positional form.
+`materializedCheckedLet_columns_match` proves that descriptor offsets match
+the checked schedule offsets and descriptor name/type/scope fields match the
+extracted metadata, column by column. Its pointwise theorem
+`materializedCheckedLet_descriptor_at_index` provides the row selected by the
+new indexed copier-lookup bridge. Lean 4.8.0 built `GeneratedScopeTransport`,
+and its direct let regression elaborated successfully. This still does not
+prove metadata type and path from the whole typed derivation; it prepares the
+interface-to-copy join for that remaining proof.
+
+The let typed-reference theorem now consumes that join. The new
+`copyBindingsWithMacros_materialized_typed_profile` derives descriptor
+membership, offset, name, type, and scope path from the selected copy index,
+the checked let schedule, and materialized metadata columns. Its remaining
+occurrence premise concerns only the selected extracted metadata's type and
+visibility. `copyBindingsWithMacros_materialized_typed_scope_reference_state_valid`
+then packages the copied reference, successful typed scoped-use check, and
+generated-scope validity. The one-binding regression proves this end to end
+for `x : Integer`; `#print axioms` reports `[propext, Classical.choice,
+Quot.sound]` for the new profile and wrapper. Lean 4.8.0 module build and
+direct elaboration passed, and focused CTest passed 2/2 including `lean_build`
+in 75.29 seconds. Whole-derivation extraction of type/path evidence and T1
+composition across arbitrary typed derivations remain open.
+The focused generated-scope CTest was rerun after adding the wrapper regression
+and passed 2/2 (including cached `lean_build`, 5.23 seconds total). The wrapper
+continues to depend only on `[propext, Classical.choice, Quot.sound]` in its
+axiom audit.
+
+The typed occurrence path now has a small type-propagation lemma:
+`typedNameEntryMetadataAtVar` uses the de Bruijn index and a context-aligned
+ordered name environment to establish that the same-position metadata row has
+the occurrence's type. It assumes the row's type agrees with its C entry and
+that its lexical path is visible; those facts are not encoded in the typed
+calculus. The one-entry test passes and the axiom audit is `[propext]`. The
+focused generated-scope CTest passed 2/2 after the change, including the
+rebuilt Lean fixture (77.48 seconds). This isolates the remaining source-path
+and environment-to-metadata alignment obligations without claiming general
+T1 completion.
+
+`WitnessedTypedOccurrenceResolution.entry_type` now carries this context result
+through an identity/origin-witnessed C entry. Its additional explicit premise
+states that the resolution annotation scope is exactly the interpreted ordered
+C name-entry scope; from that equation and the occurrence's de Bruijn index,
+the selected entry's interpreted type equals the typed occurrence's type. A
+one-entry witnessed regression elaborates and the axiom audit reports
+`[propext]`. Focused CTest passed 2/2, including `lean_build`, in 149.89
+seconds. The typed derivation still has no source-level lexical path, so path
+visibility and metadata-to-entry correspondence remain explicit alignment
+premises. This is a type bridge only, not whole-derivation T1.
+
+The requested Termux-side memory/toolchain check was retried after the local
+CTest run. SSH could not be established: the configured identity file
+`/tmp/nlisp_termax_id` is absent in this environment, and the device address
+`192.168.40.62:8022` reports `No route to host`, both in and outside the
+sandbox. No source transfer or remote build occurred. Local verification is
+therefore not evidence for the Termux PRoot environment; remote memory and
+Lean 4.8.0 status remain open pending an available route/key.
+
+The parallel-let decoder now has `letParts_get?_source_row`: at any list
+index, the decoded binder identity and initializer are shown to originate in
+the same source binding row, and the source binder node parses to that exact
+identity. The two-row regression selects row 1, exercising positional order
+rather than relying on names. `lake build NLisp.NamedDecoder` and direct
+elaboration of `tests/NameLowering.lean` pass under Lean 4.8.0. The new theorem
+depends on `[propext, Quot.sound]`. It provides the raw source-row side of the
+let metadata join; matching its parsed type and source lexical path to each
+typed occurrence, followed by arbitrary derivation composition, remains open.
+
+The typed reader's result now composes with that positional result through
+`Named.readBindings_get?_source_row`. A selected `(identity, type)` parameter
+and initializer at index `i` produce the exact source binder/type row at `i`,
+along with the binder identity. The two-row regression confirms the second
+`Integer` entry at index 1. Lean 4.8.0 rebuilt `NLisp.NamedDecoder`, direct
+`NameLowering.lean` elaboration passed, and the axiom audit reports
+`[propext, Quot.sound]`. The theorem still needs a source-type-node equality
+result and occurrence-path visibility derivation before it can discharge the
+typed metadata premises used by generated-scope transport.
+
+`ExpansionLowering.readBindings_row_inv` now exposes the missing per-row type
+fact: successful parsing of a source let row returns its binder node, type
+node, parsed binder identity, the exact `readType` result, and the recursive
+tail parse with ordered parameter and initializer columns. A regression applies
+the lemma to the second row's residual parse in a two-binding `Integer` let.
+Lean 4.8.0 built `NLisp.ExpansionLowering`; direct `NameLowering.lean`
+elaboration passed, and the axiom audit is `[propext, Quot.sound]`. This gives
+the induction step needed to prove typed-type/source-row alignment at arbitrary
+indices. That arbitrary-index composition and source lexical path visibility
+remain open.
+
+The recursive step is now closed by
+`ExpansionLowering.readBindings_get?_typed_row`. With a successful
+`readBindings` parse at fuel `fuel + index + 1`, selected identity/type and
+initializer columns at that index yield the exact source binder/type row,
+matching binder ID, and `readType fuel` result for the raw type node. Thus the
+fuel decrease for every preceding parallel-let row is explicit in the
+statement. A two-row regression selects index 1 and confirms the source type
+node reads as `Integer`. Lean 4.8.0 build of `NLisp.ExpansionLowering` and
+direct `NameLowering.lean` elaboration pass; `#print axioms` reports
+`[propext, Quot.sound]`. The type reader used by generated interface metadata
+and lexical path visibility still need to be joined to this typed-reader
+result.
+
+Inspection confirmed that this remaining type join crosses two different
+domains. `ExpansionLowering.readType` produces `Surface.Ty`, which supports
+indexed type variables and n-ary function signatures; generated let metadata
+uses `MacroContractPreservation.readType`, which produces `TypedExpansion.Ty`,
+with binary function arrows and no type-variable constructor. Direct rewriting
+cannot connect these outputs. A sound bridge needs an explicit partial
+translation for closed runtime types and a reader-agreement theorem on erased
+source rows; polymorphic type variables cannot be silently identified with
+runtime types.
+
+## Partial type-reader bridge for binding metadata (2026-12-12)
+
+Added `ProofSharing.surfaceTyToTyped?`, a partial translation from
+`Surface.Ty` to `TypedExpansion.Ty`. It preserves the closed runtime type
+constructors, curries n-ary source function types, and explicitly rejects
+source type variables. `sourceTypeAtom_macroTypeReader_agree` proves the
+source checker and generated-metadata reader agree on erased atomic built-in
+type names. Copilot then refactored the proof into fuel-recursive, syntax-case
+lemmas `sourceType_macroTypeReader_agree` and
+`sourceTypes_macroTypeReader_agree`. They cover successful closed source
+readers recursively, including List, Option, n-ary Function argument lists,
+and arbitrary type lists after erasure. The partial translator still rejects
+source type variables. Regression examples exercise List, Option, Function,
+and a heterogeneous type list; axiom audits for the recursive theorems report
+`[propext, Classical.choice, Quot.sound]` with no `sorryAx`. A regression and
+axiom audit were added in
+`tests/ProofSharing/TypeReaderAgreement.lean`; direct Lean 4.8.0 elaboration
+passes, and the audit is `[propext, Classical.choice, Quot.sound]` with no
+`sorryAx`. The module is imported by `NLisp.lean` and registered as a focused
+proof-sharing CTest.
+
+The reader bridge now handles recursive type syntax, but connecting it to
+arbitrary indexed let rows and extracting metadata path visibility remain
+open, as does complete T1 composition. A whole `lake build NLisp` attempt
+after registering the module was externally terminated with exit 143 after
+reaching 70/91 targets, so that attempt does not verify the aggregate build;
+the focused module and regression do elaborate successfully.
+
+Follow-up verification: `lake build NLisp.ProofSharing.TypeReaderAgreement`
+completed successfully; CMake reconfiguration succeeded; and the registered
+test `lean_proof_sharing_type_reader_agreement` passed 1/1 with the already
+built library fixture excluded after the recursive proof and composite
+regressions were added. `git diff --check` with CRLF-aware whitespace handling
+passed. This focused result does not supersede the incomplete aggregate build
+result above.
+
+## Recursive source and metadata type-reader agreement (2026-12-13)
+
+The type bridge now has fuel-recursive agreement theorems for `readType` and
+`readTypes` when the source type-variable environment is empty. The proof
+follows the actual syntax cases for List, Option, and Function, and the
+Function case respects the parser's decreasing fuel across both arguments and
+result. The partial translation curries the source's n-ary function type;
+type variables remain rejected. `readBindings_get?_typeReaders_agree` then
+combines `ExpansionLowering.readBindings_get?_typed_row` with the reader
+agreement, so any selected successful binding row yields its source type node,
+the source type read, and the matching erased metadata read.
+
+The fixture covers atomic, List, Option, n-ary Function, a type list, explicit
+type-variable rejection, and a successful `x : Integer` binding row. Axiom
+audits for the three reader theorems and row join report
+`[propext, Classical.choice, Quot.sound]`; the source and test files contain no
+`sorry` or `admit`. Lean 4.8.0 `lake build
+NLisp.ProofSharing.TypeReaderAgreement`, direct test elaboration, and focused
+CTest (1/1, with the already-built library fixture excluded) pass. CRLF-aware
+`git diff --check` passes.
+
+`TypedLetMetadataAgreement.extractLetBindingMetadata_single_row_type_agree`
+extends this to the existing generated-let metadata extractor for a single
+source row. It proves the extractor reads the same erased type node and returns
+the typed form related by the partial translation. An `x : Integer` regression
+passes with axiom audit `[propext, Classical.choice, Quot.sound]`; the
+`TypedLetMetadataAgreement` module builds. The arbitrary-index extractor to
+materialized-interface connection and lexical path visibility remain open,
+followed by general T1 derivation transport.

@@ -509,6 +509,29 @@ theorem doublingFamily_seed_depth16_compresses :
   rw [doublingCertificate_nodeCount] at treeBound
   omega
 
+/-- The depth-16 exponential family remains compressed after adding any
+interface encoding of at most 130307 bits. The bound is conservative: the
+DAG body is at most 763 bits, while the unfolded tree is at least 131071 bits.
+-/
+theorem doublingFamily_seed_depth16_with_interface_compresses
+    (interfaceBits : Nat) (interfaceBound : interfaceBits ≤ 130307) :
+    sharedDAGBitsWithInterface (doublingDAG doublingFamilySeed 16) interfaceBits <
+      NLisp.CertificateSize.certificateBits (doublingCertificate doublingFamilySeed 16) := by
+  have compressed := doublingDAG_bits_le_quadratic doublingFamilySeed 16
+  have seedBound := doublingFamilySeed_treeBits_le
+  have dagBound : sharedDAGBits (doublingDAG doublingFamilySeed 16) ≤ 763 := by
+    omega
+  have treeBound := NLisp.CertificateSize.certificateNodeCount_le_bits
+    (doublingCertificate doublingFamilySeed 16)
+  rw [doublingCertificate_nodeCount] at treeBound
+  have totalBound :
+      sharedDAGBitsWithInterface (doublingDAG doublingFamilySeed 16) interfaceBits ≤
+        131070 := by
+    unfold sharedDAGBitsWithInterface
+    omega
+  unfold sharedDAGBitsWithInterface at totalBound ⊢
+  omega
+
 def doublingFamilyBitsUpper (depth : Nat) : Nat :=
   2 * (depth + 1) + 3 + 101 + depth * (2 * depth + 7) + 1
 

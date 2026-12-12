@@ -195,6 +195,58 @@ theorem copyCasesWithMacros_profile_selected_body_token_typed_descriptor
   intro bodyShape
   exact (token bodyShape).1
 
+/-- A selected descriptor from the checked match schedule is accepted by the
+typed scoped-use checker at its declared path. When `fresh` matches the
+instantiation base, the checker scope uses exactly the token produced by the
+case copier for this relative binder offset. -/
+theorem copyCasesWithMacros_profile_selected_descriptor_typed_use
+    (result : BindingInterface) (instantiation : BindingInstantiation)
+    (fresh : Nat) (name : String) (origin : Option Nat)
+    (patternSources patternCopies : List Atom)
+    (metadata : List GeneratedBindingMetadata) (indexBase offsetBase : Nat)
+    (baseMatches : instantiation.freshBase = fresh)
+    (selectedDescriptor : ∀ (selectedAtom : Atom) (localIndex : Nat)
+      (binder : GeneratedBinding),
+      patternBinderStackLookup name patternSources patternCopies =
+        some (selectedAtom, localIndex) →
+      result.generated.binders.get? (indexBase + localIndex) = some binder →
+      ∃ item, metadata.get? (indexBase + localIndex) = some item ∧
+        binder.offset = offsetBase + localIndex ∧ binder.name = name ∧
+        binder.type = item.type ∧ binder.scopePath = item.scopePath) :
+    ∀ (selectedAtom : Atom) (localIndex : Nat) (binder : GeneratedBinding),
+      patternBinderStackLookup name patternSources patternCopies =
+        some (selectedAtom, localIndex) →
+      result.generated.binders.get? (indexBase + localIndex) = some binder →
+      ∃ item, metadata.get? (indexBase + localIndex) = some item ∧
+        binder.offset = offsetBase + localIndex ∧ binder.name = name ∧
+        binder.type = item.type ∧ binder.scopePath = item.scopePath ∧
+        checkTypedBindingUseAtScopedVar result instantiation
+          ⟨.generated (offsetBase + localIndex), name, item.type, origin,
+            item.scopePath⟩
+          ([⟨instantiateGeneratedToken fresh (offsetBase + localIndex),
+              item.type⟩] : NLisp.ScopedSyntax.Scope) .zero = true := by
+  intro selectedAtom localIndex binder selected binderAt
+  obtain ⟨item, itemAt, offsetEq, nameEq, typeEq, scopeEq⟩ :=
+    selectedDescriptor selectedAtom localIndex binder selected binderAt
+  have binderMember : binder ∈ result.generated.binders := by
+    rcases List.get?_eq_some.mp binderAt with ⟨inBounds, binderEq⟩
+    have member := List.get_mem result.generated.binders (indexBase + localIndex) inBounds
+    rw [binderEq] at member
+    exact member
+  have visible : ScopePathPrefix binder.scopePath item.scopePath := by
+    rw [scopeEq]
+    exact scopePathPrefix_refl item.scopePath
+  have accepted := checkTypedGeneratedBindingAtHead_complete result
+    instantiation
+    ⟨.generated (offsetBase + localIndex), name, item.type, origin,
+      item.scopePath⟩
+    (offsetBase + localIndex) [] binder binderMember offsetEq nameEq typeEq
+    visible rfl
+  have freshEq : fresh = instantiation.freshBase := baseMatches.symm
+  refine ⟨item, itemAt, offsetEq, nameEq, typeEq, scopeEq, ?_⟩
+  rw [freshEq]
+  exact accepted
+
 /-- Nested-path extension of the typed descriptor result. The same selected
 shadowing binder determines both the typed metadata row and the token observed
 at every supplied reference path in the copied case body. -/

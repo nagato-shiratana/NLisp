@@ -86,6 +86,17 @@ private theorem range_get? (n len : Nat) (h : n < len) :
       · simp [range_length]
       · simp [range_length]
 
+/-- A single runtime-table lookup unfolds independently of the rest of the
+program's erased definition list. -/
+theorem Program.erase_lookup (program : Program) (index : Nat)
+    (bound : index < program.signatures.length) :
+    program.erase.get? index = some
+      (RuntimeDefinition.mk (program.signatures[index]).parameters.length
+        (NLisp.PolyIR.erase (program.definitions ⟨index, bound⟩).body.expression)) := by
+  simp only [Program.erase, List.get?_map]
+  rw [range_get? index program.signatures.length bound]
+  simp [bound]
+
 private theorem zip_length_of_eq {α β : Type} (xs : List α) (ys : List β)
     (h : xs.length = ys.length) : (xs.zip ys).length = xs.length := by
   induction xs generalizing ys with

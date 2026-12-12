@@ -1113,6 +1113,133 @@ theorem copyManyWithMacros_tree_structure
     trees
   exact recursor safe fresh fuel fuelEnough
 
+/-- Macro-aware counterpart of `copyWithMacros_tree_structure`. Under the
+dispatch grammar that also admits registered, unsubstituted macro calls,
+the production copier succeeds with a counter-neutral result and returns the
+corresponding structural relation. This is the forward success direction
+needed to transport accepted macro steps across binding realizations. -/
+theorem copyWithMacros_macroAware_tree_structure
+    (macros : List String) (holes : Holes) (renames : Renames) (origin : Nat)
+    (tree : Tree) (safe : MacroAwareCopyTreeSafe macros holes tree) :
+    ∀ fresh fuel, referenceTreeFuel tree ≤ fuel →
+      ∃ copied, copyWithMacros macros fuel origin holes renames fresh tree =
+        some (copied, fresh) ∧
+        CopierCopyTree macros holes renames origin tree copied := by
+  let treeMotive := fun tree : Tree =>
+    MacroAwareCopyTreeSafe macros holes tree →
+      ∀ fresh fuel, referenceTreeFuel tree ≤ fuel →
+        ∃ copied, copyWithMacros macros fuel origin holes renames fresh tree =
+          some (copied, fresh) ∧ CopierCopyTree macros holes renames origin tree copied
+  let listMotive := fun items : List Tree =>
+    ∀ pre suffix, items = pre ++ suffix →
+      MacroAwareCopyTreesSafe macros holes suffix →
+      ∀ fresh fuel, referenceListFuel suffix ≤ fuel →
+        ∃ copies, copyManyWithMacros macros fuel origin holes renames fresh suffix =
+          some (copies, fresh) ∧ CopierCopyTrees macros holes renames origin suffix copies
+  have recursor := Tree.rec (motive_1 := treeMotive) (motive_2 := listMotive)
+    (fun atom _ => by
+      intro fresh fuel fuelEnough
+      exact copyWithMacros_atom_structural macros holes renames origin fresh atom fuel
+        (by simp [referenceTreeFuel, treeNodeCount] at fuelEnough ⊢; omega))
+    (fun items childrenIH safe => by
+      intro fresh fuel fuelEnough
+      cases safe with
+      | ordinaryList items dispatch childrenSafe =>
+          cases fuel with
+          | zero => simp [referenceTreeFuel, treeNodeCount_list] at fuelEnough; omega
+          | succ fuel =>
+              have childrenBound : referenceListFuel items ≤ fuel := by
+                rw [referenceTreeFuel_list] at fuelEnough
+                omega
+              obtain ⟨copies, childrenCopied, childrenRelation⟩ :=
+                childrenIH [] items rfl childrenSafe fresh fuel childrenBound
+              have childrenCopied' : (operations macros fuel).copyMany origin holes
+                  renames fresh items = some (copies, fresh) := by
+                simpa [copyManyWithMacros] using childrenCopied
+              have copied : copyWithMacros macros (fuel + 1) origin holes renames fresh
+                  (.list items) = some (.list copies, fresh) := by
+                change (operations macros (fuel + 1)).copy origin holes renames fresh
+                  (.list items) = _
+                rw [copyNeutralList_uses_copyMany macros fuel origin holes renames fresh
+                  items dispatch]
+                simp [childrenCopied']
+              exact ⟨.list copies, copied,
+                CopierCopyTree.ordinaryList items copies dispatch childrenRelation⟩
+      | macroCall head arguments known headNotHole childrenSafe =>
+          cases fuel with
+          | zero => simp [referenceTreeFuel, treeNodeCount_list] at fuelEnough; omega
+          | succ fuel =>
+              have argumentsBound : referenceListFuel arguments ≤ fuel := by
+                rw [referenceTreeFuel_list, referenceListFuel_cons] at fuelEnough
+                simp [referenceTreeFuel] at fuelEnough
+                omega
+              obtain ⟨copies, argumentsCopied, argumentsRelation⟩ :=
+                childrenIH [.atom head] arguments rfl childrenSafe fresh fuel argumentsBound
+              have copied : copyWithMacros macros (fuel + 1) origin holes renames fresh
+                  (.list (.atom head :: arguments)) =
+                    some (.list (.atom { head with origin := some origin } :: copies), fresh) :=
+                copyWithMacros_preserves_root_macro_call macros fuel origin holes renames
+                  fresh fresh head arguments copies known headNotHole argumentsCopied
+              exact ⟨.list (.atom { head with origin := some origin } :: copies), copied,
+                CopierCopyTree.macroCall head arguments copies known headNotHole
+                  argumentsRelation⟩)
+    (by
+      intro pre suffix split suffixSafe fresh fuel fuelEnough
+      cases pre with
+      | nil =>
+          simp at split
+          subst suffix
+          cases fuel with
+          | zero => simp [referenceListFuel, treeListNodeCount] at fuelEnough
+          | succ fuel => exact ⟨[], by simp [copyManyWithMacros, operations],
+              CopierCopyTrees.nil⟩
+      | cons p ps => simp at split)
+    (fun head tail headIH tailIH => by
+      intro pre suffix split suffixSafe fresh fuel fuelEnough
+      cases pre with
+      | nil =>
+          simp at split
+          subst suffix
+          cases suffixSafe with
+          | cons _ _ headSafe tailSafe =>
+              cases fuel with
+              | zero => simp [referenceListFuel, treeListNodeCount] at fuelEnough
+              | succ fuel =>
+                  rw [referenceListFuel_cons] at fuelEnough
+                  have headPositive : 0 < referenceTreeFuel head := by
+                    cases head <;> simp [referenceTreeFuel, treeNodeCount,
+                      treeNodeCount_list]
+                  have tailPositive : 0 < referenceListFuel tail := by
+                    simp [referenceListFuel]
+                  have headBound : referenceTreeFuel head ≤ fuel := by omega
+                  have tailBound : referenceListFuel tail ≤ fuel := by omega
+                  obtain ⟨headCopy, headCopied, headRelation⟩ :=
+                    headIH headSafe fresh fuel headBound
+                  obtain ⟨tailCopies, tailCopied, tailRelation⟩ :=
+                    tailIH [] tail rfl tailSafe fresh fuel tailBound
+                  refine ⟨headCopy :: tailCopies, ?_,
+                    CopierCopyTrees.cons head headCopy tail tailCopies
+                      headRelation tailRelation⟩
+                  have headCopied' : (operations macros fuel).copy origin holes renames
+                      fresh head = some (headCopy, fresh) := by
+                    simpa [copyWithMacros] using headCopied
+                  have tailCopied' : (operations macros fuel).copyMany origin holes renames
+                      fresh tail = some (tailCopies, fresh) := by
+                    simpa [copyManyWithMacros] using tailCopied
+                  change (do
+                    let (head', next) ← (operations macros fuel).copy origin holes renames
+                      fresh head
+                    let (tail', final) ← (operations macros fuel).copyMany origin holes
+                      renames next tail
+                    pure (head' :: tail', final)) = _
+                  simp [headCopied', tailCopied']
+      | cons p ps =>
+          simp only [List.cons_append, List.nil_append] at split
+          cases split with
+          | refl => exact tailIH ps suffix rfl suffixSafe fresh fuel fuelEnough)
+    tree safe
+  exact recursor
+
 /-- Single-tree version used at a macro-step boundary. It exposes the actual
 copier output relation while keeping the ordinary-dispatch side condition
 explicit. -/

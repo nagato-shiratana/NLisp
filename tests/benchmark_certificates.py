@@ -30,6 +30,7 @@ class BenchmarkCertificateMetrics(unittest.TestCase):
     def test_shared_rule_footprint_metrics(self):
         proof = (
             "-- shared-dag-entry-count: 1\n"
+            "-- shared-dag-model-bits: 43\n"
             "-- shared-rule-dependency-count: 1\n"
             "theorem certificate_rule_footprint_fresh_checked :=\n"
             "  checkSharedDAGWithExtractedRuleFootprintFresh rules certificate\n"
@@ -50,7 +51,25 @@ class BenchmarkCertificateMetrics(unittest.TestCase):
 
         self.assertEqual(metrics["shared_rule_dependency_count"], 1)
         self.assertEqual(metrics["shared_rule_dependency_source_bits"], 0)
+        self.assertEqual(metrics["shared_dag_model_bits"], 43)
         self.assertEqual(metrics["checker_steps"], 1)
+
+    def test_shared_dag_structural_bit_model_matches_lean_regression(self):
+        entries = [
+            {"tag": "refl", "tree": [{"atom": "λ", "origin": None,
+                                           "token_identity": 7}]},
+            {"tag": "macroStep", "origin": 2, "fuel": 4, "fresh": 0,
+             "final": 1, "rule": [{"atom": "m", "origin": 0,
+                                      "token_identity": 3}],
+             "input": [{"atom": "λ", "origin": None, "token_identity": 7}],
+             "output": [{"atom": "z", "origin": 1, "token_identity": 10}]},
+            {"tag": "congList", "pre": [[{"atom": "λ", "origin": None,
+                                             "token_identity": 7}]],
+             "suffix": [], "child": 1},
+            {"tag": "trans", "first": 1, "second": 2},
+        ]
+        measured = verify_lean.shared_dag_model_bits(entries)
+        self.assertEqual(measured, 198)
 
     def test_tree_checker_steps_count_certificate_nodes(self):
         proof = (

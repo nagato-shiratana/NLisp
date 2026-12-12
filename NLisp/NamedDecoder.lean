@@ -451,6 +451,79 @@ def letParts : List Node → Option (List Nat × List Node)
     pure (id :: ids, value :: values)
   | _ => none
 
+/-- The nth decoded parallel-let binder and initializer come from the same
+source binding row. This positional fact connects the decoder's reversed
+identity environment, the typed binding reader's ordered columns, and
+source-level path extraction without relying on binder spelling. -/
+theorem letParts_get?_source_row {bindings : List Node} {ids : List Nat}
+    {values : List Node} (decoded : letParts bindings = some (ids, values))
+    (index identity : Nat) (value : Node)
+    (identityAt : ids.get? index = some identity)
+    (valueAt : values.get? index = some value) :
+    ∃ binderNode typeNode,
+      bindings.get? index = some (.list [.list [binderNode, typeNode], value]) ∧
+      binder binderNode = some identity := by
+  induction bindings generalizing ids values index with
+  | nil =>
+    simp [letParts] at decoded
+    rcases decoded with ⟨rfl, rfl⟩
+    simp at identityAt
+  | cons row tail ih =>
+    cases row with
+    | atom atom selected => simp [letParts] at decoded
+    | list rowItems =>
+      cases rowItems with
+      | nil => simp [letParts] at decoded
+      | cons pair rest =>
+        cases pair with
+        | atom atom selected => simp [letParts] at decoded
+        | list pairItems =>
+          cases pairItems with
+          | nil => simp [letParts] at decoded
+          | cons binderNode pairRest =>
+            cases pairRest with
+            | nil => simp [letParts] at decoded
+            | cons typeNode pairExtra =>
+              cases pairExtra with
+              | cons extra extraTail => simp [letParts] at decoded
+              | nil =>
+                cases rest with
+                | nil => simp [letParts] at decoded
+                | cons valueNode bindingTail =>
+                  cases bindingTail with
+                  | cons extra extraTail => simp [letParts] at decoded
+                  | nil =>
+                    cases binderResult : binder binderNode with
+                    | none => simp [letParts, binderResult] at decoded
+                    | some binderIdentity =>
+                      cases tailResult : letParts tail with
+                      | none => simp [letParts, binderResult, tailResult] at decoded
+                      | some tailParts =>
+                        rcases tailParts with ⟨tailIds, tailValues⟩
+                        have decodedColumns :
+                            (binderIdentity :: tailIds, valueNode :: tailValues) =
+                              (ids, values) := by
+                          simpa [letParts, binderResult, tailResult] using decoded
+                        have idsAligned : binderIdentity :: tailIds = ids :=
+                          congrArg Prod.fst decodedColumns
+                        have valuesAligned : valueNode :: tailValues = values :=
+                          congrArg Prod.snd decodedColumns
+                        rw [← idsAligned] at identityAt
+                        rw [← valuesAligned] at valueAt
+                        cases index with
+                        | zero =>
+                          simp at identityAt valueAt
+                          cases identityAt
+                          cases valueAt
+                          exact ⟨binderNode, typeNode, rfl, binderResult⟩
+                        | succ index =>
+                          simp only [List.get?_cons_succ] at identityAt valueAt
+                          obtain ⟨sourceBinderNode, sourceTypeNode,
+                            sourceRow, sourceBinder⟩ :=
+                            ih tailResult index identityAt valueAt
+                          exact ⟨sourceBinderNode, sourceTypeNode,
+                            by simpa [List.get?] using sourceRow, sourceBinder⟩
+
 /-- Typed binding reading and named let parsing preserve the same binder and
 initializer sequences. -/
 theorem letParts_of_readBindings
@@ -503,6 +576,28 @@ theorem letParts_of_readBindings
                       | cons extra extraTail =>
                         simp [ExpansionLowering.readBindings] at parsed
                   | cons extra extraTail => simp [ExpansionLowering.readBindings] at parsed
+
+/-- A typed parallel-let reader result at index `i` and the named decoder's
+initializer column at `i` identify one shared source binder row. The parsed
+type is retained in the result alongside that row and identity. -/
+theorem readBindings_get?_source_row {fuel : Nat} {variables : List String}
+    {bindings : List Node} {parameters : List (Nat × NLisp.Surface.Ty)}
+    {values : List Node}
+    (parsed : ExpansionLowering.readBindings fuel variables bindings =
+      some (parameters, values))
+    (index identity : Nat) (type : NLisp.Surface.Ty) (value : Node)
+    (parameterAt : parameters.get? index = some (identity, type))
+    (valueAt : values.get? index = some value) :
+    ∃ binderNode typeNode,
+      bindings.get? index = some (.list [.list [binderNode, typeNode], value]) ∧
+      binder binderNode = some identity ∧
+      parameters.get? index = some (identity, type) := by
+  have identityAt : (parameters.map Prod.fst).get? index = some identity := by
+    simpa using congrArg (Option.map Prod.fst) parameterAt
+  obtain ⟨binderNode, typeNode, rowAt, binderAt⟩ :=
+    letParts_get?_source_row (letParts_of_readBindings parsed)
+      index identity value identityAt valueAt
+  exact ⟨binderNode, typeNode, rowAt, binderAt, parameterAt⟩
 
 theorem letParts_lengths {bindings : List Node} {ids : List Nat} {values : List Node}
     (decoded : letParts bindings = some (ids, values)) : ids.length = values.length := by
@@ -632,7 +727,7 @@ private def decodeLetManyStep (decode : Node → Option Expr)
   let body ← decode body
   pure (.letMany ids initializers body)
 
-private def decodeMatchListStep (decode : Node → Option Expr)
+def decodeMatchListStep (decode : Node → Option Expr)
     (empty head tail full : Node) : Option (Expr × Nat × Nat × Expr) := do
   let emptyValue ← decode empty
   let headIdentity ← binder head
@@ -853,6 +948,41 @@ def decodeExprs : Nat → List Header → List Node → Option (List Expr)
     | [] => some []
     | node :: tail => return (← decodeExpr fuel headers node) :: (← decodeExprs fuel headers tail)
 end
+
+/-- A lexical identifier with no matching global or primitive identity falls
+back to the source-selected local identity. This equation is the leaf rule
+used by compositional certificate generation. -/
+theorem decodeExpr_atom_local_of_facts
+    {fuel : Nat} {headers : List Header} {atom : CMacroCopy.Atom} {selected : Nat}
+    (notTrue : atom.name ≠ "true") (notFalse : atom.name ≠ "false")
+    (notUnit : atom.name ≠ "unit")
+    (notString : atom.name.startsWith "\"" = false)
+    (notCharacter : atom.name.startsWith "#\\" = false)
+    (notFloat : Lexical.floatLiteral atom.name.toList = false)
+    (notInteger : Lexical.integerLiteral atom.name.toList = false)
+    (identifier : Lexical.identifier atom.name = true)
+    (globalMissing : globalIndex selected headers = none)
+    (primitiveMissing : readPrimitive selected = none) :
+    decodeExpr (fuel + 1) headers (.atom atom selected) = some (.var selected) := by
+  simp [decodeExpr, notTrue, notFalse, notUnit, notString, notCharacter,
+    notFloat, notInteger, identifier, globalMissing, primitiveMissing]
+
+/-- A source-selected global identity takes the global branch of the ordered
+atom decoder once the earlier literal branches are excluded. -/
+theorem decodeExpr_atom_global_of_facts
+    {fuel : Nat} {headers : List Header} {atom : CMacroCopy.Atom}
+    {selected index : Nat}
+    (notTrue : atom.name ≠ "true") (notFalse : atom.name ≠ "false")
+    (notUnit : atom.name ≠ "unit")
+    (notString : atom.name.startsWith "\"" = false)
+    (notCharacter : atom.name.startsWith "#\\" = false)
+    (notFloat : Lexical.floatLiteral atom.name.toList = false)
+    (notInteger : Lexical.integerLiteral atom.name.toList = false)
+    (identifier : Lexical.identifier atom.name = true)
+    (globalFound : globalIndex selected headers = some index) :
+    decodeExpr (fuel + 1) headers (.atom atom selected) = some (.global index) := by
+  simp [decodeExpr, notTrue, notFalse, notUnit, notString, notCharacter,
+    notFloat, notInteger, identifier, globalFound]
 
 /-- A lambda result from the ordered atom decoder must have come through the
 primitive table. Literal, keyword, and global branches cannot produce a
@@ -1692,6 +1822,17 @@ theorem decodeExprChecked_spec {fuel : Nat} {headers : List Header} {node : Node
             simpa [decodeExprChecked, raw, aligned] using decoded
           rw [← resultEq]
           exact ⟨rfl, aligned⟩
+
+/-- Construct the checked decoder result from a compositional raw decoder
+equation and an independently established layout invariant. This direction is
+useful when large expressions are decoded child by child: callers can compose
+raw child equations without normalizing the entire checked decoder at once. -/
+theorem decodeExprChecked_of_decodeExpr_aligned
+    {fuel : Nat} {headers : List Header} {node : Node} {expression : Expr}
+    (decoded : decodeExpr fuel headers node = some expression)
+    (aligned : letLayoutsAligned expression = true) :
+    decodeExprChecked fuel headers node = some expression := by
+  simp [decodeExprChecked, decoded, aligned]
 
 /-- A variable atom that both decodes as a named local and passes the
 typed source check lowers to the same de Bruijn slot. This is the leaf case
@@ -7584,5 +7725,29 @@ theorem decodeExprChecked_bool_shape
       have resultEq : Expr.bool true = named := by
         simpa [decodeExpr, selectedEq, nameEq, notFalse] using decodedAtom
       exact resultEq.symm
+
+/-- Reserved integer atoms have the exact integer constructor in the checked
+named decoder whenever the typed source checker accepts the integer expression. -/
+theorem decodeExprChecked_int_shape
+    {fuel : Nat} {headers : List ExpansionLowering.Header}
+    {variables : List String} {locals : List Nat}
+    {atom : CMacroCopy.Atom} {selected : Nat}
+    {value : Int} {named : Expr}
+    (checked : ExpansionLowering.checkExpr (fuel + 1) headers variables locals false
+      (.atom atom selected) (.int value) = true)
+    (notString : atom.name.startsWith "\"" = false)
+    (notCharacter : atom.name.startsWith "#\\" = false)
+    (decoded : decodeExprChecked (fuel + 1) headers (.atom atom selected) = some named) :
+    named = Expr.int value := by
+  obtain ⟨selectedEq, integerLexical, parsedValue⟩ :=
+    ExpansionLowering.checkExpr_atom_int_inv checked
+  have noKeyword := Lexical.integerLiteral_not_keywords atom.name integerLexical
+  have notFloat := Lexical.integerLiteral_not_floatLiteral atom.name.toList integerLexical
+  have expectedRaw : decodeExpr (fuel + 1) headers (.atom atom selected) =
+      some (.int value) := by
+    simp [decodeExpr, noKeyword.1, noKeyword.2.1, noKeyword.2.2,
+      notString, notCharacter, notFloat, selectedEq, integerLexical, parsedValue]
+  have actualRaw := (decodeExprChecked_spec decoded).1
+  exact Option.some.inj (expectedRaw.symm.trans actualRaw).symm
 
 end NLisp.Named

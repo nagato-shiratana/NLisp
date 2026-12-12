@@ -1609,6 +1609,44 @@ theorem checkTypedBindingUseAtScopedVar_sound (interface : BindingInterface)
       (NLisp.ScopedSyntax.bindingId scope v) accepted).2,
     resolveScopedVariable_type scope v⟩
 
+/-- A declared generated binding is accepted at the head of a typed scope
+when that head carries the token scheduled by the instantiation's fresh base.
+This connects the interface offset, lexical path visibility, typed variable,
+and concrete generated token in one checker result. -/
+theorem checkTypedGeneratedBindingAtHead_complete
+    (interface : BindingInterface) (instantiation : BindingInstantiation)
+    (use : TypedBindingUse) (offset : Nat) (tail : NLisp.ScopedSyntax.Scope)
+    (entry : GeneratedBinding)
+    (entryMember : entry ∈ interface.generated.binders)
+    (entryOffset : entry.offset = offset)
+    (entryName : entry.name = use.name)
+    (entryType : entry.type = use.type)
+    (visible : ScopePathPrefix entry.scopePath use.scopePath)
+    (useBinding : use.binding = .generated offset) :
+    checkTypedBindingUseAtScopedVar interface instantiation use
+      ({ identity := instantiateGeneratedToken instantiation.freshBase offset,
+         type := use.type } :: tail) .zero = true := by
+  have admitted : interface.AdmitsTypedBindingUse use := by
+    simp only [BindingInterface.AdmitsTypedBindingUse, useBinding]
+    exact ⟨entry, entryMember, entryOffset, entryName, entryType, visible⟩
+  have realization :
+      instantiation.Valid use.binding ∧
+        instantiation.realize use.binding =
+          NLisp.ScopedSyntax.bindingId
+            ({ identity := instantiateGeneratedToken instantiation.freshBase offset,
+               type := use.type } :: tail) (show NLisp.ScopedSyntax.Var
+                  (NLisp.ScopedSyntax.types
+                    ({ identity := instantiateGeneratedToken instantiation.freshBase offset,
+                       type := use.type } :: tail)) use.type from .zero) := by
+    simp only [useBinding]
+    simp [BindingInstantiation.Valid, BindingInstantiation.realize,
+      NLisp.ScopedSyntax.bindingId, instantiateGeneratedToken]
+  change checkTypedBindingUseAtIdentity interface instantiation use
+    (instantiateGeneratedToken instantiation.freshBase offset) = true
+  apply checkTypedBindingUseAtIdentity_complete interface instantiation use _ admitted
+  exact ⟨.generated offset, by simpa [useBinding] using realization.1,
+    by simpa [useBinding] using realization.2, useBinding.symm⟩
+
 /-- An accepted typed scoped use identifies the same abstract role as a C
 atom at that token, provided the two realization functions agree for the
 role. This is the local name-resolution-to-template-abstraction bridge. -/
@@ -1754,6 +1792,33 @@ structure WitnessedTypedOccurrenceResolution (instantiation : BindingInstantiati
   annotationOrigin : annotation.origin = originOf entry
   roleValid : instantiation.Valid annotation.binding
   roleRealizes : instantiation.realize annotation.binding = entry.identity
+
+/-- The selected C name entry in a witnessed resolution has the typed
+occurrence's type under the same type-tag interpretation. This follows from
+the occurrence's de Bruijn index and the scope/context agreement; role and
+origin evidence do not affect the type proof. -/
+theorem WitnessedTypedOccurrenceResolution.entry_type
+    (instantiation : BindingInstantiation) (occurrence : TypedVariableOccurrence)
+    (entries : List NLisp.CNameResolution.Entry)
+    (originOf : NLisp.CNameResolution.Entry → Option Nat)
+    (interpret : Nat → NLisp.TypedExpansion.Ty)
+    (resolution : WitnessedTypedOccurrenceResolution instantiation occurrence
+      entries originOf)
+    (scopeMatchesEntries : resolution.annotation.scope =
+      NLisp.CNameResolution.scope interpret entries) :
+    interpret resolution.entry.typeTag = occurrence.type := by
+  have contextsMatch : entries.map (fun entry => interpret entry.typeTag) =
+      occurrence.context := by
+    have scopeTypesMatch := resolution.annotation.scopeTypesMatch
+    rw [scopeMatchesEntries, NLisp.CNameResolution.scope,
+      NLisp.ScopedSyntax.types] at scopeTypesMatch
+    simpa [NLisp.CNameResolution.scope, NLisp.ScopedSyntax.types,
+      Function.comp_def] using scopeTypesMatch
+  obtain ⟨selected, selectedAt, typeMatches⟩ :=
+    typedNameEntryAtVar interpret occurrence.value entries contextsMatch
+  have selectedEq : selected = resolution.entry :=
+    Option.some.inj (selectedAt.symm.trans resolution.entrySelected)
+  simpa [selectedEq] using typeMatches
 
 /-- Enumerate the abstract roles named by an interface. Builtin roles are
 identity-bearing and are supplied separately by the concrete entry. -/
@@ -4211,6 +4276,34 @@ structure GeneratedBindingMetadata where
   type : NLisp.TypedExpansion.Ty
   scopePath : List Nat
 
+/-- A typed de Bruijn occurrence determines the type of the metadata row at
+its corresponding ordered name-environment position. Lexical visibility is
+kept as a separate premise because the typed calculus records context types
+but not source-level scope paths. -/
+theorem typedNameEntryMetadataAtVar
+    (occurrence : TypedVariableOccurrence)
+    (interpret : Nat → NLisp.TypedExpansion.Ty)
+    (entries : List NLisp.CNameResolution.Entry)
+    (metadata : List GeneratedBindingMetadata)
+    (contextsMatch : entries.map (fun entry => interpret entry.typeTag) =
+      occurrence.context)
+    (metadataAtIndex : ∀ (index : Nat) (entry : NLisp.CNameResolution.Entry),
+      entries.get? index = some entry →
+      ∃ item, metadata.get? index = some item ∧
+        item.type = interpret entry.typeTag ∧
+        ScopePathPrefix item.scopePath occurrence.path) :
+    ∃ entry item,
+      entries.get? occurrence.value.index = some entry ∧
+      metadata.get? occurrence.value.index = some item ∧
+      item.type = occurrence.type ∧
+      ScopePathPrefix item.scopePath occurrence.path := by
+  obtain ⟨entry, entryAtIndex, entryType⟩ :=
+    typedNameEntryAtVar interpret occurrence.value entries contextsMatch
+  obtain ⟨item, itemAtIndex, metadataType, visible⟩ :=
+    metadataAtIndex occurrence.value.index entry entryAtIndex
+  exact ⟨entry, item, entryAtIndex, itemAtIndex, metadataType.trans entryType,
+    visible⟩
+
 /-- Extract spelling and declared type from the fixed-arity typed-let binder
 shape `((name Type) initializer)`. The lexical scope path is supplied by the
 syntax traversal; this helper does not guess a path from names. -/
@@ -5468,6 +5561,61 @@ theorem materializedCheckedLet_binders_match_copied_bindings
         _ = generated.binders.map
             (fun binder => instantiateGeneratedToken fresh binder.offset) := by
           simp [Function.comp_def]
+
+/-- A checked let materialization keeps offset and type/scope metadata in
+parallel columns. This positional equality supports descriptor extraction
+for the exact binder selected by the copier, including sparse offsets. -/
+theorem materializedCheckedLet_columns_match
+    (interface result : BindingInterface) {macros : List String}
+    {holes : NLisp.CMacroCopy.Holes} {bindings : List NLisp.CMacroCopy.Tree}
+    (checked : CheckedBindingSchedule macros holes bindings)
+    (scopePath : List Nat) (metadata : List GeneratedBindingMetadata)
+    (extracted : extractLetBindingMetadata scopePath bindings = some metadata)
+    (materialized : materializeCheckedLetBindingInterface interface checked scopePath =
+      some result) :
+    result.generated.binders.map GeneratedBinding.offset =
+        relativeBindingOffsets checked.schedule ∧
+      result.generated.binders.map (fun binder =>
+        GeneratedBindingMetadata.mk binder.name binder.type binder.scopePath) = metadata := by
+  unfold materializeCheckedLetBindingInterface at materialized
+  unfold materializeLetBindingInterface at materialized
+  rw [extracted] at materialized
+  unfold materializeBindingInterface at materialized
+  cases generatedResult : materializeFreshProfile checked.offsetProfile metadata with
+  | none => simp [generatedResult] at materialized
+  | some generated =>
+      simp [generatedResult] at materialized
+      cases materialized
+      have metadataFacts := materializeFreshProfile_metadata checked.offsetProfile
+        metadata generated generatedResult
+      have offsetFacts := materializeFreshProfile_sound checked.offsetProfile
+        metadata generated generatedResult
+      exact ⟨offsetFacts.2, metadataFacts⟩
+
+/-- Pointwise form of the checked-let column theorem. At any binder position,
+the interface descriptor's offset and typed fields are exactly the values in
+the schedule and extracted metadata at that same position. -/
+theorem materializedCheckedLet_descriptor_at_index
+    (interface result : BindingInterface) {macros : List String}
+    {holes : NLisp.CMacroCopy.Holes} {bindings : List NLisp.CMacroCopy.Tree}
+    (checked : CheckedBindingSchedule macros holes bindings)
+    (scopePath : List Nat) (metadata : List GeneratedBindingMetadata)
+    (extracted : extractLetBindingMetadata scopePath bindings = some metadata)
+    (materialized : materializeCheckedLetBindingInterface interface checked scopePath =
+      some result) (index : Nat) :
+    (result.generated.binders.get? index).map GeneratedBinding.offset =
+        (relativeBindingOffsets checked.schedule).get? index ∧
+      (result.generated.binders.get? index).map (fun binder =>
+        GeneratedBindingMetadata.mk binder.name binder.type binder.scopePath) =
+          metadata.get? index := by
+  obtain ⟨offsetsMatch, metadataMatch⟩ :=
+    materializedCheckedLet_columns_match interface result checked scopePath metadata
+      extracted materialized
+  constructor
+  · simpa only [List.get?_map] using congrArg (fun offsets => offsets.get? index)
+      offsetsMatch
+  · simpa only [List.get?_map] using congrArg (fun entries => entries.get? index)
+      metadataMatch
 
 def deriveLetBindingSchedule (macros : List String)
     (holes : NLisp.CMacroCopy.Holes) (bindings : List NLisp.CMacroCopy.Tree) :

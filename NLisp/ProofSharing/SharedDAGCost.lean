@@ -989,6 +989,19 @@ theorem sharedDAGEntriesCostEnvelope_le_quadratic
       exact Nat.add_le_add_left
         (Nat.mul_le_mul_right _ rowCount) _
 
+theorem sharedDAGEntriesCostEnvelope_mono
+    (rules : List (Nat × Tree)) (entries : List SharedDAGEntry)
+    (prefixSmall prefixLarge endpointSmall endpointLarge : Nat)
+    (prefixBound : prefixSmall ≤ prefixLarge)
+    (endpointBound : endpointSmall ≤ endpointLarge) :
+    sharedDAGEntriesCostEnvelope rules prefixSmall endpointSmall entries ≤
+      sharedDAGEntriesCostEnvelope rules prefixLarge endpointLarge entries := by
+  induction entries with
+  | nil => simp [sharedDAGEntriesCostEnvelope]
+  | cons entry tail ih =>
+      simp only [sharedDAGEntriesCostEnvelope]
+      exact Nat.add_le_add (by omega) ih
+
 /-- Successful checking of a shared-DAG certificate is quadratic in its
 encoded bit size under the explicit checker-operation cost model. -/
 theorem checkSharedDAGWithCost_cost_le_quadratic (rules : List (Nat × Tree))
@@ -1032,6 +1045,144 @@ theorem checkSharedDAGWithCost_cost_le_quadratic (rules : List (Nat × Tree))
           change verification.2 ≤ _
           exact Nat.le_trans costBound envelopeBound
 
+/-- Total encoded input size for the current exact-environment DAG checker:
+the explicit rule environment plus the shared certificate table. -/
+noncomputable def sharedDAGCheckInputBits (rules : List (Nat × Tree))
+    (certificate : SharedDAGCertificate) : Nat :=
+  NLisp.CertificateSize.rulesBits rules + sharedDAGBits certificate
+
+/-- Under the documented operation model, the successful exact-environment
+DAG traversal is quadratic in the combined encoded rule and certificate bits.
+The model still treats copier execution and low-level string comparisons as
+unmetered operations, as stated at the module boundary. -/
+theorem checkSharedDAGWithCost_cost_le_quadratic_totalBits
+    (rules : List (Nat × Tree)) (certificate : SharedDAGCertificate)
+    (accepted : (checkSharedDAGWithCost rules certificate).1 = true) :
+    (checkSharedDAGWithCost rules certificate).2 ≤
+      2 * sharedDAGCheckInputBits rules certificate +
+        4 * sharedDAGCheckInputBits rules certificate *
+          sharedDAGCheckInputBits rules certificate := by
+  let totalBits := sharedDAGCheckInputBits rules certificate
+  have certificateBound : sharedDAGBits certificate ≤ totalBits := by
+    change sharedDAGBits certificate ≤
+      NLisp.CertificateSize.rulesBits rules + sharedDAGBits certificate
+    omega
+  have ruleCountBound : rules.length ≤ NLisp.CertificateSize.rulesBits rules :=
+    NLisp.CertificateSize.rules_length_le_bits rules
+  have perEntryBound : rules.length + 4 * sharedDAGBits certificate ≤
+      4 * totalBits := by
+    dsimp [totalBits, sharedDAGCheckInputBits]
+    omega
+  have productBound := Nat.mul_le_mul_left (sharedDAGBits certificate) perEntryBound
+  have productToTotal := Nat.mul_le_mul_right (4 * totalBits) certificateBound
+  have modelBound := checkSharedDAGWithCost_cost_le_quadratic rules certificate accepted
+  calc
+    (checkSharedDAGWithCost rules certificate).2 ≤
+        2 * sharedDAGBits certificate +
+          sharedDAGBits certificate *
+            (rules.length + 4 * sharedDAGBits certificate) := modelBound
+    _ ≤ 2 * totalBits + sharedDAGBits certificate * (4 * totalBits) := by
+      exact Nat.add_le_add
+        (Nat.mul_le_mul_left 2 certificateBound) productBound
+    _ ≤ 2 * totalBits + totalBits * (4 * totalBits) :=
+      Nat.add_le_add_left productToTotal _
+    _ = 2 * totalBits + 4 * totalBits * totalBits := by
+      rw [← Nat.mul_assoc, Nat.mul_comm totalBits 4]
+
+/-- A global envelope also bounds rejected inputs. A failed traversal may
+stop before producing a final summary prefix, so this proof caps every
+intermediate prefix by the initial prefix plus all possible rows and endpoint
+payloads of the unprocessed table. -/
+theorem verifySharedDAGAuxWithCost_le_globalEnvelope
+    (rules : List (Nat × Tree)) (entries : List SharedDAGEntry)
+    (verifiedPrefix : List (VerifiedSummary rules))
+    (root : Option (VerifiedSummary rules)) :
+    (verifySharedDAGAuxWithCost rules entries verifiedPrefix root).2 ≤
+      sharedDAGEntriesCostEnvelope rules
+        (verifiedPrefix.length + entries.length)
+        (verifiedPrefixEndpointNodes verifiedPrefix +
+          sharedDAGEntriesEndpointPayloadNodes entries) entries := by
+  induction entries generalizing verifiedPrefix root with
+  | nil => simp [verifySharedDAGAuxWithCost, sharedDAGEntriesCostEnvelope]
+  | cons entry tail ih =>
+      simp only [verifySharedDAGAuxWithCost]
+      cases checked : verifySharedDAGEntry rules entry verifiedPrefix with
+      | none =>
+          simp only [checked]
+          have rowBound := sharedDAGEntryCheckCost_le_prefixNodeBound
+            rules verifiedPrefix entry
+          have prefixLengthBound : verifiedPrefix.length ≤
+              verifiedPrefix.length + (entry :: tail).length := by omega
+          have endpointBound : verifiedPrefixEndpointNodes verifiedPrefix ≤
+              verifiedPrefixEndpointNodes verifiedPrefix +
+                sharedDAGEntryEndpointPayloadNodes entry +
+                sharedDAGEntriesEndpointPayloadNodes tail := by omega
+          have rowGlobal : sharedDAGEntryCheckCost rules verifiedPrefix entry ≤
+              2 * sharedDAGEntryBits entry + rules.length +
+                2 * (verifiedPrefix.length + (entry :: tail).length) +
+                2 * (verifiedPrefixEndpointNodes verifiedPrefix +
+                  sharedDAGEntriesEndpointPayloadNodes (entry :: tail)) := by
+            simp only [sharedDAGEntriesEndpointPayloadNodes]
+            omega
+          simp only [sharedDAGEntriesCostEnvelope]
+          omega
+      | some summary =>
+          simp only [checked]
+          have tailBound := ih (verifiedPrefix ++ [summary]) (some summary)
+          have endpointGrowth := verifySharedDAGEntry_endpointNodes_le
+            rules entry verifiedPrefix summary checked
+          have endpointCapBound :
+              verifiedPrefixEndpointNodes (verifiedPrefix ++ [summary]) +
+                  sharedDAGEntriesEndpointPayloadNodes tail ≤
+                verifiedPrefixEndpointNodes verifiedPrefix +
+                  sharedDAGEntryEndpointPayloadNodes entry +
+                  sharedDAGEntriesEndpointPayloadNodes tail := by
+            rw [verifiedPrefixEndpointNodes_append_singleton]
+            omega
+          have tailEnvelopeBound := sharedDAGEntriesCostEnvelope_mono rules tail
+            ((verifiedPrefix ++ [summary]).length + tail.length)
+            (verifiedPrefix.length + (entry :: tail).length)
+            (verifiedPrefixEndpointNodes (verifiedPrefix ++ [summary]) +
+              sharedDAGEntriesEndpointPayloadNodes tail)
+            (verifiedPrefixEndpointNodes verifiedPrefix +
+              sharedDAGEntriesEndpointPayloadNodes (entry :: tail))
+            (by simp [List.length_append]; omega) (by
+              simpa [sharedDAGEntriesEndpointPayloadNodes, Nat.add_assoc]
+                using endpointCapBound)
+          have rowBound := sharedDAGEntryCheckCost_le_prefixNodeBound
+            rules verifiedPrefix entry
+          have rowGlobal : sharedDAGEntryCheckCost rules verifiedPrefix entry ≤
+              2 * sharedDAGEntryBits entry + rules.length +
+                2 * (verifiedPrefix.length + (entry :: tail).length) +
+                2 * (verifiedPrefixEndpointNodes verifiedPrefix +
+                  sharedDAGEntriesEndpointPayloadNodes (entry :: tail)) := by
+            simp only [sharedDAGEntriesEndpointPayloadNodes]
+            omega
+          simp only [sharedDAGEntriesCostEnvelope]
+          calc
+            sharedDAGEntryCheckCost rules verifiedPrefix entry +
+                (verifySharedDAGAuxWithCost rules tail
+                  (verifiedPrefix ++ [summary]) (some summary)).2 ≤
+              (2 * sharedDAGEntryBits entry + rules.length +
+                2 * (verifiedPrefix.length + (entry :: tail).length) +
+                2 * (verifiedPrefixEndpointNodes verifiedPrefix +
+                  sharedDAGEntriesEndpointPayloadNodes (entry :: tail))) +
+                sharedDAGEntriesCostEnvelope rules
+                  ((verifiedPrefix ++ [summary]).length + tail.length)
+                  (verifiedPrefixEndpointNodes (verifiedPrefix ++ [summary]) +
+                    sharedDAGEntriesEndpointPayloadNodes tail) tail :=
+              Nat.add_le_add rowGlobal tailBound
+            _ ≤
+              (2 * sharedDAGEntryBits entry + rules.length +
+                2 * (verifiedPrefix.length + (entry :: tail).length) +
+                2 * (verifiedPrefixEndpointNodes verifiedPrefix +
+                  sharedDAGEntriesEndpointPayloadNodes (entry :: tail))) +
+                sharedDAGEntriesCostEnvelope rules
+                  (verifiedPrefix.length + (entry :: tail).length)
+                  (verifiedPrefixEndpointNodes verifiedPrefix +
+                    sharedDAGEntriesEndpointPayloadNodes (entry :: tail)) tail :=
+              Nat.add_le_add_left tailEnvelopeBound _
+
 /-- Recursively accumulate the per-entry cost budget along exactly the same
 verified-prefix path used by the checker. A rejected row is charged before
 the traversal stops, matching `verifySharedDAGAuxWithCost`. -/
@@ -1073,5 +1224,78 @@ theorem checkSharedDAGWithCost_cost_le_budget (rules : List (Nat × Tree))
     (checkSharedDAGWithCost rules certificate).2 ≤
       (verifySharedDAGAuxWithBudget rules certificate.entries [] none).2 := by
   exact verifySharedDAGAuxWithCost_le_budget rules certificate.entries [] none
+
+/-- The same combined-input quadratic bound applies whether the verifier
+accepts or rejects: rows reached before the first rejection are charged, and
+their intermediate summaries stay within the input table's endpoint payload
+budget. -/
+theorem checkSharedDAGWithCost_cost_le_quadratic_totalBits_unconditionally
+    (rules : List (Nat × Tree)) (certificate : SharedDAGCertificate) :
+    (checkSharedDAGWithCost rules certificate).2 ≤
+      2 * sharedDAGCheckInputBits rules certificate +
+        4 * sharedDAGCheckInputBits rules certificate *
+          sharedDAGCheckInputBits rules certificate := by
+  let totalBits := sharedDAGCheckInputBits rules certificate
+  have prefixBound : certificate.entries.length ≤ sharedDAGBits certificate :=
+    sharedDAGEntriesLength_le_bits certificate
+  have endpointBound :
+      sharedDAGEntriesEndpointPayloadNodes certificate.entries ≤
+        sharedDAGBits certificate := by
+    unfold sharedDAGBits
+    calc
+      sharedDAGEntriesEndpointPayloadNodes certificate.entries ≤
+          certificate.entries.foldr
+            (fun entry rest => sharedDAGEntryBits entry + rest) 1 :=
+        sharedDAGEntriesEndpointPayloadNodes_le_bits certificate.entries
+      _ ≤ NLisp.CertificateSize.naturalBits certificate.entries.length +
+          certificate.entries.foldr
+            (fun entry rest => sharedDAGEntryBits entry + rest) 1 :=
+        Nat.le_add_left _ _
+  have globalEnvelope := verifySharedDAGAuxWithCost_le_globalEnvelope rules
+    certificate.entries [] none
+  have envelopeBits := sharedDAGEntriesCostEnvelope_le_quadratic rules certificate
+    certificate.entries.length
+    (sharedDAGEntriesEndpointPayloadNodes certificate.entries)
+    prefixBound endpointBound
+  have envelopeBits' :
+      sharedDAGEntriesCostEnvelope rules
+        (([] : List (VerifiedSummary rules)).length + certificate.entries.length)
+        (verifiedPrefixEndpointNodes ([] : List (VerifiedSummary rules)) +
+          sharedDAGEntriesEndpointPayloadNodes certificate.entries)
+        certificate.entries ≤
+      2 * sharedDAGBits certificate +
+        sharedDAGBits certificate * (rules.length + 4 * sharedDAGBits certificate) := by
+    simpa [verifiedPrefixEndpointNodes] using envelopeBits
+  have certificateCost : (checkSharedDAGWithCost rules certificate).2 ≤
+      2 * sharedDAGBits certificate +
+        sharedDAGBits certificate *
+          (rules.length + 4 * sharedDAGBits certificate) := by
+    change (verifySharedDAGAuxWithCost rules certificate.entries [] none).2 ≤ _
+    exact Nat.le_trans globalEnvelope envelopeBits'
+  have certificateBound : sharedDAGBits certificate ≤ totalBits := by
+    change sharedDAGBits certificate ≤
+      NLisp.CertificateSize.rulesBits rules + sharedDAGBits certificate
+    omega
+  have ruleCountBound : rules.length ≤ NLisp.CertificateSize.rulesBits rules :=
+    NLisp.CertificateSize.rules_length_le_bits rules
+  have perEntryBound : rules.length + 4 * sharedDAGBits certificate ≤
+      4 * totalBits := by
+    dsimp [totalBits, sharedDAGCheckInputBits]
+    omega
+  have productBound := Nat.mul_le_mul_left (sharedDAGBits certificate) perEntryBound
+  have productToTotal := Nat.mul_le_mul_right (4 * totalBits) certificateBound
+  calc
+    (checkSharedDAGWithCost rules certificate).2 ≤
+        2 * sharedDAGBits certificate +
+          sharedDAGBits certificate *
+            (rules.length + 4 * sharedDAGBits certificate) := certificateCost
+    _ ≤ 2 * totalBits + sharedDAGBits certificate * (4 * totalBits) := by
+      exact Nat.add_le_add
+        (Nat.mul_le_mul_left 2 certificateBound) productBound
+    _ ≤ 2 * totalBits + totalBits * (4 * totalBits) :=
+      Nat.add_le_add_left productToTotal _
+    _ = 2 * totalBits + 4 * totalBits * totalBits := by
+      rw [← Nat.mul_assoc, Nat.mul_comm totalBits 4]
+
 
 end NLisp.ProofSharing

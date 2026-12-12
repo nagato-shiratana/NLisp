@@ -84,4 +84,53 @@ theorem sharedDAGEntriesLength_le_bits (certificate : SharedDAGCertificate) :
   unfold sharedDAGBits
   omega
 
+/-- Parametric total size when a shared expansion is accompanied by an
+interface encoding. The current certificate format does not yet serialize
+such an interface, so callers must supply its measured encoded bit count. -/
+noncomputable def sharedDAGBitsWithInterface
+    (certificate : SharedDAGCertificate) (interfaceBits : Nat) : Nat :=
+  sharedDAGBits certificate + interfaceBits
+
+/-- Exact break-even condition for adding an interface encoding to a DAG
+certificate whose base encoding is no larger than the tree certificate. -/
+theorem sharedDAGBitsWithInterface_lt_tree_iff
+    (certificate : SharedDAGCertificate) (interfaceBits treeCertificateBits : Nat)
+    (baseLe : sharedDAGBits certificate ≤ treeCertificateBits) :
+    sharedDAGBitsWithInterface certificate interfaceBits < treeCertificateBits ↔
+      interfaceBits < treeCertificateBits - sharedDAGBits certificate := by
+  unfold sharedDAGBitsWithInterface
+  omega
+
+/-- If the encoded interface consumes at least the base certificate's size
+savings, the interface-bearing shared certificate cannot be smaller. -/
+theorem sharedDAGBitsWithInterface_ge_tree_of_overhead
+    (certificate : SharedDAGCertificate) (interfaceBits treeCertificateBits : Nat)
+    (baseLe : sharedDAGBits certificate ≤ treeCertificateBits)
+    (overhead : treeCertificateBits - sharedDAGBits certificate ≤ interfaceBits) :
+    treeCertificateBits ≤ sharedDAGBitsWithInterface certificate interfaceBits := by
+  unfold sharedDAGBitsWithInterface
+  omega
+
+/-- A singleton reflexivity table contains the same tree payload as the
+legacy reflexivity certificate plus a DAG table header and terminator, so
+proof sharing increases the encoded size when there is no repeated structure.
+-/
+theorem sharedDAG_reflexivity_bits_gt_tree (tree : Tree) :
+    NLisp.CertificateSize.certificateBits (.refl tree) <
+      sharedDAGBits ⟨[.refl tree]⟩ := by
+  have headerPositive := NLisp.CertificateSize.naturalBits_positive 1
+  simp [NLisp.CertificateSize.certificateBits, sharedDAGBits,
+    sharedDAGEntryBits]
+  omega
+
+/-- Adding an interface encoding cannot make the no-sharing singleton case
+smaller; it only increases the DAG representation cost. -/
+theorem sharedDAG_reflexivity_with_interface_bits_gt_tree
+    (tree : Tree) (interfaceBits : Nat) :
+    NLisp.CertificateSize.certificateBits (.refl tree) <
+      sharedDAGBitsWithInterface ⟨[.refl tree]⟩ interfaceBits := by
+  have base := sharedDAG_reflexivity_bits_gt_tree tree
+  unfold sharedDAGBitsWithInterface
+  omega
+
 end NLisp.ProofSharing

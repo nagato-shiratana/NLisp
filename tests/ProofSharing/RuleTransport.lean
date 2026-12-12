@@ -4,6 +4,21 @@ import NLisp.ProofSharing.T1Composition
 
 open NLisp.CMacroCopy NLisp.ProofSharing
 
+example : ∃ copied index offset,
+    patternBinderCopyLookup "y" [⟨"x", none, 1⟩, ⟨"y", none, 2⟩]
+      [⟨"#%nlisp5", none, 17⟩, ⟨"#%nlisp8", none, 26⟩] = some copied ∧
+    ([⟨"#%nlisp5", none, 17⟩, ⟨"#%nlisp8", none, 26⟩] : List Atom).get? index =
+      some copied ∧
+    ([0, 3] : List Nat).get? index = some offset ∧ offset ∈ [0, 3] ∧
+    copied.token = instantiateGeneratedToken 4 offset := by
+  apply patternBinderCopyLookup_profiled_token_offset_index
+    "y" [⟨"x", none, 1⟩, ⟨"y", none, 2⟩]
+    [⟨"#%nlisp5", none, 17⟩, ⟨"#%nlisp8", none, 26⟩] [0, 3] 4
+  · rfl
+  · rfl
+  · decide
+  · decide
+
 private def orderedMatchParameters : List AbstractTree :=
   [.atom ⟨"x", none, .rigid 900⟩, .atom ⟨"y", none, .rigid 901⟩]
 
@@ -1730,6 +1745,25 @@ private def checkedTwoConsMetadata : List GeneratedBindingMetadata :=
   [⟨"x", .integer, [0]⟩, ⟨"xs", .list .integer, [0]⟩,
     ⟨"y", .integer, [1]⟩, ⟨"ys", .list .integer, [1]⟩]
 
+private def checkedTwoConsInstantiation : BindingInstantiation where
+  freshBase := 4
+  externalIdentity := fun slot => 3 * slot + 1
+  rigidIdentities := []
+  external_injective := by
+    intro left right equal
+    change 3 * left + 1 = 3 * right + 1 at equal
+    omega
+  external_source_class := by
+    intro slot
+    change (3 * slot + 1) % 3 = 1
+    omega
+  rigid_source_class := by
+    intro identity member
+    simp at member
+  external_rigid_disjoint := by
+    intro slot identity member
+    simp at member
+
 private def checkedTwoConsInterface : BindingInterface where
   ruleDependencies := []
   holeContracts := []
@@ -1973,7 +2007,12 @@ example : ∃ (body copiedBody : Tree) (patternAtoms copiedAtoms : List Atom),
       (⟨3, "ys", .list .integer, [1]⟩ : GeneratedBinding).offset = 3 ∧
       (⟨3, "ys", .list .integer, [1]⟩ : GeneratedBinding).name = "ys" ∧
       (⟨3, "ys", .list .integer, [1]⟩ : GeneratedBinding).type = item.type ∧
-      (⟨3, "ys", .list .integer, [1]⟩ : GeneratedBinding).scopePath = item.scopePath) := by
+      (⟨3, "ys", .list .integer, [1]⟩ : GeneratedBinding).scopePath = item.scopePath ∧
+      checkTypedBindingUseAtScopedVar checkedTwoConsMaterialized
+        checkedTwoConsInstantiation
+        ⟨.generated 3, "ys", item.type, none, item.scopePath⟩
+        ([⟨instantiateGeneratedToken 4 3, item.type⟩] :
+          NLisp.ScopedSyntax.Scope) .zero = true) := by
   have copied : copyCasesWithMacros [] 24 0 [] [] 4 checkedTwoConsCases =
       some (checkedTwoConsCopied.1, checkedTwoConsCopied.2) := by decide
   have metadataExtracted : extractTypedMatchMetadataFromSources (.list .integer) []
@@ -2036,5 +2075,17 @@ example : ∃ (body copiedBody : Tree) (patternAtoms copiedAtoms : List Atom),
     rcases h with ⟨_, bodyAt⟩
     exact bodyAt.symm
   have tokenExact := bodyToken bodyExact
+  have selectedUseTransport := copyCasesWithMacros_profile_selected_descriptor_typed_use
+    checkedTwoConsMaterialized checkedTwoConsInstantiation 4 "ys" none
+    patternAtoms copiedAtoms checkedTwoConsMetadata 2 2 rfl (by
+      intro selectedAtom localIndex binder selected binderAt
+      obtain ⟨item, itemAt, offsetEq, nameEq, typeEq, scopeEq, _bodyToken⟩ :=
+        selectedResults selectedAtom localIndex binder selected binderAt
+      exact ⟨item, itemAt, offsetEq, nameEq, typeEq, scopeEq⟩)
+  obtain ⟨typedItem, typedItemAt, _typedOffsetEq, _typedNameEq, _typedTypeEq,
+      _typedScopeEq, typedUseAccepted⟩ := selectedUseTransport
+    ⟨"#%nlisp8", none, 26⟩ 1 ⟨3, "ys", .list .integer, [1]⟩ selected binderAt
+  have sameItem : typedItem = item := Option.some.inj (typedItemAt.symm.trans itemAt)
+  subst typedItem
   exact ⟨body, copiedBody, patternAtoms, copiedAtoms, bodyExact, tokenExact,
-    selected, item, itemAt, offsetEq, nameEq, typeEq, scopeEq⟩
+    selected, ⟨item, itemAt, offsetEq, nameEq, typeEq, scopeEq, typedUseAccepted⟩⟩

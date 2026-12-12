@@ -32,7 +32,7 @@ DEFAULT_EXAMPLES = ("factorial", "macros", "polymorphism")
 CERTIFICATE_METRIC_FIELDS = (
     "certificate_bytes", "proof_bits", "proof_body_bits", "tree_certificate_nodes",
     "shared_dag_entries", "shared_syntax_tree_definitions", "shared_syntax_tree_bits",
-    "shared_dag_payload_bits", "shared_rule_dependency_count",
+    "shared_dag_payload_bits", "shared_dag_model_bits", "shared_rule_dependency_count",
     "shared_rule_dependency_source_bits",
     "macro_trace_steps",
     "conversion_events", "environment_sha256", "checker_steps",
@@ -190,6 +190,9 @@ def certificate_metrics(path: pathlib.Path) -> dict[str, object]:
             len(definition.encode("utf-8")) * 8 for definition in shared_tree_definitions),
         "shared_dag_payload_bits": len(dag_payload.group(1).encode("utf-8")) * 8
             if dag_payload else "",
+        "shared_dag_model_bits": int(re.search(
+            r"^-- shared-dag-model-bits: ([0-9]+)$", proof, re.MULTILINE).group(1))
+            if "shared-dag-model-bits:" in proof else "",
         "shared_rule_dependency_count": int(re.search(
             r"^-- shared-rule-dependency-count: ([0-9]+)$", proof, re.MULTILINE).group(1))
             if "shared-rule-dependency-count:" in proof else "",

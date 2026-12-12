@@ -953,6 +953,26 @@ theorem CStep.rootCertificate
         rootInput rootOutput target.fresh) :=
   (CStep.rootLocated rules edge).exists_root
 
+/-- Every successful machine step expands an actual selected redex somewhere
+    in its input tree.  The selected root certificate exposes the rule match,
+    and the termination model classifies that redex as a static call
+    candidate.  The candidate is intentionally not yet claimed to be an edge
+    from a caller template; that requires call-site provenance. -/
+theorem CStep.rootStaticCandidate
+    (rules : List (Nat × Tree)) {source target : ExpansionState}
+    (edge : CStep rules source target) :
+    ∃ (rootInput rootOutput : Tree)
+      (evidence : RootExpansionEvidence rules source.fuel source.fresh
+        rootInput rootOutput target.fresh) (candidate : Nat),
+      StaticCall rules [] rootInput candidate := by
+  obtain ⟨rootInput, rootOutput, evidenceNonempty⟩ := CStep.rootCertificate rules edge
+  let evidence := Classical.choice evidenceNonempty
+  obtain ⟨candidate, staticCandidate⟩ := MacroTermination.macroStep_has_static_call
+    rules evidence.origin source.fuel source.fresh target.fresh evidence.rule rootInput
+    evidence.template rootOutput evidence.holes evidence.member evidence.matched
+    evidence.copied
+  exact ⟨rootInput, rootOutput, evidence, candidate, staticCandidate⟩
+
 theorem stepAtStructural_progressed_expands
     (rules : List (Nat × Tree)) (input : Tree) (fuel fresh : Nat)
     (output : Tree) (final : Nat)
@@ -1411,6 +1431,49 @@ noncomputable def compare (cResult leanResult : RunResult) : Comparison :=
     equal := match c, l with
       | some cTree, some leanTree => decide (cTree = leanTree)
       | _, _ => false }
+
+/-- Comparison outcomes keep operational failures separate from a syntax
+    disagreement.  A mismatch is meaningful only when both evaluators
+    completed and produced a normalized tree. -/
+inductive ComparisonClass where
+  | equal
+  | different
+  | cFuelExhausted
+  | leanFuelExhausted
+  | bothFuelExhausted
+  | cFailed
+  | leanFailed
+  | bothFailed
+  | cFuelLeanFailed
+  | cFailedLeanFuel
+  | cFuelLeanCompleted
+  | cCompletedLeanFuel
+  | cFailedLeanCompleted
+  | cCompletedLeanFailed
+  deriving DecidableEq, Repr
+
+noncomputable def classifyComparison (cResult leanResult : RunResult) : ComparisonClass :=
+  match cResult, leanResult with
+  | .completed c _, .completed lean _ =>
+      if normalize c = normalize lean then .equal else .different
+  | .fuelExhausted _ _, .fuelExhausted _ _ => .bothFuelExhausted
+  | .fuelExhausted _ _, .failed _ _ => .cFuelLeanFailed
+  | .fuelExhausted _ _, .completed _ _ => .cFuelLeanCompleted
+  | .failed _ _, .fuelExhausted _ _ => .cFailedLeanFuel
+  | .failed _ _, .failed _ _ => .bothFailed
+  | .failed _ _, .completed _ _ => .cFailedLeanCompleted
+  | .completed _ _, .fuelExhausted _ _ => .cCompletedLeanFuel
+  | .completed _ _, .failed _ _ => .cCompletedLeanFailed
+
+theorem classifyComparison_equal_iff (cResult leanResult : RunResult)
+    (cTree leanTree : Tree) (cFresh leanFresh : Nat)
+    (cCompleted : cResult = .completed cTree cFresh)
+    (leanCompleted : leanResult = .completed leanTree leanFresh) :
+    classifyComparison cResult leanResult = .equal ↔
+      normalize cTree = normalize leanTree := by
+  subst cResult
+  subst leanResult
+  simp [classifyComparison, beq_iff_eq]
 
 theorem rankStatus_proven_iff (edges : List Edge) (ranks : List Nat) :
     rankStatus edges ranks = .proven ↔ checkRanks edges ranks = true := by

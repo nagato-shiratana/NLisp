@@ -63,6 +63,68 @@ noncomputable def bindingInterfaceBits (interface : BindingInterface) : Nat :=
     freshProfileInterfaceBits interface.generated +
     interfaceTypeListBits interface.inputTypes + interfaceTyBits interface.outputType
 
+private theorem interfaceListBits_length_le {α : Type} (size : α → Nat)
+    (values : List α) (itemPositive : ∀ value, 1 ≤ size value) :
+    values.length ≤ interfaceListBits size values := by
+  have foldLower : values.length + 1 ≤
+      values.foldr (fun value rest => size value + rest) 1 := by
+    induction values with
+    | nil => simp
+    | cons head tail ih =>
+        simp only [List.length_cons, List.foldr]
+        have positive := itemPositive head
+        omega
+  unfold interfaceListBits
+  omega
+
+/-- Every top-level interface list row and generated-binder descriptor costs
+at least one bit. The bound is useful when relating serialized overhead to
+the number of declared dependencies. -/
+theorem bindingInterfaceBits_ge_component_count (interface : BindingInterface) :
+    interface.ruleDependencies.length + interface.holeContracts.length +
+      interface.externalBindings.length + interface.rigidBindings.length +
+      interface.generated.binders.length + interface.inputTypes.length ≤
+        bindingInterfaceBits interface := by
+  have rules := interfaceListBits_length_le ruleDependencyInterfaceBits
+    interface.ruleDependencies (by
+      intro entry
+      unfold ruleDependencyInterfaceBits
+      omega)
+  have holes := interfaceListBits_length_le holeContractInterfaceBits
+    interface.holeContracts (by
+      intro entry
+      unfold holeContractInterfaceBits
+      have tyPositive : 0 < interfaceTyBits entry.type := by
+        cases entry.type <;> simp [interfaceTyBits] <;> omega
+      omega)
+  have externals := interfaceListBits_length_le externalBindingInterfaceBits
+    interface.externalBindings (by
+      intro entry
+      unfold externalBindingInterfaceBits
+      have tyPositive : 0 < interfaceTyBits entry.type := by
+        cases entry.type <;> simp [interfaceTyBits] <;> omega
+      omega)
+  have rigids := interfaceListBits_length_le rigidBindingInterfaceBits
+    interface.rigidBindings (by
+      intro entry
+      unfold rigidBindingInterfaceBits
+      have tyPositive : 0 < interfaceTyBits entry.type := by
+        cases entry.type <;> simp [interfaceTyBits] <;> omega
+      omega)
+  have generated := interfaceListBits_length_le generatedBindingInterfaceBits
+    interface.generated.binders (by
+      intro entry
+      unfold generatedBindingInterfaceBits
+      have tyPositive : 0 < interfaceTyBits entry.type := by
+        cases entry.type <;> simp [interfaceTyBits] <;> omega
+      omega)
+  have inputTypes := interfaceListBits_length_le interfaceTyBits
+    interface.inputTypes (by
+      intro typ
+      cases typ <;> simp [interfaceTyBits] <;> omega)
+  unfold bindingInterfaceBits interfaceTypeListBits freshProfileInterfaceBits
+  omega
+
 theorem bindingInterfaceBits_positive (interface : BindingInterface) :
     0 < bindingInterfaceBits interface := by
   simp only [bindingInterfaceBits]

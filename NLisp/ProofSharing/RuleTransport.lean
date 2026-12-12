@@ -4730,6 +4730,57 @@ theorem patternBinderCopyLookup_profiled_token_offset
                     simp [patternBinderCopyLookup, same, lookupResult],
                   List.mem_cons_of_mem _ offsetMember, tokenEq⟩
 
+/-- The profiled lookup result also identifies its exact column position.
+The index is needed to join a copied binder to metadata materialized in the
+same source order when initializer expansion makes generated offsets sparse. -/
+theorem patternBinderCopyLookup_profiled_token_offset_index
+    (name : String) (sources copies : List Atom) (offsets : List Nat) (fresh : Nat)
+    (copyLength : copies.length = sources.length)
+    (offsetLength : offsets.length = sources.length)
+    (tokenProfile : copies.map Atom.token = offsets.map (instantiateGeneratedToken fresh))
+    (nameMember : name ∈ sources.map Atom.name) :
+    ∃ copied index offset,
+      patternBinderCopyLookup name sources copies = some copied ∧
+      copies.get? index = some copied ∧ offsets.get? index = some offset ∧
+      offset ∈ offsets ∧ copied.token = instantiateGeneratedToken fresh offset := by
+  induction sources generalizing copies offsets with
+  | nil => simp at nameMember
+  | cons source tail ih =>
+      cases copies with
+      | nil => simp at copyLength
+      | cons copied copies =>
+          cases offsets with
+          | nil => simp at offsetLength
+          | cons offset offsets =>
+              have tailCopyLength : copies.length = tail.length := by
+                simp at copyLength
+                omega
+              have tailOffsetLength : offsets.length = tail.length := by
+                simp at offsetLength
+                omega
+              have tokenParts : copied.token :: copies.map Atom.token =
+                  instantiateGeneratedToken fresh offset ::
+                    offsets.map (instantiateGeneratedToken fresh) := by
+                simpa using tokenProfile
+              have headToken := (List.cons.inj tokenParts).1
+              have tailTokens := (List.cons.inj tokenParts).2
+              by_cases same : name = source.name
+              · subst name
+                refine ⟨copied, 0, offset, by simp [patternBinderCopyLookup],
+                  by simp, by simp, ?_, headToken⟩
+                simp
+              · have tailMember : name ∈ tail.map Atom.name := by
+                  simpa [List.map_cons, List.mem_cons, same] using nameMember
+                obtain ⟨tailCopied, index, tailOffset, lookupResult, copiedAt,
+                  offsetAt, offsetBound, tokenEq⟩ :=
+                  ih copies offsets tailCopyLength tailOffsetLength tailTokens tailMember
+                refine ⟨tailCopied, index + 1, tailOffset,
+                  ?_, ?_, ?_, ?_, tokenEq⟩
+                · simp [patternBinderCopyLookup, same, lookupResult]
+                · simpa using copiedAt
+                · simpa using offsetAt
+                · exact List.mem_cons_of_mem _ offsetBound
+
 theorem AtomBindingRows.schedule_length
     {macros : List String} {holes : Holes} {bindings : List Tree}
     {sources : List Atom} {advances : List Nat}
@@ -4780,6 +4831,51 @@ theorem copyBindingsWithMacros_atom_environment_generated_lookup
       lookup_patternBinderRenamePairs_eq name sources copies distinct]
     rw [positionalLookup]
   exact ⟨copied, offset, renameLookup, offsetMember, tokenEq,
+    checked.offsets_lt_total offset offsetMember⟩
+
+/-- Indexed form of generated lookup. It retains the selected source position
+alongside the sparse counter offset, allowing materialized typed metadata to
+be joined by list position rather than by assuming offsets are contiguous. -/
+theorem copyBindingsWithMacros_atom_environment_generated_lookup_index
+    (macros : List String) (fuel origin : Nat) (holes : Holes)
+    (outside names : Renames) (fresh : Nat) (bindings outputs : List Tree)
+    (sources : List Atom) (finalNames : Renames) (final : Nat)
+    (checked : CheckedBindingSchedule macros holes bindings)
+    (rows : AtomBindingRows bindings sources)
+    (distinct : Lexical.distinctNames (sources.map Atom.name) = true)
+    (accepted : copyBindingsWithMacros macros fuel origin holes outside names fresh bindings =
+      some (outputs, finalNames, final))
+    (name : String) (nameMember : name ∈ sources.map Atom.name) :
+    ∃ binder index offset,
+      lookup name finalNames = some binder ∧
+      offset ∈ relativeBindingOffsets checked.schedule ∧
+      (relativeBindingOffsets checked.schedule).get? index = some offset ∧
+      binder.token = instantiateGeneratedToken fresh offset ∧
+      offset < checked.totalAdvance := by
+  obtain ⟨copies, copiedRows, copiesLength, namesShape⟩ :=
+    copyBindingsWithMacros_atom_environment macros fuel origin holes outside names fresh
+      bindings outputs sources finalNames final rows accepted
+  have offsetsLength : (relativeBindingOffsets checked.schedule).length = sources.length := by
+    rw [relativeBindingOffsets_length]
+    exact AtomBindingRows.schedule_length rows checked.valid
+  have tokenProfile : copies.map Atom.token =
+      (relativeBindingOffsets checked.schedule).map (instantiateGeneratedToken fresh) := by
+    calc
+      copies.map Atom.token = bindingTokens outputs :=
+        (AtomBindingRows.bindingTokens copiedRows).symm
+      _ = (relativeBindingOffsets checked.schedule).map
+            (instantiateGeneratedToken fresh) := checked.copy_token_offsets accepted
+  obtain ⟨copied, index, offset, positionalLookup, copiedAt, offsetAt,
+      offsetMember, tokenEq⟩ :=
+    patternBinderCopyLookup_profiled_token_offset_index name sources copies
+      (relativeBindingOffsets checked.schedule) fresh copiesLength offsetsLength
+      tokenProfile nameMember
+  have renameLookup : lookup name finalNames = some copied := by
+    rw [namesShape, copyMacroLookup_append,
+      lookup_patternBinderRenamePairs_eq name sources copies distinct]
+    rw [positionalLookup]
+  exact ⟨copied, index, offset, renameLookup,
+    offsetMember, offsetAt, tokenEq,
     checked.offsets_lt_total offset offsetMember⟩
 
 theorem patternTokens_atom_map (atoms : List Atom) :

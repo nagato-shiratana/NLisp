@@ -67,6 +67,20 @@ example (code : BindingCode) (macros : List String) (origin fresh fuel : Nat)
     holes body safe fuelEnough
 
 example (code : BindingCode) (macros : List String) (origin fresh fuel : Nat)
+    (holes : List (String × AbstractTree))
+    (renames : List (String × AbstractAtom)) (body : AbstractTree)
+    (safe : NeutralCopyTreeSafe macros (instantiateTree code body))
+    (fuelEnough : referenceTreeFuel (instantiateTree code body) ≤ fuel) :
+    copyWithMacros macros fuel origin (instantiateAbstractHoles code holes)
+        (instantiateAbstractRenames code renames) fresh (instantiateTree code body) =
+      some (instantiateTree code
+        (copyAbstractOutputWithEnvironments origin holes renames body), fresh) :=
+  copyWithMacros_abstract_external_environments_instantiates code macros origin fresh
+    fuel holes renames body safe fuelEnough
+
+#print axioms copyWithMacros_abstract_external_environments_instantiates
+
+example (code : BindingCode) (macros : List String) (origin fresh fuel : Nat)
     (holes : List (String × AbstractTree)) (bodies : List AbstractTree)
     (safe : NeutralCopyTreesSafe macros (instantiateAbstractTreeList code bodies))
     (fuelEnough : referenceListFuel (instantiateAbstractTreeList code bodies) ≤ fuel) :
@@ -897,3 +911,118 @@ example (code : BindingCode) (rules : List (Nat × Tree))
 #print axioms verifySharedDAGAux_success_prefix_length
 #print axioms ParameterizedExpansionEdgeData.verifyEntry
 #print axioms verifySharedDAGAux_append_two
+
+example (code : BindingCode) (macros : List String) (origin fresh fuel : Nat)
+    (holes : List (String × AbstractTree))
+    (renames : List (String × AbstractAtom)) (bodies : List AbstractTree)
+    (safe : NeutralCopyTreesSafe macros (instantiateAbstractTreeList code bodies))
+    (fuelEnough : referenceListFuel (instantiateAbstractTreeList code bodies) ≤ fuel) :
+    copyManyWithMacros macros fuel origin (instantiateAbstractHoles code holes)
+        (instantiateAbstractRenames code renames) fresh
+        (instantiateAbstractTreeList code bodies) =
+      some (bodies.map (fun body =>
+        instantiateTree code (copyAbstractOutputWithEnvironments origin holes renames body)),
+        fresh) :=
+  copyManyWithMacros_abstract_external_environments_instantiates code macros origin fresh
+    fuel holes renames bodies safe fuelEnough
+
+#print axioms copyManyWithMacros_abstract_external_environments_instantiates
+
+example (code : BindingCode) (macros : List String) (origin fresh fuel : Nat)
+    (holes : List (String × AbstractTree))
+    (renames : List (String × AbstractAtom)) (body : AbstractTree)
+    (safe : MacroAwareCopyTreeSafe macros (instantiateAbstractHoles code holes)
+      (instantiateTree code body))
+    (macroNamesNotRenamed :
+      MacroNamesNotRenamed macros (instantiateAbstractRenames code renames))
+    (copied : Tree)
+    (accepted : copyWithMacros macros fuel origin (instantiateAbstractHoles code holes)
+      (instantiateAbstractRenames code renames) fresh (instantiateTree code body) =
+        some (copied, fresh)) :
+    copied = instantiateTree code
+      (copyAbstractOutputWithEnvironments origin holes renames body) :=
+  copyWithMacros_abstract_macroaware_environments_instantiates_of_success code macros
+    origin fresh fuel holes renames body safe macroNamesNotRenamed copied accepted
+
+#print axioms copyWithMacros_abstract_macroaware_environments_instantiates_of_success
+
+example (code : BindingCode) (macros : List String) (origin fresh fuel : Nat)
+    (holes : List (String × AbstractTree))
+    (renames : List (String × AbstractAtom)) (body : AbstractTree)
+    (safe : MacroAwareCopyTreeSafe macros (instantiateAbstractHoles code holes)
+      (instantiateTree code body))
+    (macroNamesNotRenamed :
+      MacroNamesNotRenamed macros (instantiateAbstractRenames code renames))
+    (fuelEnough : referenceTreeFuel (instantiateTree code body) ≤ fuel) :
+    copyWithMacros macros fuel origin (instantiateAbstractHoles code holes)
+        (instantiateAbstractRenames code renames) fresh (instantiateTree code body) =
+      some (instantiateTree code
+        (copyAbstractOutputWithEnvironments origin holes renames body), fresh) :=
+  copyWithMacros_abstract_external_environments_macroaware_instantiates code macros origin
+    fresh fuel holes renames body safe macroNamesNotRenamed fuelEnough
+
+#print axioms copyWithMacros_abstract_external_environments_macroaware_instantiates
+#print axioms NLisp.ProofSharing.copyWithMacros_macroAware_tree_structure
+
+example (code : BindingCode) (rules : List (Nat × Tree))
+    (parameters arguments : List AbstractTree) (holes : List (String × AbstractTree))
+    (body : AbstractTree) (fuel : Nat)
+    (selected : (0, instantiateTree code
+      (abstractParameterizedMacroRule parameters body)) ∈ rules)
+    (matchedAbstract : abstractHoleEntries parameters arguments = some holes)
+    (safe : MacroAwareCopyTreeSafe (macroNames rules)
+      (instantiateAbstractHoles code holes) (instantiateTree code body))
+    (fuelEnough : referenceTreeFuel (instantiateTree code body) ≤ fuel) :
+    NLisp.CExpansion.Expands rules
+      (instantiateTree code (abstractParameterizedMacroInput arguments))
+      (instantiateTree code (copyAbstractOutputWithHoles 0 holes body)) :=
+  expands_parameters_macroAware_instantiation_in_environment code rules parameters
+    arguments holes body fuel selected matchedAbstract safe fuelEnough
+
+#print axioms expands_parameters_macroAware_instantiation_in_environment
+
+example (code : BindingCode) (rules : List (Nat × Tree))
+    (parameters : List AbstractTree) (body source target : AbstractTree)
+    (chain : MacroAwareParameterizedExpansionChainInEnvironment code rules
+      parameters body source target) :
+    NLisp.CExpansion.Expands rules (instantiateTree code source)
+      (instantiateTree code target) :=
+  expands_macroAware_parameters_finite_chain_in_environment code rules parameters body
+    source target chain
+
+#print axioms expands_macroAware_parameters_finite_chain_in_environment
+
+noncomputable example (code : BindingCode) (macros : List String)
+    (holes : List (String × AbstractTree)) (tree : AbstractTree)
+    (safe : AbstractMacroAwareCopyTreeSafe macros holes tree) :
+    MacroAwareCopyTreeSafe macros (instantiateAbstractHoles code holes)
+      (instantiateTree code tree) :=
+  safe.instantiate code macros holes tree
+
+#print axioms AbstractMacroAwareCopyTreeSafe.instantiate
+
+example (first second : BindingCode)
+    (abstractRules : List (Nat × AbstractTree))
+    (parameters : List AbstractTree) (body source target : AbstractTree)
+    (chain : MacroAwareParameterizedExpansionChainInEnvironment first
+      (instantiateRuleEnvironment first abstractRules) parameters body source target) :
+    MacroAwareParameterizedExpansionChainInEnvironment second
+      (instantiateRuleEnvironment second abstractRules) parameters body source target :=
+  MacroAwareParameterizedExpansionChainInEnvironment.recode
+    first second abstractRules parameters body source target chain
+
+#print axioms MacroAwareParameterizedExpansionChainInEnvironment.recode
+
+example (first second : BindingCode)
+    (abstractRules : List (Nat × AbstractTree))
+    (parameters : List AbstractTree) (body source target : AbstractTree)
+    (chain : MacroAwareParameterizedExpansionChainInEnvironment first
+      (instantiateRuleEnvironment first abstractRules) parameters body source target) :
+    NLisp.CExpansion.Expands (instantiateRuleEnvironment first abstractRules)
+        (instantiateTree first source) (instantiateTree first target) ∧
+      NLisp.CExpansion.Expands (instantiateRuleEnvironment second abstractRules)
+        (instantiateTree second source) (instantiateTree second target) :=
+  expands_macroAware_parameters_cross_instantiations first second abstractRules
+    parameters body source target chain
+
+#print axioms expands_macroAware_parameters_cross_instantiations

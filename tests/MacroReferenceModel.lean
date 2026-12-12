@@ -23,3 +23,12 @@ example : rankTraceStatus [(1, 0)] [1, 0] [0, 1] = .proven := by
   apply rankTraceStatus_proven
   exact ⟨by simp [Calls], by decide, trivial⟩
 
+example : classifyComparison (.fuelExhausted input 0)
+    (.fuelExhausted input 0) = .bothFuelExhausted := by rfl
+
+example : classifyComparison (.failed input 0) (.failed input 0) = .bothFailed := by rfl
+
+example (cFresh leanFresh : Nat) :
+    classifyComparison (.completed input cFresh) (.completed input leanFresh) = .equal := by
+  simp [classifyComparison]
+

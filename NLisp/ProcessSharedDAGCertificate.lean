@@ -155,6 +155,25 @@ theorem shared_rule_footprint (certificate : CheckedSharedExpansion) :
     (CExpansion.sourceRules 0 certificate.normalized) certificate.localCertificate
     certificate.ruleDependencies certificate.localCertificate_ruleFootprint
 
+/-- Every carried rule dependency decodes back to its ordered typed input
+contracts and result type. The input contracts can be represented as
+zero-based `HoleContract` rows without losing their type sequence. -/
+theorem shared_typed_rule_hole_contracts (certificate : CheckedSharedExpansion) :
+    ∀ dependency, dependency ∈ certificate.ruleDependencies →
+      ∃ info, typedRuleContractInfo? dependency.rule = some info ∧
+        info.macroName = dependency.macroName ∧
+        info.parameterNames.length = dependency.arity ∧
+        info.holeContracts.map HoleContract.type = info.inputTypes ∧
+        SequentialHoleSlotsFrom 0 (info.holeContracts.map HoleContract.slot) := by
+  intro dependency member
+  have checkedFootprint := checkSharedDAGRuleFootprint_sound
+    (CExpansion.sourceRules 0 certificate.normalized) certificate.localCertificate
+    certificate.ruleDependencies certificate.localCertificate_ruleFootprint
+  have contractInfo := (checkedFootprint.2.2 dependency member).1
+  obtain ⟨typedInfo, decoded, nameMatches, arityMatches⟩ := contractInfo
+  exact ⟨typedInfo, decoded, nameMatches, arityMatches,
+    typedInfo.holeContracts_types, typedInfo.holeContracts_slotsSequential⟩
+
 /-- The validated process wrapper can reconstruct a dependency row for every
 macro table row, preserving occurrence order and duplicates. Each row remains
 typed and declared in the normalized source environment. -/

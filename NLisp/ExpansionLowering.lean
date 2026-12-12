@@ -105,6 +105,112 @@ def readBindings : Nat → List String → List Node → Option (List (Nat × Ty
       pure ((id, t) :: rest, value :: values)
     | _ => none
 
+/-- Inverting one successful typed-let row exposes the parsed identity, type,
+and recursive result in source order. -/
+theorem readBindings_row_inv {fuel : Nat} {variables : List String}
+    {idNode typeNode value : Node} {tail : List Node}
+    {parameters : List (Nat × Ty)} {values : List Node}
+    (parsed : readBindings (fuel + 1) variables
+      (.list [.list [idNode, typeNode], value] :: tail) =
+        some (parameters, values)) :
+    ∃ identity type restParameters restValues,
+      binder idNode = some identity ∧
+      readType fuel variables typeNode = some type ∧
+      readBindings fuel variables tail = some (restParameters, restValues) ∧
+      parameters = (identity, type) :: restParameters ∧
+      values = value :: restValues := by
+  cases binderResult : binder idNode with
+  | none => simp [readBindings, binderResult] at parsed
+  | some identity =>
+    cases typeResult : readType fuel variables typeNode with
+    | none => simp [readBindings, binderResult, typeResult] at parsed
+    | some type =>
+      cases tailResult : readBindings fuel variables tail with
+      | none => simp [readBindings, binderResult, typeResult, tailResult] at parsed
+      | some tailRows =>
+        rcases tailRows with ⟨restParameters, restValues⟩
+        have columns : ((identity, type) :: restParameters, value :: restValues) =
+            (parameters, values) := by
+          have parsedEq : some ((identity, type) :: restParameters,
+              value :: restValues) = some (parameters, values) := by
+            simpa [readBindings, binderResult, typeResult, tailResult] using parsed
+          exact Option.some.inj parsedEq
+        have parametersAligned : (identity, type) :: restParameters = parameters :=
+          congrArg Prod.fst columns
+        have valuesAligned : value :: restValues = values := congrArg Prod.snd columns
+        exact ⟨identity, type, restParameters, restValues, by simp [binderResult],
+          by simp [typeResult],
+          by simp [tailResult], parametersAligned.symm, valuesAligned.symm⟩
+
+/-- Any selected successful `readBindings` parameter and initializer point to
+one source row whose type node parses to that parameter type. The fuel index
+accounts for one unit consumed per preceding let row. -/
+theorem readBindings_get?_typed_row {fuel index : Nat} {variables : List String}
+    {bindings : List Node} {parameters : List (Nat × Ty)} {values : List Node}
+    (parsed : readBindings (fuel + index + 1) variables bindings =
+      some (parameters, values))
+    (identity : Nat) (type : Ty) (value : Node)
+    (parameterAt : parameters.get? index = some (identity, type))
+    (valueAt : values.get? index = some value) :
+    ∃ binderNode typeNode,
+      bindings.get? index = some (.list [.list [binderNode, typeNode], value]) ∧
+      binder binderNode = some identity ∧ readType fuel variables typeNode = some type := by
+  induction bindings generalizing fuel parameters values index parameterAt valueAt with
+  | nil =>
+    simp [readBindings] at parsed
+    rcases parsed with ⟨rfl, rfl⟩
+    simp at parameterAt
+  | cons row tail ih =>
+    cases row with
+    | atom atom selected => simp [readBindings] at parsed
+    | list rowItems =>
+      cases rowItems with
+      | nil => simp [readBindings] at parsed
+      | cons pair rest =>
+        cases pair with
+        | atom atom selected => simp [readBindings] at parsed
+        | list pairItems =>
+          cases pairItems with
+          | nil => simp [readBindings] at parsed
+          | cons binderNode pairRest =>
+            cases pairRest with
+            | nil => simp [readBindings] at parsed
+            | cons typeNode pairExtra =>
+              cases pairExtra with
+              | cons extra extraTail => simp [readBindings] at parsed
+              | nil =>
+                cases rest with
+                | nil => simp [readBindings] at parsed
+                | cons valueNode bindingTail =>
+                  cases bindingTail with
+                  | cons extra extraTail => simp [readBindings] at parsed
+                  | nil =>
+                    obtain ⟨binderIdentity, binderType, tailParameters,
+                      tailValues, binderAtHead, typeAtHead, tailParsed,
+                      parametersAtHead, valuesAtHead⟩ :=
+                      readBindings_row_inv (fuel := fuel + index) parsed
+                    rw [parametersAtHead] at parameterAt
+                    rw [valuesAtHead] at valueAt
+                    cases index with
+                    | zero =>
+                      simp at parameterAt valueAt
+                      rcases parameterAt with ⟨rfl, rfl⟩
+                      cases valueAt
+                      exact ⟨binderNode, typeNode, rfl, binderAtHead,
+                        by simpa using typeAtHead⟩
+                    | succ index =>
+                      simp only [List.get?_cons_succ] at parameterAt valueAt
+                      have tailParsedFuel :
+                          readBindings (fuel + index + 1) variables tail =
+                            some (tailParameters, tailValues) := by
+                        simpa only [Nat.add_succ] using tailParsed
+                      obtain ⟨selectedBinder, selectedTypeNode, selectedRow,
+                        selectedIdentity, selectedType⟩ :=
+                        ih tailParsedFuel parameterAt valueAt
+                      exact ⟨selectedBinder, selectedTypeNode,
+                        by simpa [List.get?] using selectedRow,
+                        selectedIdentity, selectedType⟩
+
 structure Header where
   identity : Nat
   variables : List String

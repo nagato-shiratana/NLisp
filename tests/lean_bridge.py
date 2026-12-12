@@ -22,6 +22,15 @@ bridge = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(bridge)
 
 
+def repack_manifest(manifest, proof):
+    payload = bridge.canonical_json(manifest).encode('utf-8')
+    encoded = bridge.base64.b64encode(payload).decode('ascii')
+    lines = ''.join('-- ' + encoded[i:i + 100] + '\n'
+                    for i in range(0, len(encoded), 100))
+    return (bridge.BUNDLE_HEADER + bridge.BUNDLE_HASH + bridge.digest(payload) + '\n' +
+            bridge.BUNDLE_BEGIN + lines + bridge.BUNDLE_END + proof)
+
+
 class LeanBridge(unittest.TestCase):
     def test_lean_timeout_kills_descendant_processes(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -359,8 +368,11 @@ example : NLisp.CExpansion.disjointIntervals [(1, 2), (2, 3)] = true := by decid
                   'CSharedDAGCorrespondence.rules '
                   'CSharedDAGCorrespondence.certificate = true := by decide\n')
         self.assertIn('theorem certificate_rule_footprint_fresh_checked', proof)
+        self.assertRegex(proof, r'-- shared-dag-model-bits: [0-9]+')
         self.assertIn('checkSharedDAGWithExtractedRuleFootprintFresh rules certificate', proof)
-        self.assertNotIn('def ruleFootprint : List RuleDependency', proof)
+        self.assertIn('def ruleFootprint : List RuleDependency', proof)
+        self.assertIn('theorem certificate_supplied_rule_footprint_checked', proof)
+        self.assertIn('checkSharedDAGRuleFootprint rules certificate ruleFootprint', proof)
         result = self.lean(proof)
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
 
@@ -377,11 +389,13 @@ example : NLisp.CExpansion.disjointIntervals [(1, 2), (2, 3)] = true := by decid
             manifest, proof = bridge.unpack_bundle(certificate.read_text(encoding='utf-8'))
             self.assertEqual(manifest['conversion']['expansion_format'], 'shared-dag-v1')
             self.assertIn('CSharedDAGCorrespondence.certificate', proof)
-            self.assertIn('CheckedAutoSharedExpansion', proof)
+            self.assertIn('CheckedSharedExpansion', proof)
+            self.assertIn('ruleDependencies := CSharedDAGCorrespondence.ruleFootprint', proof)
             self.assertNotIn('def certificateNode', proof)
             self.assertIn('theorem certificate_rule_footprint_fresh_checked', proof)
             self.assertIn('checkSharedDAGWithExtractedRuleFootprintFresh rules certificate', proof)
-            self.assertNotIn('def ruleFootprint : List RuleDependency', proof)
+            self.assertIn('def ruleFootprint : List RuleDependency', proof)
+            self.assertIn('theorem certificate_supplied_rule_footprint_checked', proof)
             self.assertIn('theorem source_shared_rule_footprint', proof)
             result = subprocess.run(
                 [sys.executable, str(ROOT / 'tools/verify_lean.py'), '--verify-certificate',
@@ -413,6 +427,83 @@ example : NLisp.CExpansion.disjointIntervals [(1, 2), (2, 3)] = true := by decid
             timeout=PROCESS_REPLAY_TIMEOUT)
         self.assertEqual(result.returncode, 2)
         self.assertIn('cannot be combined with --mode termination', result.stderr)
+
+    def test_shared_dag_conversion_limit_is_unknown_and_publishes_nothing(self):
+        with tempfile.TemporaryDirectory() as directory:
+            certificate = pathlib.Path(directory) / 'LimitedShared.lean'
+            result = subprocess.run(
+                [sys.executable, str(ROOT / 'tools/verify_lean.py'),
+                 str(ROOT / 'examples/macros.nlisp'), '--mode', 'core',
+                 '--expansion-format', 'shared', '--max-conversion-steps', '0',
+                 '--output', str(certificate), '--nlisp', NLISP, '--lake', LAKE],
+                cwd=ROOT, env=ENV, capture_output=True, text=True,
+                timeout=PROCESS_REPLAY_TIMEOUT)
+            self.assertEqual(result.returncode, 7, result.stdout + result.stderr)
+            self.assertIn('Unknown: no certificate issued', result.stderr)
+            self.assertFalse(certificate.exists())
+            c_limited_certificate = pathlib.Path(directory) / 'CExpansionLimited.lean'
+            result = subprocess.run(
+                [sys.executable, str(ROOT / 'tools/verify_lean.py'),
+                 str(ROOT / 'examples/macros.nlisp'), '--mode', 'core',
+                 '--expansion-format', 'shared', '--max-expansions', '0',
+                 '--output', str(c_limited_certificate), '--nlisp', NLISP,
+                 '--lake', LAKE], cwd=ROOT, env=ENV, capture_output=True,
+                text=True, timeout=PROCESS_REPLAY_TIMEOUT)
+            self.assertEqual(result.returncode, 7, result.stdout + result.stderr)
+            self.assertIn('Unknown: no certificate issued', result.stderr)
+            self.assertFalse(c_limited_certificate.exists())
+
+    def test_shared_dag_replay_conversion_policy_limit_is_unknown(self):
+        source = ROOT / 'examples/macros.nlisp'
+        source_bytes = source.read_bytes()
+        document = self.document(source)
+        budget = dict(max_certificate_bytes=4194304, max_conversion_steps=100000)
+        proof, process = bridge.render_proof(
+            document, 'core', budget, shared_expansion=True)
+        certificate_data = bridge.pack_bundle(
+            source_bytes, document, process, proof, 'core', budget, 'shared-dag-v1')
+        manifest, _ = bridge.unpack_bundle(certificate_data)
+        manifest['conversion']['expansion_format'] = 'shared-dag-invalid'
+        malformed_manifest_bundle = repack_manifest(manifest, proof)
+        self.assertIn('.refl ', proof)
+        malformed_proof = proof.replace('.refl ', '.trans 0 0', 1)
+        self.assertNotEqual(malformed_proof, proof)
+        malformed_bundle = bridge.pack_bundle(
+            source_bytes, document, process, malformed_proof, 'core', budget,
+            'shared-dag-v1')
+        with tempfile.TemporaryDirectory() as directory:
+            certificate = pathlib.Path(directory) / 'SharedReplay.lean'
+            certificate.write_text(malformed_bundle, encoding='utf-8')
+            original = certificate.read_bytes()
+            result = subprocess.run(
+                [sys.executable, str(ROOT / 'tools/verify_lean.py'),
+                 '--verify-certificate', str(certificate), '--independent',
+                 '--nlisp', 'NO_SUCH_EXECUTABLE', '--lake', LAKE],
+                cwd=ROOT, env=ENV, capture_output=True,
+                text=True, timeout=PROCESS_REPLAY_TIMEOUT)
+            self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+            self.assertIn('conversion trace or Lean body does not match', result.stderr)
+            self.assertEqual(certificate.read_bytes(), original)
+            result = subprocess.run(
+                [sys.executable, str(ROOT / 'tools/verify_lean.py'),
+                 '--verify-certificate', str(certificate), '--independent',
+                 '--max-conversion-steps', '0', '--nlisp', 'NO_SUCH_EXECUTABLE',
+                 '--lake', LAKE], cwd=ROOT, env=ENV, capture_output=True,
+                text=True, timeout=PROCESS_REPLAY_TIMEOUT)
+            self.assertEqual(result.returncode, 7, result.stdout + result.stderr)
+            self.assertIn('Unknown: no certificate issued', result.stderr)
+            self.assertIn('conversion budget exceeds verifier policy', result.stderr)
+            self.assertEqual(certificate.read_bytes(), original)
+            malformed_manifest = pathlib.Path(directory) / 'MalformedManifest.lean'
+            malformed_manifest.write_text(malformed_manifest_bundle, encoding='utf-8')
+            result = subprocess.run(
+                [sys.executable, str(ROOT / 'tools/verify_lean.py'),
+                 '--verify-certificate', str(malformed_manifest), '--independent',
+                 '--max-conversion-steps', '0', '--nlisp', 'NO_SUCH_EXECUTABLE',
+                 '--lake', LAKE], cwd=ROOT, env=ENV, capture_output=True,
+                text=True, timeout=PROCESS_REPLAY_TIMEOUT)
+            self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+            self.assertIn('invalid expansion certificate format', result.stderr)
 
     def test_scope_keeps_definition_site(self):
         exporter = bridge.Exporter(self.document(ROOT / 'examples/macros.nlisp'))
@@ -477,26 +568,41 @@ def wrong : Embedding Examples.definitionScope Examples.callScope where
     def test_lean_resource_limit_does_not_publish_partial_certificate(self):
         with tempfile.TemporaryDirectory() as directory:
             output = pathlib.Path(directory) / 'Certificate.lean'
-            failure = subprocess.CompletedProcess([], 1, 'maximum recursion depth has been reached', '')
-            with mock.patch.object(bridge.subprocess, 'run', return_value=failure):
-                with self.assertRaises(bridge.UnknownResult):
-                    bridge.verify_certificate('not published', output, LAKE)
-                self.assertFalse(output.exists())
-                output.write_text('earlier certificate')
-                with self.assertRaises(bridge.UnknownResult):
-                    bridge.verify_certificate('not published', output, LAKE)
-                self.assertEqual(output.read_text(), 'earlier certificate')
+            certificate = ('import NLisp\n'
+                           'namespace Demo\n'
+                           'theorem demo : True := True.intro\n'
+                           'end Demo\n')
+            build = subprocess.CompletedProcess([], 0, '', '')
+            version = subprocess.CompletedProcess([], 0, 'Lean (version 4.8.0, Release)\n', '')
+            for existing in (False, True):
+                if existing:
+                    output.write_text('earlier certificate')
+                with mock.patch.object(bridge, 'run_lean_command', side_effect=[
+                        build, version,
+                        bridge.UnknownResult('Lean resource limit: maximum recursion depth')]):
+                    with self.assertRaises(bridge.UnknownResult):
+                        bridge.verify_certificate(certificate, output, LAKE)
+                if existing:
+                    self.assertEqual(output.read_text(), 'earlier certificate')
+                else:
+                    self.assertFalse(output.exists())
             self.assertEqual(sorted(p.name for p in pathlib.Path(directory).iterdir()), ['Certificate.lean'])
 
     def test_killed_lean_process_is_unknown_and_preserves_previous_artifact(self):
         with tempfile.TemporaryDirectory() as directory:
             output = pathlib.Path(directory) / 'Certificate.lean'
             output.write_text('earlier certificate')
+            build = subprocess.CompletedProcess([], 0, '', '')
+            version = subprocess.CompletedProcess([], 0, 'Lean (version 4.8.0, Release)\n', '')
             for status in (-9, 137):
-                failure = subprocess.CompletedProcess([], status, '', '')
-                with mock.patch.object(bridge.subprocess, 'run', return_value=failure):
+                with mock.patch.object(bridge, 'run_lean_command', side_effect=[
+                        build, version,
+                        bridge.UnknownResult(f'Lean process terminated abnormally (status {status})')]):
                     with self.assertRaises(bridge.UnknownResult):
-                        bridge.verify_certificate('not published', output, LAKE)
+                        bridge.verify_certificate(
+                            'import NLisp\nnamespace Demo\n'
+                            'theorem demo : True := True.intro\nend Demo\n',
+                            output, LAKE)
                 self.assertEqual(output.read_text(), 'earlier certificate')
             self.assertEqual([p.name for p in pathlib.Path(directory).iterdir()], ['Certificate.lean'])
 
@@ -536,7 +642,7 @@ def wrong : Embedding Examples.definitionScope Examples.callScope where
             output.write_text('earlier certificate')
             results = [subprocess.CompletedProcess([], 0, '', ''),
                        subprocess.CompletedProcess([], 0, 'Lean (version 4.9.0, Release)\n', '')]
-            with mock.patch.object(bridge.subprocess, 'run', side_effect=results):
+            with mock.patch.object(bridge, 'run_lean_command', side_effect=results):
                 with self.assertRaisesRegex(ValueError, 'actual Lean version'):
                     bridge.verify_certificate('theorem demo : True := True.intro', output, LAKE)
             self.assertEqual(output.read_text(), 'earlier certificate')

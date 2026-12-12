@@ -191,6 +191,289 @@ theorem copyOutputWithHoles_commutes_instantiation (code : BindingCode)
     simp only [List.map_cons]
     rw [headProof, tailProof]
 
+/-- Instantiate a source-level rename environment by realizing each target
+binding while retaining its name and origin. This represents externally
+visible or rigid references already available at the copy boundary; it does
+not model binders introduced during this copy. -/
+def instantiateAbstractRenames (code : BindingCode)
+    (renames : List (String × AbstractAtom)) : Renames :=
+  renames.map fun (name, atom) => (name, instantiateAtom code atom)
+
+theorem lookup_instantiatedAbstractRenames (code : BindingCode)
+    (renames : List (String × AbstractAtom)) (name : String) :
+    lookup name (renames.map (fun (entry : String × AbstractAtom) =>
+      (entry.1, instantiateAtom code entry.2))) =
+      Option.map (instantiateAtom code) (lookup name renames) := by
+  induction renames with
+  | nil => rfl
+  | cons head tail ih =>
+      rcases head with ⟨key, atom⟩
+      simp only [List.map_cons, lookup]
+      by_cases equal : name = key
+      · simp [equal]
+      · simp [equal]
+        exact ih
+
+/-- Exact concrete output for ordinary recursive copying with both rename
+and hole environments. Rename lookup has the same priority as the production
+copier; a renamed reference keeps the occurrence origin and receives the
+environment target's token. -/
+noncomputable def copyOutputWithEnvironments (origin : Nat)
+    (holes : Holes) (renames : Renames) : Tree → Tree :=
+  Tree.rec
+    (motive_1 := fun _ => Tree)
+    (motive_2 := fun _ => List Tree)
+    (fun source =>
+      match lookup source.name renames with
+      | some renamed => Tree.atom ⟨renamed.name, source.origin, renamed.token⟩
+      | none => match lookup source.name holes with
+        | some captured => captured
+        | none => Tree.atom { source with origin := some origin })
+    (fun _ children => Tree.list children)
+    []
+    (fun _ _ head tail => head :: tail)
+
+@[simp] theorem copyOutputWithEnvironments_list (origin : Nat)
+    (holes : Holes) (renames : Renames) (trees : List Tree) :
+    copyOutputWithEnvironments origin holes renames (.list trees) =
+      .list (trees.map (copyOutputWithEnvironments origin holes renames)) := by
+  induction trees with
+  | nil => rfl
+  | cons head tail ih =>
+      have tailEq :
+          Tree.rec_1
+              (motive_1 := fun _ => Tree)
+              (motive_2 := fun _ => List Tree)
+              (fun source =>
+                match lookup source.name renames with
+                | some renamed => Tree.atom ⟨renamed.name, source.origin, renamed.token⟩
+                | none => match lookup source.name holes with
+                  | some captured => captured
+                  | none => Tree.atom { source with origin := some origin })
+              (fun _ children => Tree.list children) []
+              (fun _ _ first rest => first :: rest) tail =
+            List.map (copyOutputWithEnvironments origin holes renames) tail := by
+        have h := ih
+        simp only [copyOutputWithEnvironments] at h
+        exact Tree.list.inj h
+      cases head <;>
+        simp only [Tree.rec_1, List.map_cons, copyOutputWithEnvironments, tailEq]
+
+/-- Abstract output corresponding to `copyOutputWithEnvironments`. The
+abstract rename target supplies the binding role; the source occurrence
+supplies its origin. -/
+noncomputable def copyAbstractOutputWithEnvironments (origin : Nat)
+    (holes : List (String × AbstractTree))
+    (renames : List (String × AbstractAtom)) : AbstractTree → AbstractTree :=
+  AbstractTree.rec
+    (motive_1 := fun _ => AbstractTree)
+    (motive_2 := fun _ => List AbstractTree)
+    (fun source =>
+      match lookup source.name renames with
+      | some renamed => AbstractTree.atom { renamed with origin := source.origin }
+      | none => match lookup source.name holes with
+        | some captured => captured
+        | none => AbstractTree.atom { source with origin := some origin })
+    (fun _ children => AbstractTree.list children)
+    []
+    (fun _ _ head tail => head :: tail)
+
+@[simp] theorem copyAbstractOutputWithEnvironments_list (origin : Nat)
+    (holes : List (String × AbstractTree))
+    (renames : List (String × AbstractAtom)) (trees : List AbstractTree) :
+    copyAbstractOutputWithEnvironments origin holes renames (.list trees) =
+      .list (trees.map (copyAbstractOutputWithEnvironments origin holes renames)) := by
+  induction trees with
+  | nil => rfl
+  | cons head tail ih =>
+      have tailEq :
+          AbstractTree.rec_1
+              (motive_1 := fun _ => AbstractTree)
+              (motive_2 := fun _ => List AbstractTree)
+              (fun source =>
+                match lookup source.name renames with
+                | some renamed => AbstractTree.atom { renamed with origin := source.origin }
+                | none => match lookup source.name holes with
+                  | some captured => captured
+                  | none => AbstractTree.atom { source with origin := some origin })
+              (fun _ children => AbstractTree.list children) []
+              (fun _ _ first rest => first :: rest) tail =
+            List.map (copyAbstractOutputWithEnvironments origin holes renames) tail := by
+        have h := ih
+        simp only [copyAbstractOutputWithEnvironments] at h
+        exact AbstractTree.list.inj h
+      cases head <;>
+        simp only [AbstractTree.rec_1, List.map_cons,
+          copyAbstractOutputWithEnvironments, tailEq]
+
+theorem copyAbstractOutputWithEnvironments_empty_renames (origin : Nat)
+    (holes : List (String × AbstractTree)) (body : AbstractTree) :
+    copyAbstractOutputWithEnvironments origin holes [] body =
+      copyAbstractOutputWithHoles origin holes body := by
+  refine AbstractTree.rec
+    (motive_1 := fun body =>
+      copyAbstractOutputWithEnvironments origin holes [] body =
+        copyAbstractOutputWithHoles origin holes body)
+    (motive_2 := fun bodies =>
+      bodies.map (copyAbstractOutputWithEnvironments origin holes []) =
+        bodies.map (copyAbstractOutputWithHoles origin holes))
+    ?atom ?list (by rfl) ?cons body
+  · intro source
+    simp [copyAbstractOutputWithEnvironments, copyAbstractOutputWithHoles, lookup]
+  · intro children childProof
+    rw [copyAbstractOutputWithEnvironments_list, copyAbstractOutputWithHoles_list]
+    exact congrArg AbstractTree.list childProof
+  · intro head tail headProof tailProof
+    simp only [List.map_cons]
+    rw [headProof, tailProof]
+
+theorem copyOutputWithEnvironments_commutes_instantiation (code : BindingCode)
+    (origin : Nat) (holes : List (String × AbstractTree))
+    (renames : List (String × AbstractAtom)) (body : AbstractTree) :
+    copyOutputWithEnvironments origin (instantiateAbstractHoles code holes)
+        (instantiateAbstractRenames code renames) (instantiateTree code body) =
+      instantiateTree code
+        (copyAbstractOutputWithEnvironments origin holes renames body) := by
+  refine AbstractTree.rec
+    (motive_1 := fun body =>
+      copyOutputWithEnvironments origin (instantiateAbstractHoles code holes)
+          (instantiateAbstractRenames code renames) (instantiateTree code body) =
+        instantiateTree code (copyAbstractOutputWithEnvironments origin holes renames body))
+    (motive_2 := fun bodies =>
+      bodies.map (fun body => copyOutputWithEnvironments origin
+          (instantiateAbstractHoles code holes) (instantiateAbstractRenames code renames)
+          (instantiateTree code body)) =
+        bodies.map (fun body => instantiateTree code
+          (copyAbstractOutputWithEnvironments origin holes renames body)))
+    ?atom ?list (by rfl) ?cons body
+  · intro source
+    change (match lookup source.name (instantiateAbstractRenames code renames) with
+      | some renamed => Tree.atom ⟨renamed.name, source.origin, renamed.token⟩
+      | none => match lookup source.name (instantiateAbstractHoles code holes) with
+        | some captured => captured
+        | none => Tree.atom ⟨source.name, some origin, code.realize source.binding⟩) =
+      instantiateTree code (match lookup source.name renames with
+        | some renamed => AbstractTree.atom { renamed with origin := source.origin }
+        | none => match lookup source.name holes with
+          | some captured => captured
+          | none => AbstractTree.atom { source with origin := some origin })
+    simp only [instantiateAbstractRenames, instantiateAbstractHoles]
+    rw [lookup_instantiatedAbstractRenames, lookup_instantiatedAbstractHoles]
+    cases lookup source.name renames <;> cases lookup source.name holes <;> rfl
+  · intro children childProof
+    rw [instantiateTree_list, copyOutputWithEnvironments_list,
+      copyAbstractOutputWithEnvironments_list, instantiateTree_list,
+      instantiateAbstractTreeList_eq_map, instantiateAbstractTreeList_eq_map]
+    simpa only [List.map_map, Function.comp_def] using congrArg Tree.list childProof
+  · intro head tail headProof tailProof
+    simp only [List.map_cons]
+    rw [headProof, tailProof]
+
+theorem copyOutputWithEnvironmentsList_commutes_instantiation
+    (code : BindingCode) (origin : Nat) (holes : List (String × AbstractTree))
+    (renames : List (String × AbstractAtom)) (bodies : List AbstractTree) :
+    (instantiateAbstractTreeList code bodies).map
+        (copyOutputWithEnvironments origin (instantiateAbstractHoles code holes)
+          (instantiateAbstractRenames code renames)) =
+      bodies.map (fun body => instantiateTree code
+        (copyAbstractOutputWithEnvironments origin holes renames body)) := by
+  rw [instantiateAbstractTreeList_eq_map]
+  induction bodies with
+  | nil => rfl
+  | cons head tail ih =>
+      simp only [List.map_cons]
+      rw [copyOutputWithEnvironments_commutes_instantiation, ih]
+
+mutual
+  theorem copierCopyTree_renames_holes_neutral_output
+      (macros : List String) (holes : Holes) (renames : Renames) (origin : Nat)
+      {source target : Tree}
+      (relation : CopierCopyTree macros holes renames origin source target)
+      (safe : NeutralCopyTreeSafe macros source) :
+      target = copyOutputWithEnvironments origin holes renames source := by
+    cases relation with
+    | renamedAtom source renamed found => simp [copyOutputWithEnvironments, found]
+    | holeAtom source captured renameMiss holeFound =>
+        simp [copyOutputWithEnvironments, renameMiss, holeFound]
+    | literalAtom source renameMiss holeMiss =>
+        simp [copyOutputWithEnvironments, renameMiss, holeMiss]
+    | ordinaryList sources copies dispatch children =>
+        rcases safe with ⟨_dispatch, childrenSafe⟩
+        have childrenEq := copierCopyTrees_renames_holes_neutral_output
+          macros holes renames origin children childrenSafe
+        rw [childrenEq, copyOutputWithEnvironments_list]
+    | macroCall head arguments copies known notSubstituted children =>
+        rcases safe with ⟨dispatch, _⟩
+        simp [counterNeutralListHead, known] at dispatch
+
+  theorem copierCopyTrees_renames_holes_neutral_output
+      (macros : List String) (holes : Holes) (renames : Renames) (origin : Nat)
+      {sources copies : List Tree}
+      (relation : CopierCopyTrees macros holes renames origin sources copies)
+      (safe : NeutralCopyTreesSafe macros sources) :
+      copies = sources.map (copyOutputWithEnvironments origin holes renames) := by
+    cases relation with
+    | nil => rfl
+    | cons source target sources targets head tail =>
+        rcases safe with ⟨headSafe, tailSafe⟩
+        have headEq := copierCopyTree_renames_holes_neutral_output
+          macros holes renames origin head headSafe
+        have tailEq := copierCopyTrees_renames_holes_neutral_output
+          macros holes renames origin tail tailSafe
+        simp [headEq, tailEq]
+end
+
+/-- Production copier transport for an arbitrary explicit rename environment
+and captured-hole table, provided every syntax list takes the ordinary
+recursive dispatch branch. This extends the previous empty-rename theorem to
+external/rigid references while keeping fresh-binder construction outside
+the theorem. -/
+theorem copyWithMacros_abstract_external_environments_instantiates
+    (code : BindingCode) (macros : List String) (origin fresh fuel : Nat)
+    (holes : List (String × AbstractTree))
+    (renames : List (String × AbstractAtom)) (body : AbstractTree)
+    (safe : NeutralCopyTreeSafe macros (instantiateTree code body))
+    (fuelEnough : referenceTreeFuel (instantiateTree code body) ≤ fuel) :
+    copyWithMacros macros fuel origin (instantiateAbstractHoles code holes)
+        (instantiateAbstractRenames code renames) fresh (instantiateTree code body) =
+      some (instantiateTree code
+        (copyAbstractOutputWithEnvironments origin holes renames body), fresh) := by
+  obtain ⟨copied, copiedEq, relation⟩ := copyWithMacros_tree_structure macros
+    (instantiateAbstractHoles code holes) (instantiateAbstractRenames code renames)
+    origin (instantiateTree code body) safe fresh fuel fuelEnough
+  have outputEq := copierCopyTree_renames_holes_neutral_output macros
+    (instantiateAbstractHoles code holes) (instantiateAbstractRenames code renames)
+    origin relation safe
+  rw [outputEq] at copiedEq
+  rw [copyOutputWithEnvironments_commutes_instantiation] at copiedEq
+  exact copiedEq
+
+/-- Sibling-list transport with both captured holes and external rename
+targets. Each tree uses the same boundary environments and binding
+instantiation, and the production list copier's fuel schedule is preserved. -/
+theorem copyManyWithMacros_abstract_external_environments_instantiates
+    (code : BindingCode) (macros : List String) (origin fresh fuel : Nat)
+    (holes : List (String × AbstractTree))
+    (renames : List (String × AbstractAtom)) (bodies : List AbstractTree)
+    (safe : NeutralCopyTreesSafe macros (instantiateAbstractTreeList code bodies))
+    (fuelEnough : referenceListFuel (instantiateAbstractTreeList code bodies) ≤ fuel) :
+    copyManyWithMacros macros fuel origin (instantiateAbstractHoles code holes)
+        (instantiateAbstractRenames code renames) fresh
+        (instantiateAbstractTreeList code bodies) =
+      some (bodies.map (fun body =>
+        instantiateTree code (copyAbstractOutputWithEnvironments origin holes renames body)),
+        fresh) := by
+  obtain ⟨copies, copiedEq, relation⟩ := copyManyWithMacros_tree_structure macros
+    (instantiateAbstractHoles code holes) (instantiateAbstractRenames code renames)
+    origin (instantiateAbstractTreeList code bodies) safe fresh fuel fuelEnough
+  have outputEq := copierCopyTrees_renames_holes_neutral_output macros
+    (instantiateAbstractHoles code holes) (instantiateAbstractRenames code renames)
+    origin relation safe
+  rw [outputEq] at copiedEq
+  rw [copyOutputWithEnvironmentsList_commutes_instantiation] at copiedEq
+  simp only [instantiateAbstractTreeList_eq_map] at copiedEq ⊢
+  exact copiedEq
+
 mutual
   theorem copierCopyTree_empty_environments_origin
       (macros : List String) (origin : Nat) {source target : Tree}
@@ -326,6 +609,70 @@ mutual
             simp [headEq, tailEq]
 end
 
+/-- Registered macro names are protected by macro-call dispatch itself. To
+use the ordinary atom output function for all other occurrences, require that
+the external rename environment does not rename any registered macro name. -/
+def MacroNamesNotRenamed (macros : List String) (renames : Renames) : Prop :=
+  ∀ name, macros.contains name = true → lookup name renames = none
+
+mutual
+  theorem copierCopyTree_macroAware_environments_output
+      (macros : List String) (holes : Holes) (renames : Renames)
+      (origin : Nat) {source target : Tree}
+      (relation : CopierCopyTree macros holes renames origin source target)
+      (safe : MacroAwareCopyTreeSafe macros holes source)
+      (macroNamesNotRenamed : MacroNamesNotRenamed macros renames) :
+      target = copyOutputWithEnvironments origin holes renames source := by
+    cases relation with
+    | renamedAtom source renamed found => simp [copyOutputWithEnvironments, found]
+    | holeAtom source captured renameMiss holeFound =>
+        simp [copyOutputWithEnvironments, renameMiss, holeFound]
+    | literalAtom source renameMiss holeMiss =>
+        simp [copyOutputWithEnvironments, renameMiss, holeMiss]
+    | ordinaryList sources copies dispatch children =>
+        cases safe with
+        | ordinaryList _ _ childrenSafe =>
+            have childrenEq := copierCopyTrees_macroAware_environments_output
+              macros holes renames origin children childrenSafe macroNamesNotRenamed
+            rw [childrenEq, copyOutputWithEnvironments_list]
+        | macroCall head arguments known _ _ =>
+            have impossible : counterNeutralListHead macros (.atom head :: arguments) = true :=
+              dispatch
+            simp [counterNeutralListHead, known] at impossible
+    | macroCall head arguments copies known notSubstituted children =>
+        cases safe with
+        | macroCall _ _ _ _ childrenSafe =>
+            have childrenEq := copierCopyTrees_macroAware_environments_output
+              macros holes renames origin children childrenSafe macroNamesNotRenamed
+            have headRenameMiss := macroNamesNotRenamed head.name known
+            have headHole : lookup head.name holes = none := by
+              cases found : lookup head.name holes <;> simp_all
+            rw [copyOutputWithEnvironments_list]
+            simp [copyOutputWithEnvironments, headRenameMiss, headHole, childrenEq]
+        | ordinaryList _ dispatch _ =>
+            have impossible : counterNeutralListHead macros (.atom head :: arguments) = true :=
+              dispatch
+            simp [counterNeutralListHead, known] at impossible
+
+  theorem copierCopyTrees_macroAware_environments_output
+      (macros : List String) (holes : Holes) (renames : Renames)
+      (origin : Nat) {sources copies : List Tree}
+      (relation : CopierCopyTrees macros holes renames origin sources copies)
+      (safe : MacroAwareCopyTreesSafe macros holes sources)
+      (macroNamesNotRenamed : MacroNamesNotRenamed macros renames) :
+      copies = sources.map (copyOutputWithEnvironments origin holes renames) := by
+    cases relation with
+    | nil => rfl
+    | cons source target sources targets head tail =>
+        cases safe with
+        | cons _ _ headSafe tailSafe =>
+            have headEq := copierCopyTree_macroAware_environments_output
+              macros holes renames origin head headSafe macroNamesNotRenamed
+            have tailEq := copierCopyTrees_macroAware_environments_output
+              macros holes renames origin tail tailSafe macroNamesNotRenamed
+            simp [headEq, tailEq]
+end
+
 theorem copyWithMacros_empty_environments_abstract_tree
     (code : BindingCode) (macros : List String) (origin fresh fuel : Nat)
     (body : AbstractTree)
@@ -435,6 +782,60 @@ theorem copyWithMacros_abstract_external_holes_macroaware_instantiates_of_succes
   rw [outputEq]
   simpa only [instantiateAbstractHoles] using
     (copyOutputWithHoles_commutes_instantiation code origin holes body)
+
+/-- Forward macro-aware instantiation theorem: the dispatch grammar itself and
+the structural fuel bound suffice to prove production copying succeeds, so
+transport no longer assumes a successful copy as an external premise. -/
+theorem copyWithMacros_abstract_external_environments_macroaware_instantiates
+    (code : BindingCode) (macros : List String) (origin fresh fuel : Nat)
+    (holes : List (String × AbstractTree)) (renames : List (String × AbstractAtom))
+    (body : AbstractTree)
+    (safe : MacroAwareCopyTreeSafe macros (instantiateAbstractHoles code holes)
+      (instantiateTree code body))
+    (macroNamesNotRenamed :
+      MacroNamesNotRenamed macros (instantiateAbstractRenames code renames))
+    (fuelEnough : referenceTreeFuel (instantiateTree code body) ≤ fuel) :
+    copyWithMacros macros fuel origin (instantiateAbstractHoles code holes)
+        (instantiateAbstractRenames code renames) fresh (instantiateTree code body) =
+      some (instantiateTree code
+        (copyAbstractOutputWithEnvironments origin holes renames body), fresh) := by
+  obtain ⟨copied, copiedEq, relation⟩ := copyWithMacros_macroAware_tree_structure
+    macros (instantiateAbstractHoles code holes) (instantiateAbstractRenames code renames)
+    origin (instantiateTree code body) safe fresh fuel fuelEnough
+  have outputEq := copierCopyTree_macroAware_environments_output macros
+    (instantiateAbstractHoles code holes) (instantiateAbstractRenames code renames)
+    origin relation safe macroNamesNotRenamed
+  rw [outputEq] at copiedEq
+  rw [copyOutputWithEnvironments_commutes_instantiation] at copiedEq
+  exact copiedEq
+
+/-- Successful copier runs also commute with arbitrary external rename
+targets through nested macro-aware syntax, provided registered macro names
+are absent from the rename domain. Macro-call heads are then protected by
+dispatch while ordinary references follow the explicit rename table. -/
+theorem copyWithMacros_abstract_macroaware_environments_instantiates_of_success
+    (code : BindingCode) (macros : List String) (origin fresh fuel : Nat)
+    (holes : List (String × AbstractTree)) (renames : List (String × AbstractAtom))
+    (body : AbstractTree)
+    (safe : MacroAwareCopyTreeSafe macros (instantiateAbstractHoles code holes)
+      (instantiateTree code body))
+    (macroNamesNotRenamed :
+      MacroNamesNotRenamed macros (instantiateAbstractRenames code renames))
+    (copied : Tree)
+    (accepted : copyWithMacros macros fuel origin (instantiateAbstractHoles code holes)
+      (instantiateAbstractRenames code renames) fresh (instantiateTree code body) =
+        some (copied, fresh)) :
+    copied = instantiateTree code
+      (copyAbstractOutputWithEnvironments origin holes renames body) := by
+  obtain ⟨relation, _finalEq⟩ := copyWithMacros_dispatch_success_structure
+    macros (instantiateAbstractHoles code holes) (instantiateAbstractRenames code renames)
+    origin (instantiateTree code body) safe fresh fuel copied fresh accepted
+  have outputEq := copierCopyTree_macroAware_environments_output macros
+    (instantiateAbstractHoles code holes) (instantiateAbstractRenames code renames)
+    origin relation safe macroNamesNotRenamed
+  rw [outputEq]
+  simpa only [instantiateAbstractHoles, instantiateAbstractRenames] using
+    (copyOutputWithEnvironments_commutes_instantiation code origin holes renames body)
 
 /-- An accepted production `checkStep` whose matched template is
 macro-aware-safe has the exact output prescribed by the abstract
@@ -781,6 +1182,73 @@ theorem expands_parameters_tree_instantiation_in_environment
     (instantiateTree code (copyAbstractOutputWithHoles 0 holes body)) actualHoles
     member matched copied
 
+/-- Environment-general parameterized expansion steps whose templates may
+contain recursively nested registered macro calls. `MacroAwareCopyTreeSafe`
+selects exactly the ordinary-list and protected macro-call dispatch cases;
+the forward copier theorem supplies successful copying from the fuel bound. -/
+theorem checkStep_parameters_macroAware_instantiation_in_environment
+    (code : BindingCode) (rules : List (Nat × Tree))
+    (parameters arguments : List AbstractTree) (holes : List (String × AbstractTree))
+    (body : AbstractTree) (fuel : Nat)
+    (selected : (0, instantiateTree code
+      (abstractParameterizedMacroRule parameters body)) ∈ rules)
+    (matchedAbstract : abstractHoleEntries parameters arguments = some holes)
+    (safe : MacroAwareCopyTreeSafe (macroNames rules)
+      (instantiateAbstractHoles code holes) (instantiateTree code body))
+    (fuelEnough : referenceTreeFuel (instantiateTree code body) ≤ fuel) :
+    ExpansionCertificate.checkStep rules 0 fuel 9 9
+      (instantiateTree code (abstractParameterizedMacroRule parameters body))
+      (instantiateTree code (abstractParameterizedMacroInput arguments))
+      (instantiateTree code (copyAbstractOutputWithHoles 0 holes body)) = true := by
+  have abstractMatched : abstractMatchRule
+      (abstractParameterizedMacroRule parameters body)
+      (abstractParameterizedMacroInput arguments) = some (holes, body) := by
+    simp [abstractMatchRule, abstractParameterizedMacroRule,
+      abstractParameterizedMacroInput, abstractLiteralMacroHead, matchedAbstract]
+  have matched : matchRule
+      (instantiateTree code (abstractParameterizedMacroRule parameters body))
+      (instantiateTree code (abstractParameterizedMacroInput arguments)) =
+      some (instantiateAbstractHoles code holes, instantiateTree code body) := by
+    rw [matchRule_instantiation]
+    simp [abstractMatched]
+  have noMacroRename :
+      MacroNamesNotRenamed (macroNames rules) (instantiateAbstractRenames code []) := by
+    intro name _
+    simp [instantiateAbstractRenames, lookup]
+  have copied := copyWithMacros_abstract_external_environments_macroaware_instantiates
+    code (macroNames rules) 0 9 fuel holes [] body safe noMacroRename fuelEnough
+  have copiedHoles := copied
+  simp only [instantiateAbstractRenames, List.map_nil] at copiedHoles
+  rw [copyAbstractOutputWithEnvironments_empty_renames] at copiedHoles
+  unfold ExpansionCertificate.checkStep
+  rw [matched]
+  simp [selected, copiedHoles]
+
+/-- The nested-macro checker theorem constructs the corresponding concrete
+semantic expansion step in `CExpansion.Expands`. -/
+theorem expands_parameters_macroAware_instantiation_in_environment
+    (code : BindingCode) (rules : List (Nat × Tree))
+    (parameters arguments : List AbstractTree) (holes : List (String × AbstractTree))
+    (body : AbstractTree) (fuel : Nat)
+    (selected : (0, instantiateTree code
+      (abstractParameterizedMacroRule parameters body)) ∈ rules)
+    (matchedAbstract : abstractHoleEntries parameters arguments = some holes)
+    (safe : MacroAwareCopyTreeSafe (macroNames rules)
+      (instantiateAbstractHoles code holes) (instantiateTree code body))
+    (fuelEnough : referenceTreeFuel (instantiateTree code body) ≤ fuel) :
+    Expands rules
+      (instantiateTree code (abstractParameterizedMacroInput arguments))
+      (instantiateTree code (copyAbstractOutputWithHoles 0 holes body)) := by
+  have accepted := checkStep_parameters_macroAware_instantiation_in_environment code
+    rules parameters arguments holes body fuel selected matchedAbstract safe fuelEnough
+  obtain ⟨actualHoles, template, member, matched, copied⟩ :=
+    ExpansionCertificate.checkStep_sound accepted
+  exact Expands.macroStep 0 fuel 9 9
+    (instantiateTree code (abstractParameterizedMacroRule parameters body))
+    (instantiateTree code (abstractParameterizedMacroInput arguments)) template
+    (instantiateTree code (copyAbstractOutputWithHoles 0 holes body)) actualHoles
+    member matched copied
+
 /-- A finite chain of parameterized invocations in one arbitrary production
 rule environment. Each edge records rule membership, the successful abstract
 hole match, full-environment dispatch safety, and sufficient copier fuel;
@@ -828,6 +1296,142 @@ theorem expands_parameters_finite_chain_in_environment (code : BindingCode)
       joins ih =>
       have lastStep := expands_parameters_tree_instantiation_in_environment code rules
         parameters arguments holes body fuel selected matched safe fuelEnough
+      have alignedLast : Expands rules (instantiateTree code middle)
+          (instantiateTree code (copyAbstractOutputWithHoles 0 holes body)) := by
+        rw [joins]
+        exact lastStep
+      exact Expands.trans ih alignedLast
+
+/-- Finite parameterized derivations whose templates may contain recursively
+nested registered macro calls. This mirrors the neutral-list chain while
+using the stronger macro-aware one-step transport theorem at every edge. -/
+def abstractCounterNeutralListHead (macros : List String) :
+    List AbstractTree → Bool
+  | .atom head :: _ =>
+      !(macros.contains head.name) && head.name != "match" &&
+        head.name != "let" && head.name != "lambda"
+  | _ => true
+
+theorem counterNeutralListHead_abstract_instantiation (code : BindingCode)
+    (macros : List String) (items : List AbstractTree) :
+    counterNeutralListHead macros (instantiateAbstractTreeList code items) =
+      abstractCounterNeutralListHead macros items := by
+  rw [instantiateAbstractTreeList_eq_map]
+  cases items with
+  | nil => rfl
+  | cons head tail =>
+      cases head <;>
+        simp [counterNeutralListHead, abstractCounterNeutralListHead,
+          instantiateTree, instantiateAtom]
+
+mutual
+  inductive AbstractMacroAwareCopyTreeSafe (macros : List String)
+      (holes : List (String × AbstractTree)) : AbstractTree → Type where
+    | atom (atom : AbstractAtom) :
+        AbstractMacroAwareCopyTreeSafe macros holes (.atom atom)
+    | ordinaryList (items : List AbstractTree)
+        (dispatch : abstractCounterNeutralListHead macros items = true)
+        (children : AbstractMacroAwareCopyTreesSafe macros holes items) :
+        AbstractMacroAwareCopyTreeSafe macros holes (.list items)
+    | macroCall (head : AbstractAtom) (arguments : List AbstractTree)
+        (known : macros.contains head.name = true)
+        (notSubstituted : (lookup head.name holes).isNone = true)
+        (children : AbstractMacroAwareCopyTreesSafe macros holes arguments) :
+        AbstractMacroAwareCopyTreeSafe macros holes
+          (.list (.atom head :: arguments))
+
+  inductive AbstractMacroAwareCopyTreesSafe (macros : List String)
+      (holes : List (String × AbstractTree)) : List AbstractTree → Type where
+    | nil : AbstractMacroAwareCopyTreesSafe macros holes []
+    | cons (head : AbstractTree) (tail : List AbstractTree)
+        (headSafe : AbstractMacroAwareCopyTreeSafe macros holes head)
+        (tailSafe : AbstractMacroAwareCopyTreesSafe macros holes tail) :
+        AbstractMacroAwareCopyTreesSafe macros holes (head :: tail)
+end
+
+noncomputable def AbstractMacroAwareCopyTreeSafe.instantiate
+    (code : BindingCode) (macros : List String)
+    (holes : List (String × AbstractTree)) (tree : AbstractTree)
+    (safe : AbstractMacroAwareCopyTreeSafe macros holes tree) :
+    MacroAwareCopyTreeSafe macros (instantiateAbstractHoles code holes)
+      (instantiateTree code tree) := by
+  exact AbstractMacroAwareCopyTreeSafe.rec
+    (motive_1 := fun tree _ =>
+      MacroAwareCopyTreeSafe macros (instantiateAbstractHoles code holes)
+        (instantiateTree code tree))
+    (motive_2 := fun trees _ =>
+      MacroAwareCopyTreesSafe macros (instantiateAbstractHoles code holes)
+        (instantiateAbstractTreeList code trees))
+    (fun atom => MacroAwareCopyTreeSafe.atom (instantiateAtom code atom))
+    (fun items dispatch children childrenSafe => by
+      have dispatchConcrete : counterNeutralListHead macros
+          (instantiateAbstractTreeList code items) = true := by
+        rw [counterNeutralListHead_abstract_instantiation]
+        exact dispatch
+      exact MacroAwareCopyTreeSafe.ordinaryList (instantiateAbstractTreeList code items)
+        dispatchConcrete childrenSafe)
+    (fun head arguments known notSubstituted children childrenSafe => by
+      have notSubstitutedConcrete :
+          (lookup (instantiateAtom code head).name
+            (instantiateAbstractHoles code holes)).isNone = true := by
+        cases lookupHead : lookup head.name holes with
+        | none =>
+            simp [instantiateAbstractHoles, instantiateAtom,
+              lookup_instantiatedAbstractHoles, lookupHead]
+        | some value => simp [lookupHead] at notSubstituted
+      exact MacroAwareCopyTreeSafe.macroCall (instantiateAtom code head)
+        (instantiateAbstractTreeList code arguments) known notSubstitutedConcrete
+        childrenSafe)
+    MacroAwareCopyTreesSafe.nil
+    (fun head tail headSafe tailSafe headSafeIH tailSafeIH =>
+      MacroAwareCopyTreesSafe.cons _ _ headSafeIH tailSafeIH)
+    safe
+
+inductive MacroAwareParameterizedExpansionChainInEnvironment (code : BindingCode)
+    (rules : List (Nat × Tree)) (parameters : List AbstractTree)
+    (body : AbstractTree) : AbstractTree → AbstractTree → Prop where
+  | one (arguments : List AbstractTree) (holes : List (String × AbstractTree))
+      (fuel : Nat)
+      (selected : (0, instantiateTree code
+        (abstractParameterizedMacroRule parameters body)) ∈ rules)
+      (matched : abstractHoleEntries parameters arguments = some holes)
+      (safe : AbstractMacroAwareCopyTreeSafe (macroNames rules) holes body)
+      (fuelEnough : referenceTreeFuel (instantiateTree code body) ≤ fuel) :
+      MacroAwareParameterizedExpansionChainInEnvironment code rules parameters body
+        (abstractParameterizedMacroInput arguments)
+        (copyAbstractOutputWithHoles 0 holes body)
+  | append {source middle : AbstractTree}
+      (prior : MacroAwareParameterizedExpansionChainInEnvironment code rules
+        parameters body source middle)
+      (arguments : List AbstractTree) (holes : List (String × AbstractTree))
+      (fuel : Nat)
+      (selected : (0, instantiateTree code
+        (abstractParameterizedMacroRule parameters body)) ∈ rules)
+      (matched : abstractHoleEntries parameters arguments = some holes)
+      (safe : AbstractMacroAwareCopyTreeSafe (macroNames rules) holes body)
+      (fuelEnough : referenceTreeFuel (instantiateTree code body) ≤ fuel)
+      (joins : middle = abstractParameterizedMacroInput arguments) :
+      MacroAwareParameterizedExpansionChainInEnvironment code rules parameters body source
+        (copyAbstractOutputWithHoles 0 holes body)
+
+/-- Every edge of a macro-aware parameterized chain is a production semantic
+step, and abstract endpoint joins compose with `Expands.trans`. -/
+theorem expands_macroAware_parameters_finite_chain_in_environment
+    (code : BindingCode) (rules : List (Nat × Tree))
+    (parameters : List AbstractTree) (body source target : AbstractTree)
+    (chain : MacroAwareParameterizedExpansionChainInEnvironment code rules
+      parameters body source target) :
+    Expands rules (instantiateTree code source) (instantiateTree code target) := by
+  induction chain with
+  | one arguments holes fuel selected matched safe fuelEnough =>
+      exact expands_parameters_macroAware_instantiation_in_environment code rules
+        parameters arguments holes body fuel selected matched
+        (safe.instantiate code (macroNames rules) holes body) fuelEnough
+  | @append source middle prior arguments holes fuel selected matched safe fuelEnough
+      joins ih =>
+      have lastStep := expands_parameters_macroAware_instantiation_in_environment code rules
+        parameters arguments holes body fuel selected matched
+        (safe.instantiate code (macroNames rules) holes body) fuelEnough
       have alignedLast : Expands rules (instantiateTree code middle)
           (instantiateTree code (copyAbstractOutputWithHoles 0 holes body)) := by
         rw [joins]
@@ -1885,6 +2489,63 @@ theorem neutralCopyTreeSafe_instantiate_code_iff (first second : BindingCode)
       Tree.rec, Tree.rec_1]
     apply and_congr headSafe
     simpa only [NeutralCopyTreesSafe, instantiateAbstractTreeList_eq_map] using tailSafe
+
+/-- Recode a macro-aware parameterized chain across two binding realizations.
+Abstract copier safety is retained unchanged, while rule membership, macro
+registration, and fuel bounds agree across the realizations. -/
+theorem MacroAwareParameterizedExpansionChainInEnvironment.recode
+    (first second : BindingCode) (abstractRules : List (Nat × AbstractTree))
+    (parameters : List AbstractTree) (body source target : AbstractTree)
+    (chain : MacroAwareParameterizedExpansionChainInEnvironment first
+      (instantiateRuleEnvironment first abstractRules) parameters body source target) :
+    MacroAwareParameterizedExpansionChainInEnvironment second
+      (instantiateRuleEnvironment second abstractRules) parameters body source target := by
+  induction chain with
+  | one arguments holes fuel selected matched safe fuelEnough =>
+      have selectedSecond := instantiateRuleEnvironment_member_recode first second
+        abstractRules 0 (abstractParameterizedMacroRule parameters body) selected
+      have namesAgree := macroNames_instantiateRuleEnvironment_eq
+        first second abstractRules
+      have safeAtDestination : AbstractMacroAwareCopyTreeSafe
+          (macroNames (instantiateRuleEnvironment second abstractRules)) holes body := by
+        rw [← namesAgree]
+        exact safe
+      have fuelSecond : referenceTreeFuel (instantiateTree second body) ≤ fuel := by
+        rw [← referenceTreeFuel_instantiate_code_eq first second body]
+        exact fuelEnough
+      exact .one arguments holes fuel selectedSecond matched safeAtDestination fuelSecond
+  | @append source middle prior arguments holes fuel selected matched safe fuelEnough
+      joins ih =>
+      have selectedSecond := instantiateRuleEnvironment_member_recode first second
+        abstractRules 0 (abstractParameterizedMacroRule parameters body) selected
+      have namesAgree := macroNames_instantiateRuleEnvironment_eq
+        first second abstractRules
+      have safeAtDestination : AbstractMacroAwareCopyTreeSafe
+          (macroNames (instantiateRuleEnvironment second abstractRules)) holes body := by
+        rw [← namesAgree]
+        exact safe
+      have fuelSecond : referenceTreeFuel (instantiateTree second body) ≤ fuel := by
+        rw [← referenceTreeFuel_instantiate_code_eq first second body]
+        exact fuelEnough
+      exact .append ih arguments holes fuel selectedSecond matched safeAtDestination
+        fuelSecond joins
+
+/-- A macro-aware abstract chain denotes a production expansion in both the
+source and destination binding realizations of its shared rule environment. -/
+theorem expands_macroAware_parameters_cross_instantiations
+    (first second : BindingCode) (abstractRules : List (Nat × AbstractTree))
+    (parameters : List AbstractTree) (body source target : AbstractTree)
+    (chain : MacroAwareParameterizedExpansionChainInEnvironment first
+      (instantiateRuleEnvironment first abstractRules) parameters body source target) :
+    Expands (instantiateRuleEnvironment first abstractRules)
+        (instantiateTree first source) (instantiateTree first target) ∧
+      Expands (instantiateRuleEnvironment second abstractRules)
+        (instantiateTree second source) (instantiateTree second target) := by
+  exact ⟨expands_macroAware_parameters_finite_chain_in_environment first
+      (instantiateRuleEnvironment first abstractRules) parameters body source target chain,
+    expands_macroAware_parameters_finite_chain_in_environment second
+      (instantiateRuleEnvironment second abstractRules) parameters body source target
+      (chain.recode first second abstractRules parameters body source target)⟩
 
 /-- Recode a checked parameterized chain to the second binding realization
 when both concrete rule lists instantiate one shared abstract rule list.

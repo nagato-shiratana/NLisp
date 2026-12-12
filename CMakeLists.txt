@@ -80,6 +80,10 @@ if(BUILD_TESTING)
         ${CMAKE_CURRENT_SOURCE_DIR}/tests/poly_bridge.py $<TARGET_FILE:nlisp> ${NLISP_LAKE})
       set_tests_properties(lean_bridge macro_termination macro_reference_bridge macro_reference_bridge_diagnostics source_reader poly_bridge PROPERTIES
         FIXTURES_REQUIRED lean_library)
+      # Poly bridge verifies three independent examples in both generated and
+      # replay-only modes; each example can require several minutes of Lean
+      # checking on memory-constrained hosts.
+      set_tests_properties(poly_bridge PROPERTIES TIMEOUT 3600)
       set_tests_properties(builtins_run syntax_run global_initialization independent_certificate
         benchmark_certificate_metrics
         lean_bridge macro_termination macro_reference_bridge source_reader poly_bridge PROPERTIES
@@ -97,9 +101,21 @@ if(BUILD_TESTING)
         tests/ProofSharing/InterfaceSize.lean)
       set_tests_properties(lean_proof_sharing_interface_size PROPERTIES
         WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR} FIXTURES_REQUIRED lean_library)
+      add_test(NAME lean_proof_sharing_instantiation_size COMMAND ${NLISP_LAKE} env lean
+        tests/ProofSharing/InstantiationSize.lean)
+      set_tests_properties(lean_proof_sharing_instantiation_size PROPERTIES
+        WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR} FIXTURES_REQUIRED lean_library)
+      add_test(NAME lean_proof_sharing_reuse_certificate_size COMMAND ${NLISP_LAKE} env lean
+        tests/ProofSharing/ReuseCertificateSize.lean)
+      set_tests_properties(lean_proof_sharing_reuse_certificate_size PROPERTIES
+        WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR} FIXTURES_REQUIRED lean_library)
       add_test(NAME lean_proof_sharing_typed_reader_paths COMMAND ${NLISP_LAKE} env lean
         tests/ProofSharing/TypedReaderPaths.lean)
       set_tests_properties(lean_proof_sharing_typed_reader_paths PROPERTIES
+        WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR} FIXTURES_REQUIRED lean_library)
+      add_test(NAME lean_proof_sharing_type_reader_agreement COMMAND ${NLISP_LAKE} env lean
+        tests/ProofSharing/TypeReaderAgreement.lean)
+      set_tests_properties(lean_proof_sharing_type_reader_agreement PROPERTIES
         WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR} FIXTURES_REQUIRED lean_library)
       add_test(NAME lean_proof_sharing_necessity COMMAND ${NLISP_LAKE} env lean
         tests/ProofSharing/Necessity.lean)
@@ -112,6 +128,10 @@ if(BUILD_TESTING)
       add_test(NAME lean_proof_sharing_rule_transport COMMAND ${NLISP_LAKE} env lean
         tests/ProofSharing/RuleTransport.lean)
       set_tests_properties(lean_proof_sharing_rule_transport PROPERTIES
+        WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR} FIXTURES_REQUIRED lean_library)
+      add_test(NAME lean_proof_sharing_generated_scope_transport COMMAND ${NLISP_LAKE} env lean
+        tests/ProofSharing/GeneratedScopeTransport.lean)
+      set_tests_properties(lean_proof_sharing_generated_scope_transport PROPERTIES
         WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR} FIXTURES_REQUIRED lean_library)
       add_test(NAME lean_proof_sharing_reference_tree COMMAND ${NLISP_LAKE} env lean
         tests/ProofSharing/ReferenceTree.lean)

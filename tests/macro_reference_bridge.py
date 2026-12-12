@@ -139,7 +139,10 @@ class MacroReferenceBridge(unittest.TestCase):
     def test_intentional_syntax_mismatch_is_detected(self):
         result = self.run_bridge(ROOT / "examples" / "recursive_expansion.nlisp", "--tamper-result")
         self.assertNotEqual(result.returncode, 0)
-        self.assertFalse(json.loads(result.stdout)["all_equal"])
+        data = json.loads(result.stdout)
+        self.assertFalse(data["all_equal"])
+        self.assertTrue(all(item["classification"] == "different"
+                            for item in data["results"]))
 
     def test_unknown_and_lean_fuel_are_reported_together(self):
         result = self.run_bridge(ROOT / "examples" / "recursive_expansion.nlisp",
@@ -148,6 +151,18 @@ class MacroReferenceBridge(unittest.TestCase):
         data = json.loads(result.stdout)
         self.assertEqual(data["c_status"], "fuel-exhausted")
         self.assertEqual(data["lean_status"], "fuel-exhausted")
+        self.assertEqual(data["classification"], "both-fuel-exhausted")
+
+    def test_c_completed_lean_fuel_exhausted_is_diagnostic_not_mismatch(self):
+        result = self.run_bridge(ROOT / "examples" / "recursive_expansion.nlisp",
+                                 "--fuel", "0")
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        data = json.loads(result.stdout)
+        self.assertTrue(all(item["classification"] ==
+                            "c-completed-lean-fuel-exhausted"
+                            for item in data["results"]))
+        self.assertIsNone(data["all_equal"])
+        self.assertFalse(data["all_comparable"])
 
     def test_rank_unknown_is_diagnostic(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -169,6 +184,7 @@ class MacroReferenceBridge(unittest.TestCase):
         data = json.loads(result.stdout)
         self.assertEqual(data["c_status"], "failed")
         self.assertEqual(data["lean_status"], "failed")
+        self.assertEqual(data["classification"], "both-failed")
 
 
 if __name__ == "__main__":

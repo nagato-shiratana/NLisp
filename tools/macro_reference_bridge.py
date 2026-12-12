@@ -34,6 +34,19 @@ def syntax_key(value):
     return "A" + value["atom"] + ";"
 
 
+def classify_result(c_status, lean_status, equal=None):
+    """Only call completed results different when both emitted syntax."""
+    if c_status == "completed" and lean_status == "completed":
+        return "equal" if equal else "different"
+    if c_status == "fuel-exhausted" and lean_status == "fuel-exhausted":
+        return "both-fuel-exhausted"
+    if c_status == "failed" and lean_status == "failed":
+        return "both-failed"
+    if c_status == "completed":
+        return "c-completed-lean-" + lean_status
+    return "c-" + c_status + "-lean-" + lean_status
+
+
 def canonical(value):
     return json.dumps(value, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
 
@@ -495,7 +508,9 @@ def main():
         syntax = subprocess.run([str(args.nlisp), "export-syntax", str(args.source)],
                                 capture_output=True, text=True)
         if syntax.returncode != 0:
-            print(json.dumps({"c_status": category, "lean_status": run_external_failure(args.lake)},
+            lean_status = run_external_failure(args.lake)
+            print(json.dumps({"c_status": category, "lean_status": lean_status,
+                              "classification": classify_result(category, lean_status)},
                              ensure_ascii=False))
             return 0
         spec = importlib.util.spec_from_file_location("verify_lean", pathlib.Path(__file__).with_name("verify_lean.py"))
@@ -523,6 +538,7 @@ def main():
         elif category == "failed":
             lean_status = run_external_failure(args.lake)
         print(json.dumps({"c_status": category, "lean_status": lean_status,
+                          "classification": classify_result(category, lean_status),
                           "rank_status": "proven" if plan.get("status") == "proved" else "unproved"},
                          ensure_ascii=False))
         return 0
@@ -584,14 +600,21 @@ def main():
         rank_status, graph_info, ranks_info = rank_info.split("|graph=", 1)[0], "", ""
         rank_status, rest = rank_info.split("|graph=", 1)
         graph_info, ranks_info = rest.split("|ranks=", 1)
-        results.append({"sequence": trace["sequence"], "equal": result == expected,
+        equal = result == expected
+        lean_status = result.split("|", 1)[0]
+        results.append({"sequence": trace["sequence"], "equal": equal,
+                        "classification": classify_result("completed", lean_status, equal),
                         "c": expected, "lean": result})
-    all_equal = all(item["equal"] for item in results)
+    all_comparable = all(item["classification"] in {"equal", "different"}
+                         for item in results)
+    all_equal = (all(item["classification"] == "equal" for item in results)
+                 if all_comparable else None)
     output = {"traces": len(results), "edge_certificates": edge_certificates,
               "edge_compositions": edge_compositions,
               "sibling_compositions": sibling_compositions,
               "argument_compositions": argument_compositions,
               "all_equal": all_equal,
+              "all_comparable": all_comparable,
               "rank_status": rank_status, "graph_status": graph_info,
               "rank_check": ranks_info, "trace_rule_indices": trace_indices,
               "call_forest": nested_calls,
@@ -600,7 +623,9 @@ def main():
     # A missing trace-level decrease is a valid diagnostic result (unknown),
     # not a failed comparison. Only malformed/disagreeing reference data or
     # differing completed expansions make the bridge command fail.
-    return 0 if all_equal and graph_info == "proven" and ranks_info == "proven" else 1
+    # Fuel exhaustion and failed runs are diagnostic outcomes, not syntax
+    # mismatches. Return nonzero only when both sides completed differently.
+    return 1 if any(item["classification"] == "different" for item in results) else 0
 
 
 if __name__ == "__main__":

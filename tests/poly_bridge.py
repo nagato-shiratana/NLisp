@@ -13,6 +13,7 @@ import unittest
 ROOT = pathlib.Path(__file__).resolve().parents[1]
 NLISP = str(pathlib.Path(sys.argv.pop(1)).resolve())
 LAKE = str(pathlib.Path(sys.argv.pop(1)).resolve())
+POLY_VERIFY_TIMEOUT_SECONDS = 600
 spec = importlib.util.spec_from_file_location('bridge', ROOT / 'tools/verify_lean.py')
 bridge = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(bridge)
@@ -69,7 +70,8 @@ class PolymorphicBridge(unittest.TestCase):
                     command = [sys.executable, str(ROOT / 'tools/verify_lean.py'),
                                str(ROOT / 'examples' / (example + '.nlisp')), '--mode', 'poly',
                                '--nlisp', NLISP, '--lake', LAKE, '--output', str(certificate)]
-                    result = run_process_group(command, cwd=ROOT, timeout=180)
+                    result = run_process_group(command, cwd=ROOT,
+                                               timeout=POLY_VERIFY_TIMEOUT_SECONDS)
                     self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
                     manifest, proof = bridge.unpack_bundle(certificate.read_text(encoding='utf-8'))
                     programs = [event for event in manifest['conversion']['events']
@@ -77,7 +79,10 @@ class PolymorphicBridge(unittest.TestCase):
                     self.assertEqual(len(programs), 1)
                     self.assertEqual(len(programs[0]['bodies']), expected_bodies)
                     self.assertIn('theorem program_erasure', proof)
-                    self.assertIn('private theorem program_body_at', proof)
+                    # The generator emits this helper as a public theorem;
+                    # namespace splitting may place it in its own module, but
+                    # does not change its visibility.
+                    self.assertIn('theorem program_body_at', proof)
                     self.assertIn('NLisp.PolyIR.Program.erase_eq_eraseDefinitions_of_body_at',
                                   proof)
                     self.assertIn('execution_erases', proof)
@@ -93,7 +98,7 @@ class PolymorphicBridge(unittest.TestCase):
                     result = run_process_group(
                         [sys.executable, str(ROOT / 'tools/verify_lean.py'), '--verify-certificate',
                          str(certificate), '--independent', '--nlisp', 'NO_SUCH_EXECUTABLE', '--lake', LAKE],
-                        cwd=ROOT, timeout=180)
+                        cwd=ROOT, timeout=POLY_VERIFY_TIMEOUT_SECONDS)
                     self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
 
     def test_top_level_captures_are_not_silently_reinterpreted(self):

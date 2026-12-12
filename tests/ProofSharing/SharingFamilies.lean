@@ -52,6 +52,11 @@ example :
       NLisp.CertificateSize.certificateBits (doublingCertificate doublingFamilySeed 16) := by
   exact doublingFamily_seed_depth16_compresses
 
+example (interfaceBits : Nat) (interfaceBound : interfaceBits ≤ 130307) :
+    sharedDAGBitsWithInterface (doublingDAG doublingFamilySeed 16) interfaceBits <
+      NLisp.CertificateSize.certificateBits (doublingCertificate doublingFamilySeed 16) := by
+  exact doublingFamily_seed_depth16_with_interface_compresses interfaceBits interfaceBound
+
 example (depth : Nat) (large : 16 ≤ depth) :
     sharedDAGBits (doublingDAG doublingFamilySeed depth) <
       NLisp.CertificateSize.certificateBits (doublingCertificate doublingFamilySeed depth) := by

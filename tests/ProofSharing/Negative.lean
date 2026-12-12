@@ -235,3 +235,90 @@ private def adjacentFreshIntervals : SharedDAGCertificate :=
 
 example : checkSharedDAGFresh adjacentFreshIntervals = true := by
   decide
+
+/-- A concrete binding instantiation whose first generated identity is 17. -/
+private def generatedScopeInstantiation : BindingInstantiation where
+  freshBase := 4
+  externalIdentity := fun slot => 3 * slot + 1
+  rigidIdentities := []
+  external_injective := by
+    intro left right equal
+    change 3 * left + 1 = 3 * right + 1 at equal
+    omega
+  external_source_class := by
+    intro slot
+    change (3 * slot + 1) % 3 = 1
+    omega
+  rigid_source_class := by
+    intro identity member
+    simp at member
+  external_rigid_disjoint := by
+    intro slot identity member
+    simp at member
+
+private def generatedScopeInterface : BindingInterface :=
+  { ruleDependencies := []
+    holeContracts := []
+    externalBindings := []
+    rigidBindings := []
+    generated := ⟨1, [⟨0, "x", .integer, []⟩]⟩
+    inputTypes := []
+    outputType := .integer }
+
+private def generatedScopeUse : TypedBindingUse :=
+  ⟨.generated 0, "x", .integer, none, []⟩
+
+private def generatedScopeCorrect : NLisp.ScopedSyntax.Scope :=
+  [⟨17, .integer⟩]
+
+private def generatedScopeCollision : NLisp.ScopedSyntax.Scope :=
+  [⟨20, .integer⟩]
+
+private def generatedScopeCorrectUse : TypedScopedBindingUse :=
+  ⟨generatedScopeUse, generatedScopeCorrect, .zero⟩
+
+private def generatedScopeCollisionUse : TypedScopedBindingUse :=
+  ⟨generatedScopeUse, generatedScopeCollision, .zero⟩
+
+/-- The scoped-use checker accepts the generated binding at its realized token
+and rejects an otherwise type-correct scope that points to a different ID. -/
+example : checkTypedBindingUseAtScopedVar generatedScopeInterface
+    generatedScopeInstantiation generatedScopeUse generatedScopeCorrect
+    .zero = true := by
+  decide
+
+/-- The generated offset is checked against the token actually placed at the
+head of a typed scoped environment, using the same fresh-base schedule. -/
+example : checkTypedBindingUseAtScopedVar generatedScopeInterface
+    generatedScopeInstantiation generatedScopeUse
+    ([⟨17, .integer⟩] : NLisp.ScopedSyntax.Scope) .zero = true := by
+  exact checkTypedGeneratedBindingAtHead_complete generatedScopeInterface
+    generatedScopeInstantiation generatedScopeUse 0 [] ⟨0, "x", .integer, []⟩
+    (by decide) rfl rfl rfl (ScopePathPrefix.nil []) rfl
+
+example : checkTypedBindingUseAtScopedVar generatedScopeInterface
+    generatedScopeInstantiation generatedScopeUse generatedScopeCollision
+    .zero = false := by
+  decide
+
+private def nestedOnlyGeneratedInterface : BindingInterface :=
+  { generatedScopeInterface with
+    generated := ⟨1, [⟨0, "x", .integer, [1]⟩]⟩ }
+
+/-- A generated descriptor declared only inside branch 1 is not visible at
+the outer path, even when the scope head has the correct generated token and
+type. -/
+example : checkTypedBindingUseAtScopedVar nestedOnlyGeneratedInterface
+    generatedScopeInstantiation generatedScopeUse generatedScopeCorrect
+    .zero = false := by
+  decide
+
+/-- The list-level interface checker preserves the positive control and
+rejects the identity collision in a one-use footprint. -/
+example : checkTypedScopedBindingUses generatedScopeInterface
+    generatedScopeInstantiation [generatedScopeCorrectUse] = true := by
+  decide
+
+example : checkTypedScopedBindingUses generatedScopeInterface
+    generatedScopeInstantiation [generatedScopeCollisionUse] = false := by
+  decide

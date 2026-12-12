@@ -12,6 +12,7 @@ import json
 import os
 import pathlib
 import re
+import resource
 import signal
 import subprocess
 import struct
@@ -71,8 +72,14 @@ def run_export(command, max_output_bytes):
 
 def run_lean_command(command, env=None, timeout=600):
     root = pathlib.Path(__file__).resolve().parents[1]
+    def raise_stack_limit():
+        soft, hard = resource.getrlimit(resource.RLIMIT_STACK)
+        unlimited = resource.RLIM_INFINITY
+        target = unlimited if hard == unlimited else max(soft, hard)
+        resource.setrlimit(resource.RLIMIT_STACK, (target, target))
     process = subprocess.Popen(command, cwd=root, env=env, stdout=subprocess.PIPE,
                                stderr=subprocess.PIPE, encoding='utf-8',
+                               preexec_fn=raise_stack_limit,
                                start_new_session=True)
     try:
         stdout, stderr = process.communicate(timeout=timeout)
@@ -157,11 +164,15 @@ def check_lean_modular(proof, names, lake, directory):
         if re.match(r'^(?:open\b|set_option\b)', line))
     expanded_blocks = []
     for block in blocks:
-        namespace_match = re.match(r'namespace ([A-Za-z_][A-Za-z0-9_.]*)\n', block)
+        namespace_match = re.search(
+            r'(?:^|\n)namespace ([A-Za-z_][A-Za-z0-9_.]*)\n', block)
         if namespace_match is None:
             expanded_blocks.append(block)
             continue
         namespace = namespace_match[1]
+        prefix = block[:namespace_match.start()].strip()
+        if prefix:
+            expanded_blocks.append(prefix)
         body = block[namespace_match.end():]
         body = re.sub(r'end ' + re.escape(namespace) + r'\s*$', '', body)
         starts = [match.start() for match in re.finditer(
@@ -180,7 +191,18 @@ def check_lean_modular(proof, names, lake, directory):
         declarations = [command for command in commands if not command.startswith('open ')]
         current = []
         for command in declarations:
-            if re.match(r'^theorem sourceBodyLowered[0-9]+\b', command):
+            if re.match(
+                r'^theorem (?:sourceBodyLowered[0-9]+|'
+                r'lowered_source_matches(?:_runtime[0-9]+|_at[0-9]+)?|'
+                r'surface_body_check[0-9]+|all_bodies_check|'
+                r'sourceBody[0-9]+Sub(?:aligned|raw|lowered)[0-9]+|'
+                r'sourceCheckedBody[0-9]+_(?:shape|ok|exact)|'
+                r'sourceBody(?:NamedShape|RootLocals)[0-9]+|'
+                r'sourceHeader(?:BodyNode|Identity|Arity)[0-9]+|'
+                r'program_success|program_signatures|program_bodies_length|'
+                r'program_body_at[0-9]*|program_body_at|program_erasure|'
+                r'globalIRGlobals_eq|globalIRChecked_ok|'
+                r'globalIR_layout_typed|entry_checks|execution_erases)\b', command):
                 if current:
                     expanded_blocks.append(
                         f'namespace {namespace}\n' + '\n'.join(namespace_opens) +
@@ -191,7 +213,7 @@ def check_lean_modular(proof, names, lake, directory):
                     '\n' + command + f'\nend {namespace}\n')
                 continue
             current.append(command)
-            if len(current) == 4:
+            if len(current) == 16:
                 expanded_blocks.append(
                     f'namespace {namespace}\n' + '\n'.join(namespace_opens) +
                     '\n' + '\n'.join(current) + f'\nend {namespace}\n')
@@ -214,7 +236,10 @@ def check_lean_modular(proof, names, lake, directory):
             # opening its first namespace. Those declarations are compiled
             # with the first module and must receive the same axiom audit.
             block_names = generated_theorems(imports) + block_names
-        audit_commands = ''.join('#print axioms ' + name + '\n' for name in block_names)
+        separate_lowering_audit = (
+            block_names == ['VerifiedPolyProgram.lowered_source_matches'])
+        audit_commands = ('' if separate_lowering_audit else
+                          ''.join('#print axioms ' + name + '\n' for name in block_names))
         module_source = imports + block + audit_commands
         if not (object_path.exists() and source_path.exists() and
                 source_path.read_text(encoding='utf-8') == module_source):
@@ -237,7 +262,20 @@ def check_lean_modular(proof, names, lake, directory):
                 diagnostics = (error.stdout or '') + (error.stderr or '')
                 raise ValueError(f'{diagnostics}\nGenerated module {module}:\n{excerpt}') from error
         else:
-            result = run_lean_command([lake, 'env', 'lean', str(source_path)], env=env)
+            # The matching source and kernel-checked object are already in this
+            # certificate's temporary module tree. Import the object and rerun
+            # its axiom audit without elaborating the proof a second time.
+            audit_path = module_dir / f'Part{index}_AxiomAudit.lean'
+            audit_source = (f'import {module}\n{shared_commands}' +
+                            ''.join('#print axioms ' + name + '\n' for name in block_names))
+            audit_path.write_text(audit_source, encoding='utf-8')
+            result = run_lean_command([lake, 'env', 'lean', str(audit_path)], env=env)
+        if separate_lowering_audit:
+            audit_path = module_dir / f'Part{index}_AxiomAudit.lean'
+            audit_source = (f'import {module}\n{shared_commands}'
+                            '#print axioms VerifiedPolyProgram.lowered_source_matches\n')
+            audit_path.write_text(audit_source, encoding='utf-8')
+            result = run_lean_command([lake, 'env', 'lean', str(audit_path)], env=env)
         check_generated_axioms(result.stdout, block_names)
         audited_names.extend(block_names)
         previous = module
@@ -2629,6 +2667,12 @@ class PolyExporter(Exporter):
         self.global_ids = {}
         self.parameter_nodes = {}
         self.named_body_terms = []
+        self.named_decode_nodes = []
+        self.named_body_decode_ranges = []
+        self._named_decode_stack = []
+        self.source_decode_fuel = max(
+            512, max((syntax_nodes(declaration)
+                      for declaration in document['declarations']), default=0) + 1)
         for declaration in document['declarations']:
             if atom(declaration[0]) == 'define':
                 binding = declaration[1][0]
@@ -2645,7 +2689,25 @@ class PolyExporter(Exporter):
                 self.parameter_nodes[atom(binding)] = (
                     declaration[2] if len(declaration) == 5 else declaration[2][2])
 
-    def named_expr(self, node, ctx):
+    def named_expr(self, node, ctx, fuel):
+        """Record a postorder decoder plan alongside the candidate Named AST."""
+        self._named_decode_stack.append([])
+        term = self._named_expr_inner(node, ctx, fuel)
+        children = self._named_decode_stack.pop()
+        if term is None:
+            return None
+        index = len(self.named_decode_nodes)
+        self.named_decode_nodes.append({
+            'node': node, 'ctx': ctx, 'term': term, 'fuel': fuel,
+            'children': children,
+            'variable_indices': dict(self.variable_indices),
+            'type_variables': dict(self.type_variables),
+        })
+        if self._named_decode_stack:
+            self._named_decode_stack[-1].append(index)
+        return term
+
+    def _named_expr_inner(self, node, ctx, fuel):
         """Produce a candidate Named AST term for Lean to check against decoding.
 
         The candidate is only an exporter hint. The generated Lean theorem
@@ -2692,23 +2754,27 @@ class PolyExporter(Exporter):
             name = atom(name_node)
             if name not in self.indices or not self.is_scheme(name_node, ctx):
                 return None
+            child_term = self.named_expr(name_node, ctx, fuel - 1)
+            if child_term is None:
+                return None
             return f'(NLisp.Named.Expr.global {self.indices[name]})'
         if tag == 'lambda':
             parameters = [self.binding(p[0], self.parse_type(p[1])) for p in node[1]]
-            body = self.named_expr(node[3], parameters + ctx)
+            body = self.named_expr(node[3], parameters + ctx, fuel - 1)
             if body is None:
                 return None
             identities = [str(local[1]) for local, _ty in parameters]
             return f'(NLisp.Named.Expr.lam [{", ".join(identities)}] {body})'
         if tag == 'if':
-            children = [self.named_expr(child, ctx) for child in node[1:4]]
+            children = [self.named_expr(child, ctx, fuel - 1) for child in node[1:4]]
             if any(child is None for child in children):
                 return None
             return f'(NLisp.Named.Expr.ite {children[0]} {children[1]} {children[2]})'
         if tag == 'let':
             parameters = [self.binding(b[0][0], self.parse_type(b[0][1])) for b in node[1]]
-            initializers = [self.named_expr(b[1], ctx) for b in node[1]]
-            body = self.named_expr(node[2], parameters + ctx)
+            initializers = [self.named_expr(b[1], ctx, fuel - 2 - index)
+                            for index, b in enumerate(node[1])]
+            body = self.named_expr(node[2], parameters + ctx, fuel - 1)
             if body is None or any(value is None for value in initializers):
                 return None
             identities = [str(local[1]) for local, _ty in parameters]
@@ -2717,7 +2783,9 @@ class PolyExporter(Exporter):
         if tag == 'begin':
             if len(node) < 2:
                 return None
-            children = [self.named_expr(child, ctx) for child in node[1:]]
+            children = [self.named_expr(node[1], ctx, fuel - 1)] + [
+                self.named_expr(child, ctx, fuel - 2 - index)
+                for index, child in enumerate(node[2:])]
             if any(child is None for child in children):
                 return None
             return f'(NLisp.Named.Expr.begin {children[0]} [{", ".join(children[1:])}])'
@@ -2725,15 +2793,15 @@ class PolyExporter(Exporter):
             return ('NLisp.Named.Expr.nil' if tag == 'Nil' else
                     'NLisp.Named.Expr.none')
         if tag == 'Some':
-            value = self.named_expr(node[2], ctx)
+            value = self.named_expr(node[2], ctx, fuel - 1)
             return None if value is None else f'(NLisp.Named.Expr.some {value})'
         if tag == 'Cons':
-            head = self.named_expr(node[2], ctx)
-            tail = self.named_expr(node[3], ctx)
+            head = self.named_expr(node[2], ctx, fuel - 1)
+            tail = self.named_expr(node[3], ctx, fuel - 1)
             return None if head is None or tail is None else f'(NLisp.Named.Expr.cons {head} {tail})'
         if tag == 'match':
             target, target_type = self.expr(node[1], ctx)
-            named_target = self.named_expr(node[1], ctx)
+            named_target = self.named_expr(node[1], ctx, fuel - 1)
             clauses = {atom(clause[0][0]): clause for clause in node[2:]}
             if named_target is None or not isinstance(target_type, tuple):
                 return None
@@ -2744,8 +2812,8 @@ class PolyExporter(Exporter):
                     return None
                 parameters = [self.binding(full[0][1], target_type[1]),
                               self.binding(full[0][2], ('List', target_type[1]))]
-                named_empty = self.named_expr(empty[1], ctx)
-                named_full = self.named_expr(full[1], parameters + ctx)
+                named_empty = self.named_expr(empty[1], ctx, fuel - 1)
+                named_full = self.named_expr(full[1], parameters + ctx, fuel - 1)
                 if named_empty is None or named_full is None:
                     return None
                 return (f'(NLisp.Named.Expr.matchList {named_target} {named_empty} '
@@ -2756,8 +2824,8 @@ class PolyExporter(Exporter):
                 if empty is None or full is None:
                     return None
                 parameter = self.binding(full[0][1], target_type[1])
-                named_empty = self.named_expr(empty[1], ctx)
-                named_full = self.named_expr(full[1], [parameter] + ctx)
+                named_empty = self.named_expr(empty[1], ctx, fuel - 1)
+                named_full = self.named_expr(full[1], [parameter] + ctx, fuel - 1)
                 if named_empty is None or named_full is None:
                     return None
                 return (f'(NLisp.Named.Expr.matchOption {named_target} {named_empty} '
@@ -2767,12 +2835,414 @@ class PolyExporter(Exporter):
         if tag == 'application' or isinstance(node[0], (dict, list)):
             function_node = node[0]
             arguments = node[1:]
-            function = self.named_expr(function_node, ctx)
-            named_arguments = [self.named_expr(argument, ctx) for argument in arguments]
+            function = self.named_expr(function_node, ctx, fuel - 1)
+            named_arguments = [self.named_expr(argument, ctx, fuel - 2 - index)
+                               for index, argument in enumerate(arguments)]
             if function is None or any(argument is None for argument in named_arguments):
                 return None
             return f'(NLisp.Named.Expr.app {function} [{", ".join(named_arguments)}])'
         return None
+
+    def named_decode_theorem(self, body_index, local_index, record, header_names):
+        theorem_name = f'sourceBody{body_index}Subraw{local_index}'
+        header_term = '[' + ', '.join(header_names) + ']'
+        node_term = binding_tree(record['node'])
+        child_names = [
+            f'sourceBody{body_index}Subraw{child - self.named_body_decode_ranges[body_index][0]}'
+            for child in record['children']]
+        node = record['node']
+        tag = atom(node[0]) if isinstance(node, list) and node else None
+        if atom(node) is not None:
+            proof = ''
+            identities = ', '.join(
+                f'sourceHeaderIdentity{index}' for index in range(len(header_names)))
+            raw_atom = atom(node)
+            atom_term = lean_string(raw_atom)
+            leaf_facts = [
+                ('trueName', f'{atom_term} ' + ('= "true"' if raw_atom == 'true' else '≠ "true"'), raw_atom == 'true'),
+                ('falseName', f'{atom_term} ' + ('= "false"' if raw_atom == 'false' else '≠ "false"'), raw_atom == 'false'),
+                ('unitName', f'{atom_term} ' + ('= "unit"' if raw_atom == 'unit' else '≠ "unit"'), raw_atom == 'unit'),
+                ('stringPrefix', f'{atom_term}.startsWith "\\\""', raw_atom.startswith('"')),
+                ('characterPrefix', f'{atom_term}.startsWith "#\\\\"', raw_atom.startswith('#\\')),
+                ('floatLiteral', f'NLisp.Lexical.floatLiteral {atom_term}.toList',
+                 bool(re.fullmatch(r'-?[0-9]+\.[0-9]+([eE][+-]?[0-9]+)?', raw_atom))),
+                ('integerLiteral', f'NLisp.Lexical.integerLiteral {atom_term}.toList',
+                 bool(re.fullmatch(r'-?(0|[1-9][0-9]*)', raw_atom))),
+                ('identifier', f'NLisp.Lexical.identifier {atom_term}',
+                 raw_atom not in ('true', 'false', 'unit') and
+                 not raw_atom.startswith('"') and not raw_atom.startswith('#\\') and
+                 not re.fullmatch(r'-?[0-9]+\.[0-9]+([eE][+-]?[0-9]+)?', raw_atom) and
+                 not re.fullmatch(r'-?(0|[1-9][0-9]*)', raw_atom)),
+            ]
+            integer_match = re.fullmatch(r'-?(0|[1-9][0-9]*)', raw_atom)
+            if integer_match:
+                leaf_facts.append((
+                    'integerValue',
+                    f'{atom_term}.toInt? = some ({raw_atom} : Int)', True))
+            fact_names = []
+            fact_name_map = {}
+            for fact_name, proposition, expected in leaf_facts:
+                generated_name = f'{theorem_name}_{fact_name}'
+                if fact_name in ('trueName', 'falseName', 'unitName'):
+                    proof += (f'  have {generated_name} : {proposition} := by decide\n')
+                elif fact_name == 'integerValue':
+                    proof += (f'  have {generated_name} : {proposition} := by native_decide\n')
+                else:
+                    proof += (f'  have {generated_name} : {proposition} = {str(expected).lower()} '
+                              ':= by native_decide\n')
+                fact_names.append(generated_name)
+                fact_name_map[fact_name] = generated_name
+            is_local_variable = record['term'].startswith('(NLisp.Named.Expr.var ')
+            if is_local_variable:
+                generated_name = f'{theorem_name}_globalMiss'
+                proof += (f'  have {generated_name} : NLisp.Named.globalIndex '
+                          f'{node["resolved_identity"]} {header_term} = none := by\n'
+                          '    native_decide\n')
+                fact_names.append(generated_name)
+                fact_name_map['globalMiss'] = generated_name
+                generated_name = f'{theorem_name}_primitiveMiss'
+                proof += (f'  have {generated_name} : NLisp.Named.readPrimitive '
+                          f'{node["resolved_identity"]} = none := by\n'
+                          '    simp [NLisp.Named.readPrimitive]\n')
+                fact_names.append(generated_name)
+                fact_name_map['primitiveMiss'] = generated_name
+            is_global_variable = record['term'].startswith('(NLisp.Named.Expr.global ')
+            if is_global_variable:
+                global_index = re.fullmatch(
+                    r'\(NLisp\.Named\.Expr\.global ([0-9]+)\)', record['term'])
+                if global_index is None:
+                    raise ValueError('cannot parse generated named global: ' + record['term'])
+                generated_name = f'{theorem_name}_globalFound'
+                proof += (f'  have {generated_name} : NLisp.Named.globalIndex '
+                          f'{node["resolved_identity"]} {header_term} = some {global_index[1]} := by '
+                          'native_decide\n')
+                fact_names.append(generated_name)
+                fact_name_map['globalFound'] = generated_name
+            simp_names = ', '.join([
+                'NLisp.Named.decodeExpr', 'NLisp.Named.globalIndex',
+                'NLisp.Named.readPrimitive', *fact_names,
+                *([identities] if identities else [])])
+            if is_local_variable:
+                required_facts = [fact_name_map[name] for name in (
+                    'trueName', 'falseName', 'unitName', 'stringPrefix',
+                    'characterPrefix', 'floatLiteral', 'integerLiteral',
+                    'identifier', 'globalMiss', 'primitiveMiss')]
+                proof += ('  exact NLisp.Named.decodeExpr_atom_local_of_facts '
+                          + ' '.join(required_facts) + '\n')
+            elif is_global_variable:
+                required_facts = [fact_name_map[name] for name in (
+                    'trueName', 'falseName', 'unitName', 'stringPrefix',
+                    'characterPrefix', 'floatLiteral', 'integerLiteral',
+                    'identifier', 'globalFound')]
+                proof += ('  exact NLisp.Named.decodeExpr_atom_global_of_facts '
+                          + ' '.join(required_facts) + '\n')
+            else:
+                proof += f'  simp_all [{simp_names}] <;> assumption\n'
+        else:
+            prelude = ''
+            equations = {
+                'type-app': 'decodeExpr_list_typeApp',
+                'lambda': 'decodeExpr_list_lambda',
+                'if': 'decodeExpr_list_ifThenElse',
+                'let': 'decodeExpr_list_letMany',
+                'begin': 'decodeExpr_list_begin',
+                'Nil': 'decodeExpr_list_nil',
+                'None': 'decodeExpr_list_none',
+                'Cons': 'decodeExpr_list_cons',
+                'Some': 'decodeExpr_list_some',
+            }
+            if tag == 'match':
+                saved_type_variables = self.type_variables
+                saved_variable_indices = self.variable_indices
+                self.type_variables = dict(record['type_variables'])
+                self.variable_indices = dict(record['variable_indices'])
+                try:
+                    _, target_type = self.expr(node[1], record['ctx'])
+                finally:
+                    self.type_variables = saved_type_variables
+                    self.variable_indices = saved_variable_indices
+                if isinstance(target_type, tuple) and target_type[0] == 'List':
+                    equation = 'decodeExpr_list_matchList'
+                    empty_case, cons_case = node[2], node[3]
+                    head_case_node = cons_case[0][1]
+                    tail_case_node = cons_case[0][2]
+                    head_binder_name = f'{theorem_name}_headBinder'
+                    tail_binder_name = f'{theorem_name}_tailBinder'
+                    prelude += (
+                        f'  have {head_binder_name} : NLisp.ExpansionLowering.binder '
+                        f'{binding_tree(head_case_node)} = some '
+                        f'{natural(head_case_node["token_identity"], "match head binder identity")} '
+                        ':= by native_decide\n')
+                    prelude += (
+                        f'  have {tail_binder_name} : NLisp.ExpansionLowering.binder '
+                        f'{binding_tree(tail_case_node)} = some '
+                        f'{natural(tail_case_node["token_identity"], "match tail binder identity")} '
+                        ':= by native_decide\n')
+                    rewrite = (
+                        '  rw [NLisp.Named.decodeExpr_list_matchList '
+                        f'(head := {binding_tree(node[0])}) '
+                        f'(targetNode := {binding_tree(node[1])}) '
+                        f'(cases := [{", ".join(binding_tree(case) for case in node[2:])}]) '
+                        f'(emptyNode := {binding_tree(empty_case[1])}) '
+                        f'(headNode := {binding_tree(head_case_node)}) '
+                        f'(tailNode := {binding_tree(tail_case_node)}) '
+                        f'(fullNode := {binding_tree(cons_case[1])}) '
+                        '(by decide) (by rfl)]\n')
+                    simp_extra = ['NLisp.Named.decodeMatchListStep',
+                                  'NLisp.ExpansionLowering.casesParts',
+                                  head_binder_name, tail_binder_name]
+                elif isinstance(target_type, tuple) and target_type[0] == 'Option':
+                    equation = 'decodeExpr_list_matchOption'
+                    empty_case, some_case = node[2], node[3]
+                    value_case_node = some_case[0][1]
+                    value_binder_name = f'{theorem_name}_valueBinder'
+                    value_identifier_name = f'{theorem_name}_valueIdentifier'
+                    prelude += (
+                        f'  have {value_binder_name} : NLisp.ExpansionLowering.binder '
+                        f'{binding_tree(value_case_node)} = some '
+                        f'{natural(value_case_node["token_identity"], "match option binder identity")} '
+                        ':= by native_decide\n')
+                    prelude += (
+                        f'  have {value_identifier_name} : NLisp.Lexical.identifier '
+                        f'{lean_string(atom(value_case_node))} = true := by native_decide\n')
+                    rewrite = (
+                        '  rw [NLisp.Named.decodeExpr_list_matchOption '
+                        f'(head := {binding_tree(node[0])}) '
+                        f'(targetNode := {binding_tree(node[1])}) '
+                        f'(cases := [{", ".join(binding_tree(case) for case in node[2:])}]) '
+                        f'(emptyNode := {binding_tree(empty_case[1])}) '
+                        f'(valueNode := {binding_tree(value_case_node)}) '
+                        f'(fullNode := {binding_tree(some_case[1])}) '
+                        '(by decide) (by rfl) (by rfl)]\n')
+                    simp_extra = ['NLisp.ExpansionLowering.casesParts',
+                                  value_binder_name, value_identifier_name]
+                else:
+                    equation = None
+            else:
+                equation = equations.get(tag)
+                rewrite = None
+                simp_extra = []
+                if equation is None:
+                    # Ordinary calls have no reserved surface head.
+                    equation = 'decodeExpr_list_application'
+            if equation is None:
+                proof = '  native_decide\n'
+            else:
+                if rewrite is None:
+                    rewrite = f'  rw [NLisp.Named.{equation} (by decide)]\n'
+                if tag == 'lambda':
+                    for parameter_index, parameter in enumerate(node[1]):
+                        parameter_node = parameter[0]
+                        binder_name = f'{theorem_name}_parameter{parameter_index}_binder'
+                        identifier_name = f'{theorem_name}_parameter{parameter_index}_identifier'
+                        parameter_identity = natural(
+                            parameter_node['token_identity'], 'lambda parameter binder identity')
+                        prelude += (
+                            f'  have {binder_name} : NLisp.ExpansionLowering.binder '
+                            f'{binding_tree(parameter_node)} = some {parameter_identity} '
+                            ':= by native_decide\n')
+                        prelude += (
+                            f'  have {identifier_name} : NLisp.Lexical.identifier '
+                            f'{lean_string(atom(parameter_node))} = true := by native_decide\n')
+                        simp_extra += [binder_name, identifier_name]
+                    simp_extra += ['NLisp.Named.parameterIds', 'NLisp.ExpansionLowering.binder']
+                elif tag == 'let':
+                    for binding_index, binding in enumerate(node[1]):
+                        binding_node = binding[0][0]
+                        binder_name = f'{theorem_name}_binding{binding_index}_binder'
+                        identifier_name = f'{theorem_name}_binding{binding_index}_identifier'
+                        binding_identity = natural(
+                            binding_node['token_identity'], 'let binder identity')
+                        prelude += (
+                            f'  have {binder_name} : NLisp.ExpansionLowering.binder '
+                            f'{binding_tree(binding_node)} = some {binding_identity} '
+                            ':= by native_decide\n')
+                        prelude += (
+                            f'  have {identifier_name} : NLisp.Lexical.identifier '
+                            f'{lean_string(atom(binding_node))} = true := by native_decide\n')
+                        simp_extra += [binder_name, identifier_name]
+                    for binding_index, binding in enumerate(node[1]):
+                        binding_node = binding[0][0]
+                        binder_name = f'{theorem_name}_binding{binding_index}_binder'
+                        identifier_name = f'{theorem_name}_binding{binding_index}_identifier'
+                        binding_identity = natural(
+                            binding_node['token_identity'], 'let binder identity')
+                        prelude += (
+                            f'  have {binder_name} : NLisp.ExpansionLowering.binder '
+                            f'{binding_tree(binding_node)} = some {binding_identity} '
+                            ':= by native_decide\n')
+                        prelude += (
+                            f'  have {identifier_name} : NLisp.Lexical.identifier '
+                            f'{lean_string(atom(binding_node))} = true := by native_decide\n')
+                        simp_extra += [binder_name, identifier_name]
+                    simp_extra += ['NLisp.Named.decodeLetMany', 'NLisp.Named.letParts',
+                                   'NLisp.Named.decodeExprs', 'NLisp.ExpansionLowering.binder']
+                simp_names = ', '.join(child_names + ['NLisp.Named.decodeExprs'] + simp_extra)
+                if tag in ('Nil', 'None'):
+                    proof = prelude + rewrite
+                else:
+                    proof = prelude + rewrite + f'  simp [{simp_names}] <;> assumption\n'
+        return (f'theorem {theorem_name} : NLisp.Named.decodeExpr {record["fuel"]} '
+                f'{header_term} {node_term} = some {record["term"]} := by\n'
+                f'{proof}')
+
+    def named_alignment_theorem(self, body_index, local_index, record):
+        theorem_name = f'sourceBody{body_index}Subaligned{local_index}'
+        child_names = [
+            f'sourceBody{body_index}Subaligned{child - self.named_body_decode_ranges[body_index][0]}'
+            for child in record['children']]
+        simp_names = ', '.join(child_names + [
+            'NLisp.Named.letLayoutsAligned', 'NLisp.Named.letLayoutsAlignedList',
+            'NLisp.Named.readPrimitive'])
+        return (f'theorem {theorem_name} : NLisp.Named.letLayoutsAligned '
+                f'{record["term"]} = true := by\n'
+                f'  simp [{simp_names}]\n')
+
+    def lowering_surface_term(self, record):
+        node = record['node']
+        if atom(node) is not None and self.is_scheme(node, record['ctx']):
+            # Erasure discards polymorphic type arguments. The parent
+            # application carries the inferred instantiation in its surface
+            # term; the standalone global leaf uses the empty representative.
+            name = atom(node)
+            return f'(Expr.global {self.indices[name]} [])'
+        saved = (self.record_process, self.conversion_steps, self.process_bytes,
+                 self.process, self.active, self.type_variables,
+                 self.variable_indices)
+        try:
+            self.active = set(self.active)
+            self.record_process = False
+            self.conversion_steps = 0
+            self.process_bytes = 0
+            self.process = []
+            self.type_variables = dict(record['type_variables'])
+            self.variable_indices = dict(record['variable_indices'])
+            return self.expr(node, record['ctx'])[0]
+        except (ValueError, KeyError) as error:
+            raise ValueError(
+                f'cannot synthesize subexpression lowering equation for '
+                f'{node!r} / {record["term"]} '
+                f'(type variables {record["type_variables"]!r}): {error}') from error
+        finally:
+            (self.record_process, self.conversion_steps, self.process_bytes,
+             self.process, self.active, self.type_variables,
+             self.variable_indices) = saved
+
+    def named_lowering_theorem(self, body_index, local_index, record,
+                               surface_term_override=None):
+        theorem_name = f'sourceBody{body_index}Sublowered{local_index}'
+        child_names = [
+            f'sourceBody{body_index}Sublowered{child - self.named_body_decode_ranges[body_index][0]}'
+            for child in record['children']]
+        locals_term = '[' + ', '.join(str(local[1]) for local, _ty in record['ctx']) + ']'
+        if surface_term_override is None:
+            surface_term = self.lowering_surface_term(record)
+        else:
+            surface_term = surface_term_override
+        primitive = re.fullmatch(
+            r'\(\(NLisp\.Named\.readPrimitive ([0-9]+)\)\.get \(by decide\)\)',
+            record['term'])
+        if primitive and surface_term_override is None:
+            selected = primitive[1]
+            return (f'theorem {theorem_name} : NLisp.Named.lower {locals_term} '
+                    f'{record["term"]} = NLisp.PolyIR.erase {surface_term} := by\n'
+                    f'  have {theorem_name}_checked : '
+                    f'NLisp.ExpansionLowering.checkPrimitive {selected} {surface_term} = true := by native_decide\n'
+                    f'  have {theorem_name}_decoded : NLisp.Named.readPrimitive {selected} = '
+                    f'some {record["term"]} := by\n'
+                    f'    exact (Option.some_get (by decide)).symm\n'
+                    f'  exact NLisp.Named.readPrimitive_lowering_eq_of_checkPrimitive '
+                    f'{theorem_name}_checked {theorem_name}_decoded\n')
+        if surface_term_override is None and isinstance(record['node'], list):
+            children = record['children']
+            node_children = record['node']
+            child_records = [self.named_decode_nodes[index] for index in children]
+            if node_children and atom(node_children[0]) == 'lambda' and len(child_records) == 1:
+                child = child_records[0]
+                child_surface = self.lowering_surface_term(child)
+                parameter_count = len(child['ctx']) - len(record['ctx'])
+                child_locals = '[' + ', '.join(
+                    str(local[1]) for local, _ty in child['ctx']) + ']'
+                return (f'theorem {theorem_name} : NLisp.Named.lower {locals_term} '
+                        f'{record["term"]} = NLisp.PolyIR.erase {surface_term} := by\n'
+                        '  rw [NLisp.Named.lower_eq]\n'
+                        f'  change NLisp.PolyIR.Term.lam {parameter_count} '
+                        f'(NLisp.Named.lower {child_locals} {child["term"]}) = '
+                        f'NLisp.PolyIR.Term.lam {parameter_count} '
+                        f'(NLisp.PolyIR.erase {child_surface})\n'
+                        f'  rw [{child_names[0]}]\n')
+            if node_children and atom(node_children[0]) == 'let':
+                initializer_count = len(node_children[1])
+                if len(child_records) == initializer_count + 1:
+                    initializer_records = child_records[:initializer_count]
+                    body_record = child_records[-1]
+                    initializer_surfaces = [self.lowering_surface_term(child)
+                                             for child in initializer_records]
+                    body_surface = self.lowering_surface_term(body_record)
+                    initializer_terms = ', '.join(
+                        child['term'] for child in initializer_records)
+                    initializer_erased = ', '.join(
+                        f'(NLisp.PolyIR.erase {term})' for term in initializer_surfaces)
+                    body_locals = '[' + ', '.join(
+                        str(local[1]) for local, _ty in body_record['ctx']) + ']'
+                    rw_names = ', '.join(child_names)
+                    return (f'theorem {theorem_name} : NLisp.Named.lower {locals_term} '
+                            f'{record["term"]} = NLisp.PolyIR.erase {surface_term} := by\n'
+                            '  rw [NLisp.Named.lower_eq]\n'
+                            '  change NLisp.PolyIR.Term.letMany '
+                            f'(NLisp.Named.lowerMany {locals_term} [{initializer_terms}]) '
+                            f'(NLisp.Named.lower {body_locals} {body_record["term"]}) = '
+                            'NLisp.PolyIR.Term.letMany '
+                            f'[{initializer_erased}] (NLisp.PolyIR.erase {body_surface})\n'
+                            f'  simp only [NLisp.Named.lowerMany_eq, {rw_names}]\n')
+            if node_children and atom(node_children[0]) == 'if' and len(child_records) == 3:
+                child_surfaces = [self.lowering_surface_term(child)
+                                  for child in child_records]
+                return (f'theorem {theorem_name} : NLisp.Named.lower {locals_term} '
+                        f'{record["term"]} = NLisp.PolyIR.erase {surface_term} := by\n'
+                        '  rw [NLisp.Named.lower_eq]\n'
+                        '  change NLisp.PolyIR.Term.ite\n'
+                        f'      (NLisp.Named.lower {locals_term} {child_records[0]["term"]})\n'
+                        f'      (NLisp.Named.lower {locals_term} {child_records[1]["term"]})\n'
+                        f'      (NLisp.Named.lower {locals_term} {child_records[2]["term"]}) =\n'
+                        f'    NLisp.PolyIR.Term.ite (NLisp.PolyIR.erase {child_surfaces[0]})\n'
+                        f'      (NLisp.PolyIR.erase {child_surfaces[1]})\n'
+                        f'      (NLisp.PolyIR.erase {child_surfaces[2]})\n'
+                        f'  rw [{", ".join(child_names)}]\n')
+            if len(children) == len(node_children):
+                child_surfaces = [self.lowering_surface_term(child)
+                                  for child in child_records]
+                surface_arguments = ', '.join(
+                    f'(NLisp.PolyIR.erase {term})' for term in child_surfaces[1:])
+                proof = [
+                    '  rw [NLisp.Named.lower_eq]',
+                    '  change NLisp.PolyIR.Term.app',
+                    f'      (NLisp.Named.lower {locals_term} {child_records[0]["term"]})',
+                    f'      (NLisp.Named.lowerMany {locals_term} '
+                    f'[{", ".join(child["term"] for child in child_records[1:])}]) =',
+                    f'    NLisp.PolyIR.Term.app (NLisp.PolyIR.erase {child_surfaces[0]}) '
+                    f'[{surface_arguments}]',
+                ]
+                proof.extend(f'  rw [{child_name}]' for child_name in child_names[:1])
+                proof.append('  simp only [NLisp.Named.lowerMany_eq' +
+                             (', ' + ', '.join(child_names[1:]) if child_names[1:] else '') +
+                             ']')
+                return (f'theorem {theorem_name} : NLisp.Named.lower {locals_term} '
+                        f'{record["term"]} = NLisp.PolyIR.erase {surface_term} := by\n' +
+                        '\n'.join(proof) + '\n')
+        simp_names = ', '.join(child_names + [
+            'NLisp.Named.lower_eq', 'NLisp.Named.lowerMany_eq',
+            'NLisp.Named.position', 'NLisp.PolyIR.erase', 'NLisp.PolyIR.eraseList'] +
+            (['bodies'] if surface_term_override is not None else []))
+        right_side = f'NLisp.PolyIR.erase {surface_term}'
+        if ('NLisp.Named.Expr.var ' in record["term"] and
+                surface_term.startswith('(Expr.var ') or
+                record["term"].startswith('NLisp.Named.Expr.var ')):
+            return (f'theorem {theorem_name} : NLisp.Named.lower {locals_term} '
+                    f'{record["term"]} = {right_side} := by rfl\n')
+        return (f'theorem {theorem_name} : NLisp.Named.lower {locals_term} '
+                f'{record["term"]} = {right_side} := by\n'
+                f'  simp [{simp_names}]\n')
 
     @staticmethod
     def binding(node, ty):
@@ -2971,7 +3441,11 @@ class PolyExporter(Exporter):
             signatures.append(f'⟨{len(variables)}, [{", ".join(self.ty(t) for t in ty[1])}], {self.ty(ty[2])}⟩')
             context = [self.binding(p[0], ty) for p, (_, ty) in zip(self.parameter_nodes[name], parameters)]
             term, actual = self.expr(body, context)
-            self.named_body_terms.append(self.named_expr(body, context))
+            start = len(self.named_decode_nodes)
+            named_term = self.named_expr(body, context, self.source_decode_fuel)
+            end = len(self.named_decode_nodes)
+            self.named_body_terms.append(named_term)
+            self.named_body_decode_ranges.append((start, end))
             if actual != ty[2]:
                 raise ValueError('function result mismatch: ' + name)
             bodies.append(term)
@@ -2994,6 +3468,36 @@ class PolyExporter(Exporter):
             f'  change NLisp.Surface.DefinitionsChecked 512 signatures '
             f'    [{", ".join(signatures)}] [{", ".join(bodies)}]\n'
             f'  exact {checked_evidence}\n')
+        program_body_at_items = []
+        for index in range(len(bodies)):
+            program_body_at_items.append(
+                f'theorem program_body_at{index} :\n'
+                f'    (program.definitions (⟨{index}, by\n'
+                f'      rw [program_signatures]\n'
+                f'      simp [signatures]\n'
+                f'    ⟩)).body.expression = bodies[{index}] := by\n'
+                f'  let functionIndex : Fin program.signatures.length := ⟨{index}, by\n'
+                f'    rw [program_signatures]\n'
+                f'    simp [signatures]\n'
+                f'  ⟩\n'
+                f'  obtain ⟨body, found, preserved⟩ :=\n'
+                f'    NLisp.Surface.elaborateProgram_body_at program_success functionIndex\n'
+                f'  have bodyBound : {index} < bodies.length := by simp [bodies]\n'
+                f'  have bodyEq : body = bodies.get ⟨{index}, bodyBound⟩ :=\n'
+                f'    Option.some.inj (found.symm.trans (List.get?_eq_get bodyBound))\n'
+                f'  change (program.definitions functionIndex).body.expression =\n'
+                f'    bodies.get ⟨{index}, bodyBound⟩\n'
+                f'  exact preserved.trans bodyEq\n')
+        program_body_at_cases = ' ∨ '.join(
+            f'index.val = {index}' for index in range(len(bodies)))
+        program_body_at_branches = ''.join(
+            f'  · have indexEq : index = ⟨{index}, by\n'
+            f'      rw [program_signatures]\n'
+            f'      simp [signatures]\n'
+            f'    ⟩ := Fin.ext indexCase{index}\n'
+            f'    subst index\n'
+            f'    exact program_body_at{index}\n'
+            for index in range(len(bodies)))
         program_erasure_section = (
             'theorem program_success : elaborateProgram 512 signatures bodies = some program := by\n'
             '  unfold program checked\n'
@@ -3002,17 +3506,15 @@ class PolyExporter(Exporter):
             '  NLisp.Surface.elaborateProgram_signatures program_success\n'
             'theorem program_bodies_length : bodies.length = program.signatures.length := by\n'
             '  simp [program_signatures, signatures, bodies]\n'
-            'private theorem program_body_at (index : Fin program.signatures.length) :\n'
-            '    (program.definitions index).body.expression = bodies[index] := by\n'
-            '  obtain ⟨body, found, preserved⟩ := NLisp.Surface.elaborateProgram_body_at program_success index\n'
-            '  have bodyBound : index.val < bodies.length := by\n'
-            '    rw [program_bodies_length]\n'
-            '    exact index.isLt\n'
-            '  have bodyFound : bodies.get? index.val = some (bodies.get ⟨index.val, bodyBound⟩) :=\n'
-            '    List.get?_eq_get bodyBound\n'
-            '  have bodyEq : body = bodies.get ⟨index.val, bodyBound⟩ :=\n'
-            '    Option.some.inj (found.symm.trans bodyFound)\n'
-            '  simpa [bodyEq] using preserved\n'
+            + ''.join(program_body_at_items)
+            + 'theorem program_body_at (index : Fin program.signatures.length) :\n'
+            + '    (program.definitions index).body.expression = bodies[index] := by\n'
+            + f'  have indexBound : index.val < {len(bodies)} := by\n'
+            + '    simpa [program_signatures, signatures] using index.isLt\n'
+            + f'  have indexCases : {program_body_at_cases} := by omega\n'
+            + '  rcases indexCases with ' + ' | '.join(
+                f'indexCase{index}' for index in range(len(bodies))) + '\n'
+            + program_body_at_branches
             + 'theorem program_erasure : program.erase = NLisp.PolyIR.eraseDefinitions source := by\n'
             '  simpa [source, ← program_signatures] using\n'
             '    NLisp.PolyIR.Program.erase_eq_eraseDefinitions_of_body_at\n'
@@ -3398,6 +3900,59 @@ def expansion_correspondence_proof(document):
     return ''.join(declarations)
 
 
+def _proof_size_natural_bits(value):
+    """Mirror NLisp.CertificateSize.naturalBits for shared-DAG metadata."""
+    natural(value, 'shared-DAG size natural')
+    return 2 * (value + 1).bit_length() - 2 + 1
+
+
+def _proof_size_byte_string_bits(value):
+    byte_length = len(value.encode('utf-8'))
+    return _proof_size_natural_bits(byte_length) + 8 * byte_length
+
+
+def _proof_size_tree_bits(tree):
+    if isinstance(tree, list):
+        contents = 1 + sum(1 + _proof_size_tree_bits(child) for child in tree)
+        return 1 + _proof_size_natural_bits(len(tree)) + contents
+    origin = tree['origin']
+    optional_origin = (1 if origin is None else
+                       1 + _proof_size_natural_bits(origin))
+    atom_bits = (1 + _proof_size_byte_string_bits(tree['atom']) + optional_origin +
+                 _proof_size_natural_bits(tree['token_identity']))
+    return 1 + atom_bits
+
+
+def _proof_size_tree_list_bits(trees):
+    return (_proof_size_natural_bits(len(trees)) +
+            sum(_proof_size_tree_bits(tree) for tree in trees) + 1)
+
+
+def shared_dag_model_bits(entries):
+    """Compute the structural bit model mirrored by sharedDAGBits in Lean."""
+    entry_bits = []
+    for entry in entries:
+        tag = entry['tag']
+        if tag == 'refl':
+            bits = 1 + _proof_size_tree_bits(entry['tree'])
+        elif tag == 'macroStep':
+            bits = (1 + sum(_proof_size_natural_bits(entry[field])
+                            for field in ('origin', 'fuel', 'fresh', 'final')) +
+                    sum(_proof_size_tree_bits(entry[field])
+                        for field in ('rule', 'input', 'output')))
+        elif tag == 'congList':
+            bits = (1 + _proof_size_tree_list_bits(entry['pre']) +
+                    _proof_size_tree_list_bits(entry['suffix']) +
+                    _proof_size_natural_bits(entry['child']))
+        elif tag == 'trans':
+            bits = (1 + _proof_size_natural_bits(entry['first']) +
+                    _proof_size_natural_bits(entry['second']))
+        else:
+            raise ValueError(f'unknown shared DAG entry: {tag}')
+        entry_bits.append(bits)
+    return (_proof_size_natural_bits(len(entries)) + sum(entry_bits) + 1)
+
+
 def shared_expansion_correspondence_proof(document):
     """Generate a backward-reference DAG and a direct-checker endpoint proof.
 
@@ -3556,16 +4111,20 @@ def shared_expansion_correspondence_proof(document):
                               for form in document['declarations'])
     return (
         f'-- shared-dag-entry-count: {len(entries)}\n'
+        f'-- shared-dag-model-bits: {shared_dag_model_bits(entries)}\n'
         f'-- shared-syntax-tree-count: {len(shared_trees)}\n'
         f'-- shared-rule-dependency-count: {len(rule_dependencies)}\n'
         '\nnamespace CSharedDAGCorrespondence\n'
         'open NLisp.CMacroCopy NLisp.CExpansion NLisp.ProofSharing\n'
         f'{shared_tree_definitions}'
         'def rules := sourceRules 0 CSourceCorrespondence.normalized\n'
+        f'def ruleFootprint : List RuleDependency := [{", ".join(rule_dependencies)}]\n'
         f'def expanded : List Tree := [{target_forms}]\n'
         f'def certificate : SharedDAGCertificate := ⟨[{", ".join(terms)}]⟩\n'
         'theorem certificate_rule_footprint_fresh_checked :\n'
         '    checkSharedDAGWithExtractedRuleFootprintFresh rules certificate = true := by decide\n'
+        'theorem certificate_supplied_rule_footprint_checked :\n'
+        '    checkSharedDAGRuleFootprint rules certificate ruleFootprint = true := by decide\n'
         'theorem certificate_endpoints :\n'
         '    checkedSharedDAGEndpoints rules certificate = some\n'
         f'      (.list [{source_forms}], .list [{target_forms}]) := by decide\n'
@@ -3762,12 +4321,14 @@ def process_correspondence_proof(document, mode, shared_expansion=False):
                 'end VerifiedNLispSource\n')
     fuel = 4 * syntax_nodes(document['declarations']) + 4
     if shared_expansion:
-        certificate_type = 'NLisp.ProcessCertificate.CheckedAutoSharedExpansion'
+        certificate_type = 'NLisp.ProcessCertificate.CheckedSharedExpansion'
         certificate_boundaries = (
             '  localCertificate_endpoints := CSharedDAGCorrespondence.certificate_endpoints,\n'
-            '  localCertificate_autoFootprint := CSharedDAGCorrespondence.certificate_rule_footprint_fresh_checked,\n')
-        source_theorem = 'source_expands_with_scopes_auto_shared'
-        fresh_theorem = 'source_expands_with_scopes_and_freshness_auto_shared'
+            '  localCertificate_fresh := CSharedDAGCorrespondence.certificate_fresh,\n'
+            '  ruleDependencies := CSharedDAGCorrespondence.ruleFootprint,\n'
+            '  localCertificate_ruleFootprint := CSharedDAGCorrespondence.certificate_supplied_rule_footprint_checked,\n')
+        source_theorem = 'source_expands_with_scopes_shared'
+        fresh_theorem = 'source_expands_with_scopes_and_freshness_shared'
         freshness_interval = 'certificate.localCertificate.freshIntervals'
     else:
         certificate_type = 'NLisp.ProcessCertificate.CheckedExpansion'
@@ -3780,8 +4341,8 @@ def process_correspondence_proof(document, mode, shared_expansion=False):
             '(NLisp.ExpansionCertificate.freshIntervals certificate.localCertificate)')
     shared_rule_footprint_theorem = (
         'theorem source_shared_rule_footprint :\n'
-        '  NLisp.ProcessCertificate.AutoSharedRuleFootprint certificate :=\n'
-        '  NLisp.ProcessCertificate.reconstructed_auto_shared_rule_dependencies certificate\n'
+        '  NLisp.ProcessCertificate.SharedRuleFootprint certificate :=\n'
+        '  NLisp.ProcessCertificate.shared_rule_footprint certificate\n'
         if shared_expansion else '')
     return ('\nnamespace VerifiedNLispSource\n'
             f'def certificate : {certificate_type} := {{\n'
@@ -3831,7 +4392,7 @@ def render_proof(document, mode, budget, shared_expansion=False):
         plan = termination_plan(document, budget['max_conversion_steps'])
         if plan['status'] != 'proved':
             raise UnknownResult('conservative macro call candidate graph: ' + plan['reason'])
-        proof = ('import NLisp\nset_option maxRecDepth 4096\nset_option maxHeartbeats 2000000\n' +
+        proof = ('import NLisp\nset_option maxRecDepth 100000\nset_option maxHeartbeats 20000000\n' +
                  source_correspondence_proof(document) +
                  termination_correspondence_proof(document, plan, standalone=True) +
                  process_correspondence_proof(document, 'termination'))
@@ -3847,21 +4408,21 @@ def render_proof(document, mode, budget, shared_expansion=False):
     expansion_proof = (shared_expansion_correspondence_proof(document)
                        if shared_expansion else expansion_correspondence_proof(document))
     proof = (exporter.export().replace('import NLisp\n',
-             'import NLisp\nset_option maxRecDepth 4096\nset_option maxHeartbeats 2000000\n', 1) +
+             'import NLisp\nset_option maxRecDepth 100000\nset_option maxHeartbeats 20000000\n', 1) +
              program_syntax_proof(document))
     if mode == 'poly':
         # Use one shared fuel budget for the source checker, header reader,
         # and checked decoder so checker evidence can be projected into the
         # per-function lowering certificates below.
-        source_decode_fuel = max(
-            512, max((syntax_nodes(declaration)
-                      for declaration in document['declarations']), default=0) + 1)
+        source_decode_fuel = exporter.source_decode_fuel
         function_declarations = [form for form in document['declarations']
                                  if atom(form[0]) == 'defun']
         all_function_forms = len(function_declarations) == len(document['declarations'])
         function_forms = ', '.join(binding_tree(form) for form in function_declarations)
         source_header_parts = []
         source_body_parts = []
+        root_records = []
+        root_lower_names = []
         source_header_body_parts = []
         source_header_read_exact_names = []
         decoded_definition_terms = []
@@ -3896,6 +4457,10 @@ def render_proof(document, mode, budget, shared_expansion=False):
             else:
                 source_header_parts.append(
                     f'def sourceHeader{index} : NLisp.ExpansionLowering.Header := decodedHeaders[{index}]\' (by decide)\n')
+            function_name = list(exporter.function_globals)[index]
+            source_header_parts.append(
+                f'theorem sourceHeaderIdentity{index} : sourceHeader{index}.identity = '
+                f'{exporter.global_ids[function_name]} := by native_decide\n')
             concrete_headers = ', '.join(f'sourceHeader{i}' for i in range(len(exporter.function_globals)))
             # Check bodies individually at the same boundary used by
             # decodeTopLevelProgram.  A single `decide` on the entire program
@@ -3906,11 +4471,29 @@ def render_proof(document, mode, budget, shared_expansion=False):
             named_body_term = (exporter.named_body_terms[index]
                                if index < len(exporter.named_body_terms) else None)
             if all_function_forms and named_body_term is not None:
+                decode_start, decode_end = exporter.named_body_decode_ranges[index]
+                for local_index, record_index in enumerate(range(decode_start, decode_end)):
+                    record = exporter.named_decode_nodes[record_index]
+                    source_body_parts.append(exporter.named_alignment_theorem(
+                        index, local_index, record))
+                    source_body_parts.append(exporter.named_decode_theorem(
+                        index, local_index, record,
+                        [f'sourceHeader{i}' for i in range(len(exporter.function_globals))]))
+                    source_body_parts.append(exporter.named_lowering_theorem(
+                        index, local_index, record))
+                root_decode_name = f'sourceBody{index}Subraw{decode_end - decode_start - 1}'
+                root_alignment_name = f'sourceBody{index}Subaligned{decode_end - decode_start - 1}'
+                root_lower_name = f'sourceBody{index}Sublowered{decode_end - decode_start - 1}'
+                root_lower_names.append(root_lower_name)
+                root_record = exporter.named_decode_nodes[decode_end - 1]
+                root_records.append(root_record)
                 checked_body_shape = (
                     f'theorem sourceCheckedBody{index}_shape : {raw_body_expression} = '
                     f'some {named_body_term} := by\n'
-                    f'  rw [sourceHeaderBodyNode{index}]\n'
-                    '  rfl\n')
+                    '  apply NLisp.Named.decodeExprChecked_of_decodeExpr_aligned\n'
+                    f'  · rw [sourceHeaderBodyNode{index}]\n'
+                    f'    exact {root_decode_name}\n'
+                    f'  · exact {root_alignment_name}\n')
                 checked_body_ok = (
                     f'theorem sourceCheckedBody{index}_ok : '
                     f'({raw_body_expression}).isSome = true := by\n'
@@ -3949,13 +4532,19 @@ def render_proof(document, mode, budget, shared_expansion=False):
                 f'theorem {arity_name} : sourceHeader{index}.parameters.length = '
                 f'signatures[{index}].parameters.length := by native_decide\n')
             if all_function_forms and named_body_term is not None:
+                root_record = root_records[index]
+                root_lower_name = root_lower_names[index]
+                root_locals = '[' + ', '.join(
+                    str(local[1]) for local, _ty in root_record['ctx']) + ']'
+                source_body_parts.append(
+                    f'theorem sourceBodyRootLocals{index} : sourceHeader{index}.parameters.map Prod.fst = '
+                    f'{root_locals} := by decide\n')
                 body_lowering_theorems.append(
                     f'theorem {theorem_name} : NLisp.Named.lower '
                     f'(sourceHeader{index}.parameters.map Prod.fst) sourceBody{index} = '
                     f'NLisp.PolyIR.erase bodies[{index}] := by\n'
-                    f'  rw [sourceBodyNamedShape{index}]\n'
-                    '  simp [NLisp.Named.lower_eq, NLisp.Named.lowerMany_eq, '
-                    'NLisp.Named.position, NLisp.PolyIR.erase, NLisp.PolyIR.eraseList, bodies]\n')
+                    f'  rw [sourceBodyRootLocals{index}, sourceBodyNamedShape{index}]\n'
+                    f'  exact {root_lower_name}\n')
             else:
                 body_lowering_theorems.append(
                     f'theorem {theorem_name} : NLisp.Named.lower '
@@ -4109,22 +4698,64 @@ def render_proof(document, mode, budget, shared_expansion=False):
             'def namedSource : NLisp.Named.Definitions := decodedSourceDefinitions\n',
             'end VerifiedPolyProgram\n',
             '\nnamespace VerifiedPolyProgram\n',
-            'theorem lowered_source_matches : NLisp.Named.lowerDefinitions namedSource = program.erase := by\n',
-            '  rw [program_erasure]\n',
-            '  change\n',
-            '    [\n' + ''.join(
-                f'      (⟨(sourceHeader{index}.parameters.map Prod.fst).length, '
+            ''.join(
+                f'theorem lowered_source_matches_runtime{index} : '
+                f'(⟨(sourceHeader{index}.parameters.map Prod.fst).length, '
                 f'NLisp.Named.lower (sourceHeader{index}.parameters.map Prod.fst) sourceBody{index}⟩ '
-                f': NLisp.PolyIR.RuntimeDefinition)' + (',\n' if index + 1 < len(exporter.function_globals) else '\n')
+                f': NLisp.PolyIR.RuntimeDefinition) = '
+                f'(⟨signatures[{index}].parameters.length, '
+                f'NLisp.PolyIR.erase bodies[{index}]⟩ : NLisp.PolyIR.RuntimeDefinition) := by\n'
+                f'  exact {runtime_definition_names[index]}\n'
                 for index in range(len(exporter.function_globals))) +
-            '    ] =\n',
-            '    [\n' + ''.join(
-                f'      (⟨signatures[{index}].parameters.length, '
-                f'NLisp.PolyIR.erase bodies[{index}]⟩ : NLisp.PolyIR.RuntimeDefinition)' +
-                (',\n' if index + 1 < len(exporter.function_globals) else '\n')
+            ''.join(
+                f'theorem lowered_source_matches_at{index} : '
+                f'(NLisp.Named.lowerDefinitions namedSource)[{index}]? = '
+                f'program.erase.get? {index} := by\n'
+                f'  have namedDefinitionAt : namedSource[{index}]? = some '
+                f'((sourceHeader{index}.parameters.map Prod.fst), sourceBody{index}) := by\n'
+                f'    simp [namedSource, decodedSourceDefinitions]\n'
+                f'  have namedLookup := NLisp.Named.definitions_lookup namedSource namedDefinitionAt\n'
+                f'  have signatureBound : {index} < program.signatures.length := by\n'
+                f'    rw [program_signatures]\n'
+                f'    simp [signatures]\n'
+                f'  let functionIndex : Fin program.signatures.length := ⟨{index}, signatureBound⟩\n'
+                f'  have bodyAt : (program.definitions functionIndex).body.expression = bodies[{index}] :=\n'
+                f'    program_body_at functionIndex\n'
+                f'  have runtimeLookup := NLisp.PolyIR.Program.erase_lookup program {index} signatureBound\n'
+                f'  have runtimeLookupExact : program.erase.get? {index} =\n'
+                f'      some (⟨signatures[{index}].parameters.length, NLisp.PolyIR.erase bodies[{index}]⟩ : '
+                f'NLisp.PolyIR.RuntimeDefinition) := by\n'
+                f'    simpa [program_signatures, functionIndex, bodyAt] using runtimeLookup\n'
+                f'  rw [namedLookup, runtimeLookupExact]\n'
+                f'  exact congrArg some lowered_source_matches_runtime{index}\n'
                 for index in range(len(exporter.function_globals))) +
-            '    ]\n',
-            f'  rw [{", ".join(runtime_definition_names)}]\n',
+            'theorem lowered_source_matches : NLisp.Named.lowerDefinitions namedSource = program.erase := by\n',
+            '  have namedLength : (NLisp.Named.lowerDefinitions namedSource).length = '
+            f'{len(exporter.function_globals)} := by\n',
+            '    simp [NLisp.Named.lowerDefinitions, namedSource, decodedSourceDefinitions]\n',
+            '    all_goals decide\n',
+            '  have runtimeLength : program.erase.length = '
+            f'{len(exporter.function_globals)} := by\n',
+            '    simp [NLisp.PolyIR.Program.erase, program_signatures, signatures]\n',
+            '    all_goals decide\n',
+            '  apply List.ext_get (by rw [namedLength, runtimeLength])\n',
+            '  intro index leftBound rightBound\n',
+            '  have indexLt : index < (NLisp.Named.lowerDefinitions namedSource).length := leftBound\n',
+            '  rw [namedLength] at indexLt\n',
+            '  have indexCases : ' + ' ∨ '.join(
+                f'index = {index}' for index in range(len(exporter.function_globals))) + ' := by omega\n',
+            '  rcases indexCases with ' + ' | '.join(
+                f'indexEq{index}' for index in range(len(exporter.function_globals))) + '\n' +
+            ''.join(
+                f'  · subst index\n'
+                f'    have leftLookup := List.get?_eq_get leftBound\n'
+                f'    have rightLookup := List.get?_eq_get rightBound\n'
+                f'    have pointwise := lowered_source_matches_at{index}\n'
+                f'    change (NLisp.Named.lowerDefinitions namedSource).get? {index} = '
+                f'program.erase.get? {index} at pointwise\n'
+                f'    rw [leftLookup, rightLookup] at pointwise\n'
+                f'    exact Option.some.inj pointwise\n'
+                for index in range(len(exporter.function_globals))),
             'end VerifiedPolyProgram\n',
             '\nnamespace VerifiedPolyProgram\n',
             f'def namedEntry : NLisp.Named.Expr := .app (.global {exporter.indices["main"]}) []\n',

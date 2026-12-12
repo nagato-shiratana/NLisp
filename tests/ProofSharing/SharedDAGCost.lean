@@ -132,6 +132,22 @@ example (rules : List (Nat × Tree)) (certificate : SharedDAGCertificate)
         sharedDAGBits certificate * (rules.length + 4 * sharedDAGBits certificate) :=
   checkSharedDAGWithCost_cost_le_quadratic rules certificate accepted
 
+example (rules : List (Nat × Tree)) (certificate : SharedDAGCertificate)
+    (accepted : (checkSharedDAGWithCost rules certificate).1 = true) :
+    (checkSharedDAGWithCost rules certificate).2 ≤
+      2 * sharedDAGCheckInputBits rules certificate +
+        4 * sharedDAGCheckInputBits rules certificate *
+          sharedDAGCheckInputBits rules certificate :=
+  checkSharedDAGWithCost_cost_le_quadratic_totalBits rules certificate accepted
+
+example (rules : List (Nat × Tree)) (certificate : SharedDAGCertificate) :
+    (checkSharedDAGWithCost rules certificate).2 ≤
+      2 * sharedDAGCheckInputBits rules certificate +
+        4 * sharedDAGCheckInputBits rules certificate *
+          sharedDAGCheckInputBits rules certificate :=
+  checkSharedDAGWithCost_cost_le_quadratic_totalBits_unconditionally
+    rules certificate
+
 #print axioms listLookupWithCost_result
 #print axioms listLookupWithCost_le_length
 #print axioms verifySharedDAGAuxWithCost_result
@@ -152,3 +168,5 @@ example (rules : List (Nat × Tree)) (certificate : SharedDAGCertificate)
 #print axioms checkSharedDAGWithCost_cost_ge_entries
 #print axioms sharedDAGEntriesCostEnvelope_le_quadratic
 #print axioms checkSharedDAGWithCost_cost_le_quadratic
+#print axioms checkSharedDAGWithCost_cost_le_quadratic_totalBits
+#print axioms checkSharedDAGWithCost_cost_le_quadratic_totalBits_unconditionally

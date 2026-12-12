@@ -58,11 +58,16 @@ import NLisp.ProofSharing.AbstractSyntax
 import NLisp.ProofSharing.BindingInterface
 import NLisp.ProofSharing.InterfaceSize
 import NLisp.ProofSharing.Instantiation
+import NLisp.ProofSharing.InstantiationSize
+import NLisp.ProofSharing.ReuseCertificateSize
 import NLisp.ProofSharing.TypedReaderPaths
+import NLisp.ProofSharing.TypeReaderAgreement
+import NLisp.ProofSharing.TypedLetMetadataAgreement
 import NLisp.ProofSharing.CheckedInterface
 import NLisp.ProofSharing.InterfaceNecessity
 import NLisp.ProofSharing.DerivationTemplate
 import NLisp.ProofSharing.RuleTransport
+import NLisp.ProofSharing.GeneratedScopeTransport
 import NLisp.ProofSharing.ReferenceTree
 import NLisp.ProofSharing.T1Composition
 import NLisp.ProofSharing.InterfaceExtraction

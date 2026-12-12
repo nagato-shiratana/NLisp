@@ -61,6 +61,50 @@ structure TypedRuleContractInfo where
   parameterNamesUnique : distinctKeys id parameterNames = true
   deriving Repr
 
+/-- Convert an ordered rule input-type vector to zero-based hole slots. -/
+def typedRuleHoleContractsFrom (nextSlot : Nat) :
+    List NLisp.TypedExpansion.Ty → List HoleContract
+  | [] => []
+  | inputType :: rest =>
+      ⟨nextSlot, inputType⟩ :: typedRuleHoleContractsFrom (nextSlot + 1) rest
+
+/-- The typed macro-rule decoder exposes its input types as explicit,
+zero-based hole contracts. -/
+def TypedRuleContractInfo.holeContracts (info : TypedRuleContractInfo) :
+    List HoleContract := typedRuleHoleContractsFrom 0 info.inputTypes
+
+/-- Proposition-level description of a consecutively numbered slot vector. -/
+def SequentialHoleSlotsFrom (nextSlot : Nat) : List Nat → Prop
+  | [] => True
+  | slot :: rest => slot = nextSlot ∧ SequentialHoleSlotsFrom (nextSlot + 1) rest
+
+theorem typedRuleHoleContractsFrom_slotsSequential (nextSlot : Nat)
+    (types : List NLisp.TypedExpansion.Ty) :
+    SequentialHoleSlotsFrom nextSlot
+      ((typedRuleHoleContractsFrom nextSlot types).map HoleContract.slot) := by
+  induction types generalizing nextSlot with
+  | nil => simp [typedRuleHoleContractsFrom, SequentialHoleSlotsFrom]
+  | cons head tail ih =>
+      simp [typedRuleHoleContractsFrom, SequentialHoleSlotsFrom, ih]
+
+theorem typedRuleHoleContractsFrom_types (nextSlot : Nat)
+    (types : List NLisp.TypedExpansion.Ty) :
+    (typedRuleHoleContractsFrom nextSlot types).map HoleContract.type = types := by
+  induction types generalizing nextSlot with
+  | nil => rfl
+  | cons head tail ih =>
+      simp [typedRuleHoleContractsFrom, ih]
+
+theorem TypedRuleContractInfo.holeContracts_types (info : TypedRuleContractInfo) :
+    info.holeContracts.map HoleContract.type = info.inputTypes := by
+  exact typedRuleHoleContractsFrom_types 0 info.inputTypes
+
+theorem TypedRuleContractInfo.holeContracts_slotsSequential
+    (info : TypedRuleContractInfo) :
+    SequentialHoleSlotsFrom 0 (info.holeContracts.map HoleContract.slot) := by
+  simpa [TypedRuleContractInfo.holeContracts] using
+    typedRuleHoleContractsFrom_slotsSequential 0 info.inputTypes
+
 /-- The retained typed input rows simultaneously determine the ordered rule
 names and the macro-contract context types. -/
 theorem TypedRuleContractInfo.inputContracts_aligned
