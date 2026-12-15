@@ -156,9 +156,18 @@ inductive Expands (rules : List (Nat × Tree)) : Tree → Tree → Prop where
       Expands rules input output
   | trans : Expands rules first second → Expands rules second third → Expands rules first third
 
+/- The reserved lexical-binder namespace as character data.  Keeping this
+   prefix test on `String.toList` makes its append behavior available to the
+   source-safety proofs without unfolding UTF-8 substring machinery. -/
+def generatedBinderNamePrefix : List Char := ['#', '%', 'n', 'l', 'i', 's', 'p']
+
+def hasGeneratedBinderNamePrefix (name : String) : Bool :=
+  generatedBinderNamePrefix.isPrefixOf name.toList
+
 noncomputable def sourceAtomsValid : Tree → Bool :=
   Tree.rec (motive_1 := fun _ => Bool) (motive_2 := fun _ => Bool)
-    (fun atom => atom.origin.isNone && atom.token % 3 == 1 && !atom.name.startsWith "#%nlisp")
+    (fun atom => atom.origin.isNone && atom.token % 3 == 1 &&
+      !hasGeneratedBinderNamePrefix atom.name)
     (fun _ children => children) true (fun _ _ head tail => head && tail)
 
 theorem source_and_generated_ids_differ (source : identity % 3 = 1) (counter : Nat) :

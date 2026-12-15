@@ -34,6 +34,18 @@ private theorem mem_append_right {α : Type} (left right : List α) {item : α}
         exact Or.inr (ih member)
   exact each left member
 
+theorem List.mem_decompose_append {α : Type} {item : α} {items : List α}
+    (member : item ∈ items) :
+    ∃ before after, items = before ++ item :: after := by
+  induction items with
+  | nil => simp at member
+  | cons head tail ih =>
+      rcases List.mem_cons.mp member with same | inTail
+      · subst head
+        exact ⟨[], tail, rfl⟩
+      · obtain ⟨before, after, shape⟩ := ih inTail
+        exact ⟨head :: before, after, by simp [shape]⟩
+
 private theorem mem_map_counter (values : List Nat) (target index : Nat)
     (member : target ∈ values) :
     (target, index) ∈ values.map (fun child => (child, index)) := by
@@ -69,6 +81,23 @@ theorem holeEntries_success_lengths (parameters arguments : List Tree) (holes : 
                   have tailLengths := ih arguments tailHoles tailResult
                   simp [holeEntries, tailResult, tailLengths]
 
+theorem successful_match_has_hole_arguments (rule input : Tree) (holes : Holes)
+    (template : Tree)
+    (matched : matchRule rule input = some (holes, template)) :
+    ∃ parameters callHead arguments,
+      input = .list (.atom callHead :: arguments) ∧
+      holeEntries parameters arguments = some holes := by
+  unfold matchRule at matched
+  split at matched
+  all_goals try split at matched
+  case h_1.inl =>
+    rename_i _ _ pattern parameters _ _ _ called arguments _
+    rcases Option.map_eq_some'.mp matched with ⟨generatedHoles, holesMatch, pairMatch⟩
+    have holesEq : generatedHoles = holes := congrArg Prod.fst pairMatch
+    subst holes
+    exact ⟨parameters, called, arguments, rfl, holesMatch⟩
+  all_goals simp_all
+
 theorem successful_match_has_signature (rule input : Tree) (holes : Holes) (template : Tree)
     (matched : matchRule rule input = some (holes, template)) :
     ∃ ruleHead arity callHead arguments,
@@ -98,6 +127,47 @@ def targetsOfSignature (name : String) (arity : Nat) : Nat → List (Nat × Tree
       if signature rule = some (name, arity) then
         index :: targetsOfSignature name arity (index + 1) tail
       else targetsOfSignature name arity (index + 1) tail
+
+/- A macro template may evaluate in operator position. If a literal atom is
+   the whole copied result, its eventual call arity is supplied by the
+   surrounding syntax, so termination checking must include every rule with
+   that name, regardless of arity. -/
+def targetsOfName (name : String) : Nat → List (Nat × Tree) → List Nat
+  | _, [] => []
+  | index, (_, rule) :: tail =>
+      if (signature rule).map Prod.fst = some name then
+        index :: targetsOfName name (index + 1) tail
+      else targetsOfName name (index + 1) tail
+
+def rootLiteralAtomTargets (rules : List (Nat × Tree)) (holes : List String) :
+    Tree → List Nat
+  | .atom head =>
+      if head.name ∈ holes then [] else targetsOfName head.name 0 rules
+  | .list _ => []
+
+theorem targetsOfSignature_subset_targetsOfName (name : String) (arity start : Nat)
+    (rules : List (Nat × Tree)) {target : Nat}
+    (member : target ∈ targetsOfSignature name arity start rules) :
+    target ∈ targetsOfName name start rules := by
+  induction rules generalizing start with
+  | nil => simp [targetsOfSignature] at member
+  | cons entry tail ih =>
+      rcases entry with ⟨owner, rule⟩
+      by_cases exactSignature : signature rule = some (name, arity)
+      · simp only [targetsOfSignature, exactSignature] at member
+        have sameName : (signature rule).map Prod.fst = some name := by
+          simp [exactSignature]
+        rcases List.mem_cons.mp member with same | tailMember
+        · subst target
+          simp [targetsOfName, sameName]
+        · have tailNameMember := ih (start + 1) tailMember
+          simp [targetsOfName, sameName, tailNameMember]
+      · have tailMember : target ∈ targetsOfSignature name arity (start + 1) tail := by
+          simpa [targetsOfSignature, exactSignature] using member
+        have tailNameMember := ih (start + 1) tailMember
+        by_cases sameName : (signature rule).map Prod.fst = some name
+        · simp [targetsOfName, sameName, tailNameMember]
+        · simpa [targetsOfName, sameName] using tailNameMember
 
 theorem findRule_of_member_signature (name : String) (arity start : Nat)
     (rules : List (Nat × Tree)) (owner : Nat) (rule : Tree)
@@ -156,6 +226,97 @@ def targetsOfArity (arity : Nat) : Nat → List (Nat × Tree) → List Nat
         index :: targetsOfArity arity (index + 1) tail
       else targetsOfArity arity (index + 1) tail
 
+theorem targetsOfSignature_subset_targetsOfArity (name : String) (arity start : Nat)
+    (rules : List (Nat × Tree)) :
+    ∀ target, target ∈ targetsOfSignature name arity start rules →
+      target ∈ targetsOfArity arity start rules := by
+  induction rules generalizing start with
+  | nil => intro target member; simp [targetsOfSignature] at member
+  | cons entry tail ih =>
+      rcases entry with ⟨owner, rule⟩
+      intro target member
+      by_cases signatureMatches : signature rule = some (name, arity)
+      · have split : target = start ∨
+            target ∈ targetsOfSignature name arity (start + 1) tail := by
+          simpa [targetsOfSignature, signatureMatches] using member
+        rcases split with same | rest
+        · subst target
+          have arityMatches : (signature rule).map Prod.snd = some arity := by
+            simp [signatureMatches]
+          simp [targetsOfArity, arityMatches]
+        · have arityMatches : (signature rule).map Prod.snd = some arity := by
+            simp [signatureMatches]
+          have rest' := ih (start + 1) target rest
+          rw [targetsOfArity, if_pos arityMatches]
+          simp only [List.mem_cons]
+          exact Or.inr rest'
+      · have rest : target ∈ targetsOfSignature name arity (start + 1) tail := by
+          simpa [targetsOfSignature, signatureMatches] using member
+        have rest' := ih (start + 1) target rest
+        by_cases arityMatches : (signature rule).map Prod.snd = some arity
+        · rw [targetsOfArity, if_pos arityMatches]
+          simp only [List.mem_cons]
+          exact Or.inr rest'
+        · rw [targetsOfArity, if_neg arityMatches]
+          exact rest'
+
+/- A hole used as a complete expression may be replaced by a macro call of
+   any arity. Keep every rule index as a candidate; an accepted graph ensures
+   the rules can be parsed before checking ranks. -/
+def targetsOfAnyArity : Nat → List (Nat × Tree) → List Nat
+  | _, [] => []
+  | index, _ :: tail => index :: targetsOfAnyArity (index + 1) tail
+
+theorem targetsOfSignature_subset_targetsOfAnyArity (name : String) (arity start : Nat)
+    (rules : List (Nat × Tree)) :
+    ∀ target, target ∈ targetsOfSignature name arity start rules →
+      target ∈ targetsOfAnyArity start rules := by
+  induction rules generalizing start with
+  | nil => intro target member; simp [targetsOfSignature] at member
+  | cons entry tail ih =>
+      rcases entry with ⟨owner, rule⟩
+      intro target member
+      by_cases sigMatches : signature rule = some (name, arity)
+      · have split : target = start ∨
+            target ∈ targetsOfSignature name arity (start + 1) tail := by
+          simpa [targetsOfSignature, sigMatches] using member
+        rcases split with same | rest
+        · subst target
+          simp [targetsOfAnyArity]
+        · have restAny := ih (start + 1) target rest
+          simp [targetsOfAnyArity]
+          exact Or.inr restAny
+      · have rest : target ∈ targetsOfSignature name arity (start + 1) tail := by
+          simpa [targetsOfSignature, sigMatches] using member
+        have restAny := ih (start + 1) target rest
+        simp [targetsOfAnyArity]
+        exact Or.inr restAny
+
+theorem targetsOfArity_subset_targetsOfAnyArity (arity start : Nat)
+    (rules : List (Nat × Tree)) :
+    ∀ target, target ∈ targetsOfArity arity start rules →
+      target ∈ targetsOfAnyArity start rules := by
+  induction rules generalizing start with
+  | nil => intro target member; simp [targetsOfArity] at member
+  | cons entry tail ih =>
+      rcases entry with ⟨owner, rule⟩
+      intro target member
+      by_cases sameArity : (signature rule).map Prod.snd = some arity
+      · have split : target = start ∨
+            target ∈ targetsOfArity arity (start + 1) tail := by
+          simpa [targetsOfArity, sameArity] using member
+        rcases split with same | rest
+        · subst target
+          simp [targetsOfAnyArity]
+        · have restAny := ih (start + 1) target rest
+          simp [targetsOfAnyArity]
+          exact Or.inr restAny
+      · have rest : target ∈ targetsOfArity arity (start + 1) tail := by
+          simpa [targetsOfArity, sameArity] using member
+        have restAny := ih (start + 1) target rest
+        simp [targetsOfAnyArity]
+        exact Or.inr restAny
+
 theorem findRule_mem_targetsOfArity (name : String) (arity start : Nat)
     (rules : List (Nat × Tree)) (target : Nat)
     (found : findRule name arity start rules = some target) :
@@ -195,7 +356,8 @@ def callOperations : Nat → CallOperations
       let previous := callOperations fuel
       { calls := fun rules holes tree =>
           match tree with
-          | .atom _ => some []
+          | .atom head =>
+              if head.name ∈ holes then some (targetsOfAnyArity 0 rules) else some []
           | .list items =>
               match previous.callsMany rules holes items with
               | none => none
@@ -221,6 +383,194 @@ def callOperations : Nat → CallOperations
 def calls (fuel : Nat) := (callOperations fuel).calls
 def callsMany (fuel : Nat) := (callOperations fuel).callsMany
 
+def callsRootCandidates (rules : List (Nat × Tree)) (holes : List String)
+    (items : List Tree) : List Nat :=
+  match items with
+  | .atom head :: arguments =>
+      if head.name ∈ holes then targetsOfArity arguments.length 0 rules
+      else targetsOfSignature head.name arguments.length 0 rules
+  | _ => []
+
+/-- Successful static-call extraction is independent of the inspection fuel.
+    The fuel controls whether traversal can finish; once two traversals
+    succeed, they return the same ordered candidate list, including duplicate
+    occurrences. -/
+theorem calls_targets_unique : ∀ fuel₁,
+    (∀ fuel₂ rules holes tree targets₁ targets₂,
+      calls fuel₁ rules holes tree = some targets₁ →
+      calls fuel₂ rules holes tree = some targets₂ → targets₁ = targets₂) ∧
+    (∀ fuel₂ rules holes trees targets₁ targets₂,
+      callsMany fuel₁ rules holes trees = some targets₁ →
+      callsMany fuel₂ rules holes trees = some targets₂ → targets₁ = targets₂) := by
+  intro fuel₁
+  induction fuel₁ with
+  | zero =>
+      constructor
+      · intro fuel₂ rules holes tree targets₁ targets₂ accepted
+        simp [calls, callsMany, callOperations] at accepted
+      · intro fuel₂ rules holes trees targets₁ targets₂ accepted
+        simp [calls, callsMany, callOperations] at accepted
+  | succ fuel₁ ih =>
+      constructor
+      · intro fuel₂ rules holes tree targets₁ targets₂ accepted₁ accepted₂
+        cases tree with
+        | atom head =>
+            cases fuel₂ with
+            | zero => simp [calls, callsMany, callOperations] at accepted₂
+            | succ fuel₂ => simp_all [calls, callsMany, callOperations]
+        | list items =>
+            cases fuel₂ with
+            | zero => simp [calls, callsMany, callOperations] at accepted₂
+            | succ fuel₂ =>
+                cases first : (callOperations fuel₁).callsMany rules holes items with
+                | none => simp [calls, callsMany, callOperations, first] at accepted₁
+                | some firstCalls =>
+                    cases second : (callOperations fuel₂).callsMany rules holes items with
+                    | none => simp [calls, callsMany, callOperations, second] at accepted₂
+                    | some secondCalls =>
+                        have first' : callsMany fuel₁ rules holes items = some firstCalls := by
+                          simpa [callsMany] using first
+                        have second' : callsMany fuel₂ rules holes items = some secondCalls := by
+                          simpa [callsMany] using second
+                        have sameNested := ih.2 fuel₂ rules holes items firstCalls
+                          secondCalls first' second'
+                        simp_all [calls, callsMany, callOperations, first, second, sameNested]
+      · intro fuel₂ rules holes trees targets₁ targets₂ accepted₁ accepted₂
+        cases trees with
+        | nil =>
+            cases fuel₂ with
+            | zero => simp [calls, callsMany, callOperations] at accepted₂
+            | succ fuel₂ => simp_all [calls, callsMany, callOperations]
+        | cons head tail =>
+            cases fuel₂ with
+            | zero => simp [calls, callsMany, callOperations] at accepted₂
+            | succ fuel₂ =>
+                cases head₁ : (callOperations fuel₁).calls rules holes head with
+                | none => simp [calls, callsMany, callOperations, head₁] at accepted₁
+                | some headCalls₁ =>
+                    cases tail₁ : (callOperations fuel₁).callsMany rules holes tail with
+                    | none => simp [calls, callsMany, callOperations, head₁, tail₁] at accepted₁
+                    | some tailCalls₁ =>
+                        cases head₂ : (callOperations fuel₂).calls rules holes head with
+                        | none => simp [calls, callsMany, callOperations, head₂] at accepted₂
+                        | some headCalls₂ =>
+                            cases tail₂ : (callOperations fuel₂).callsMany rules holes tail with
+                            | none => simp [calls, callsMany, callOperations, head₂, tail₂] at accepted₂
+                            | some tailCalls₂ =>
+                                have head₁' : calls fuel₁ rules holes head = some headCalls₁ := by
+                                  simpa [calls] using head₁
+                                have head₂' : calls fuel₂ rules holes head = some headCalls₂ := by
+                                  simpa [calls] using head₂
+                                have tail₁' : callsMany fuel₁ rules holes tail = some tailCalls₁ := by
+                                  simpa [callsMany] using tail₁
+                                have tail₂' : callsMany fuel₂ rules holes tail = some tailCalls₂ := by
+                                  simpa [callsMany] using tail₂
+                                have sameHead := ih.1 fuel₂ rules holes head headCalls₁
+                                  headCalls₂ head₁' head₂'
+                                have sameTail := ih.2 fuel₂ rules holes tail tailCalls₁
+                                  tailCalls₂ tail₁' tail₂'
+                                simp_all [calls, callsMany, callOperations, head₁, tail₁,
+                                  head₂, tail₂, sameHead, sameTail]
+
+/-- The static call extractor succeeds when fuel exceeds the number of syntax
+    nodes it must inspect. This gives actual machine states a finite,
+    state-derived frontier without assuming that the runtime expansion fuel
+    also covers unrelated branches of the tree. -/
+theorem calls_sufficient_fuel : ∀ fuel,
+    (∀ rules holes tree, 2 * treeNodeCount tree ≤ fuel →
+      ∃ targets, calls fuel rules holes tree = some targets) ∧
+    (∀ rules holes trees, 2 * treeListNodeCount trees < fuel →
+      ∃ targets, callsMany fuel rules holes trees = some targets) := by
+  intro fuel
+  induction fuel with
+  | zero =>
+      constructor
+      · intro rules holes tree impossible
+        cases tree with
+        | atom head => simp [treeNodeCount] at impossible
+        | list items => rw [treeNodeCount_list] at impossible; omega
+      · intro rules holes trees impossible
+        omega
+  | succ fuel ih =>
+      constructor
+      · intro rules holes tree enough
+        cases tree with
+        | atom head =>
+            refine ⟨if head.name ∈ holes then targetsOfAnyArity 0 rules else [], ?_⟩
+            by_cases inHole : head.name ∈ holes <;> simp [calls, callOperations, inHole]
+        | list items =>
+            have itemsEnough : 2 * treeListNodeCount items < fuel := by
+              rw [treeNodeCount_list] at enough
+              omega
+            obtain ⟨nested, nestedAccepted⟩ := ih.2 rules holes items itemsEnough
+            let targets := match items with
+              | .atom callHead :: arguments =>
+                  (if callHead.name ∈ holes then
+                    targetsOfArity arguments.length 0 rules
+                  else targetsOfSignature callHead.name arguments.length 0 rules) ++ nested
+              | _ => nested
+            have nestedAccepted' :
+                (callOperations fuel).callsMany rules holes items = some nested := by
+              simpa [callsMany] using nestedAccepted
+            refine ⟨targets, ?_⟩
+            cases items with
+            | nil =>
+                simp only [calls, callOperations]
+                rw [nestedAccepted']
+            | cons first rest =>
+                cases first with
+                | atom callHead =>
+                    by_cases inHole : callHead.name ∈ holes
+                    · simp only [calls, callOperations]
+                      rw [nestedAccepted']
+                      simp [targets, inHole]
+                    · simp only [calls, callOperations]
+                      rw [nestedAccepted']
+                      simp [targets, inHole]
+                | list nestedHead =>
+                    simp only [calls, callOperations]
+                    rw [nestedAccepted']
+      · intro rules holes trees enough
+        cases trees with
+        | nil =>
+            refine ⟨[], ?_⟩
+            simp [callsMany, callOperations]
+        | cons head tail =>
+            change 2 * (treeNodeCount head + treeListNodeCount tail) < fuel + 1 at enough
+            have headPositive : 0 < treeNodeCount head := by
+              cases head <;> simp [treeNodeCount]
+            have headEnough : 2 * treeNodeCount head ≤ fuel := by omega
+            have tailEnough : 2 * treeListNodeCount tail < fuel := by omega
+            obtain ⟨headCalls, headAccepted⟩ := ih.1 rules holes head headEnough
+            obtain ⟨tailCalls, tailAccepted⟩ := ih.2 rules holes tail tailEnough
+            refine ⟨headCalls ++ tailCalls, ?_⟩
+            simp only [callsMany, callOperations]
+            rw [show (callOperations fuel).calls rules holes head = some headCalls by
+              simpa [calls] using headAccepted]
+            rw [show (callOperations fuel).callsMany rules holes tail = some tailCalls by
+              simpa [callsMany] using tailAccepted]
+
+/-- The pending static-call candidates of a tree, computed at a fuel bound
+    derived from that tree's size. The extractor preserves occurrence order
+    and duplicates, which lets the ranked frontier count sibling calls. -/
+noncomputable def callsFrontier (rules : List (Nat × Tree)) (tree : Tree) : List Nat :=
+  Classical.choose ((calls_sufficient_fuel (2 * treeNodeCount tree)).1
+    rules [] tree (Nat.le_refl _))
+
+theorem callsFrontier_spec (rules : List (Nat × Tree)) (tree : Tree) :
+    calls (2 * treeNodeCount tree) rules [] tree = some (callsFrontier rules tree) :=
+  Classical.choose_spec ((calls_sufficient_fuel (2 * treeNodeCount tree)).1
+    rules [] tree (Nat.le_refl _))
+
+/-- Any successful call extraction for a state yields its canonical frontier,
+    even when the caller used a different sufficient inspection fuel. -/
+theorem callsFrontier_eq_of_success (rules : List (Nat × Tree)) (tree : Tree)
+    (fuel : Nat) (targets : List Nat)
+    (accepted : calls fuel rules [] tree = some targets) :
+    callsFrontier rules tree = targets :=
+  (calls_targets_unique (2 * treeNodeCount tree)).1 fuel rules [] tree
+    (callsFrontier rules tree) targets (callsFrontier_spec rules tree) accepted
+
 theorem calls_direct_macro_complete (fuel : Nat) (rules : List (Nat × Tree))
     (holes : List String) (head : Atom) (arguments : List Tree) (target : Nat)
     (targets : List Nat) (notHole : head.name ∉ holes)
@@ -238,6 +588,173 @@ theorem calls_direct_macro_complete (fuel : Nat) (rules : List (Nat × Tree))
       exact mem_append_left _ _
         (findRule_mem_targetsOfSignature head.name arguments.length 0 rules target found)
 
+/-- At a literal macro call's root, the frontier extractor puts the whole
+    candidate block for that call before the candidates nested in its
+    arguments. Keeping this block decomposition (rather than only membership)
+    is what lets a machine step discard alternative rule indices for the same
+    occurrence while replacing its selected candidate. -/
+theorem calls_direct_macro_frontier_block (fuel : Nat) (rules : List (Nat × Tree))
+    (holes : List String) (head : Atom) (arguments : List Tree)
+    (frontier : List Nat) (notHole : head.name ∉ holes)
+    (accepted : calls (fuel + 1) rules holes
+      (.list (.atom head :: arguments)) = some frontier) :
+    ∃ nested,
+      callsMany fuel rules holes (.atom head :: arguments) = some nested ∧
+      frontier = targetsOfSignature head.name arguments.length 0 rules ++ nested := by
+  simp only [calls, callOperations] at accepted
+  generalize nestedResult : (callOperations fuel).callsMany rules holes
+      (.atom head :: arguments) = nestedOption at accepted
+  cases nestedOption with
+  | none => simp [nestedResult] at accepted
+  | some nested =>
+      have frontierEq :
+          targetsOfSignature head.name arguments.length 0 rules ++ nested = frontier := by
+        simpa [nestedResult, notHole] using accepted
+      have nestedAccepted :
+          callsMany fuel rules holes (.atom head :: arguments) = some nested := by
+        simpa [callsMany] using nestedResult
+      exact ⟨nested, nestedAccepted, frontierEq.symm⟩
+
+/-- Root extraction always emits one complete call-candidate block followed
+    by the recursively extracted argument calls. A formal head uses the
+    conservative arity block; a literal head uses its exact signature block. -/
+theorem calls_root_macro_frontier_block (fuel : Nat) (rules : List (Nat × Tree))
+    (holes : List String) (head : Atom) (arguments : List Tree)
+    (frontier : List Nat)
+    (accepted : calls (fuel + 1) rules holes
+      (.list (.atom head :: arguments)) = some frontier) :
+    ∃ candidates nested,
+      callsMany fuel rules holes (.atom head :: arguments) = some nested ∧
+      frontier = candidates ++ nested ∧
+      candidates = if head.name ∈ holes then
+        targetsOfArity arguments.length 0 rules else
+        targetsOfSignature head.name arguments.length 0 rules := by
+  by_cases headIsHole : head.name ∈ holes
+  · simp only [calls, callOperations] at accepted
+    generalize nestedResult : (callOperations fuel).callsMany rules holes
+        (.atom head :: arguments) = nestedOption at accepted
+    cases nestedOption with
+    | none => simp [nestedResult] at accepted
+    | some nested =>
+        have frontierEq :
+            targetsOfArity arguments.length 0 rules ++ nested = frontier := by
+          simpa [nestedResult, headIsHole] using accepted
+        have nestedAccepted :
+            callsMany fuel rules holes (.atom head :: arguments) = some nested := by
+          simpa [callsMany] using nestedResult
+        exact ⟨targetsOfArity arguments.length 0 rules, nested,
+          nestedAccepted, frontierEq.symm, by simp [headIsHole]⟩
+  · have headNotHole : head.name ∉ holes := headIsHole
+    obtain ⟨nested, nestedAccepted, frontierEq⟩ :=
+      calls_direct_macro_frontier_block fuel rules holes head arguments frontier
+        headNotHole accepted
+    exact ⟨targetsOfSignature head.name arguments.length 0 rules, nested,
+      nestedAccepted, frontierEq, by simp [headIsHole]⟩
+
+def rootCallCandidates (rules : List (Nat × Tree)) (holes : List String) :
+    List Tree → List Nat
+  | .atom head :: arguments =>
+      if head.name ∈ holes then targetsOfArity arguments.length 0 rules
+      else targetsOfSignature head.name arguments.length 0 rules
+  | _ => []
+
+/-- Split any successful list-tree extraction into its root call block (if
+    the list head is an atom) and the recursively extracted nested calls. -/
+theorem calls_list_root_block (fuel : Nat) (rules : List (Nat × Tree))
+    (holes : List String) (items : List Tree) (frontier : List Nat)
+    (accepted : calls (fuel + 1) rules holes (.list items) = some frontier) :
+    ∃ rootBlock nested,
+      callsMany fuel rules holes items = some nested ∧
+      frontier = rootBlock ++ nested ∧
+      rootBlock = rootCallCandidates rules holes items := by
+  cases items with
+  | nil =>
+      simp only [calls, callOperations] at accepted
+      cases nestedResult : (callOperations fuel).callsMany rules holes [] with
+      | none => simp [nestedResult] at accepted
+      | some nested =>
+          have frontierEq : nested = frontier := by
+            simpa [nestedResult] using accepted
+          have nestedAccepted : callsMany fuel rules holes [] = some nested := by
+            simpa [callsMany] using nestedResult
+          exact ⟨[], nested, nestedAccepted, by
+            simp [frontierEq, rootCallCandidates]⟩
+  | cons first rest =>
+      cases first with
+      | list nestedItems =>
+          simp only [calls, callOperations] at accepted
+          cases nestedResult : (callOperations fuel).callsMany rules holes
+              (.list nestedItems :: rest) with
+          | none => simp [nestedResult] at accepted
+          | some nested =>
+              have frontierEq : nested = frontier := by
+                simpa [nestedResult] using accepted
+              have nestedAccepted : callsMany fuel rules holes
+                  (.list nestedItems :: rest) = some nested := by
+                simpa [callsMany] using nestedResult
+              exact ⟨[], nested, nestedAccepted, by
+                simp [frontierEq, rootCallCandidates]⟩
+      | atom head =>
+          obtain ⟨rootBlock, nested, nestedAccepted, frontierEq, rootEq⟩ :=
+            calls_root_macro_frontier_block fuel rules holes head rest frontier accepted
+          exact ⟨rootBlock, nested, nestedAccepted, frontierEq, by
+            simpa [rootCallCandidates] using rootEq⟩
+
+/-- A successful list extraction is the concatenation of the extractions of
+    its children. This exposes the exact segment contributed by any selected
+    child occurrence, including equal-valued siblings at different indices. -/
+theorem callsMany_member_decomposition (fuel : Nat) (rules : List (Nat × Tree))
+    (holes : List String) (trees : List Tree) (child : Tree) (targets : List Nat)
+    (accepted : callsMany fuel rules holes trees = some targets)
+    (member : child ∈ trees) :
+    ∃ childFuel childTargets before after,
+      childFuel < fuel ∧
+      calls childFuel rules holes child = some childTargets ∧
+      targets = before ++ childTargets ++ after := by
+  induction fuel generalizing trees targets with
+  | zero =>
+      cases trees with
+      | nil => simp at member
+      | cons head tail => simp [callsMany, callOperations] at accepted
+  | succ fuel ih =>
+      cases trees with
+      | nil => simp at member
+      | cons head tail =>
+          change (match (callOperations fuel).calls rules holes head with
+            | none => none
+            | some headTargets =>
+                match (callOperations fuel).callsMany rules holes tail with
+                | none => none
+                | some tailTargets => some (headTargets ++ tailTargets)) =
+              some targets at accepted
+          cases headResult : (callOperations fuel).calls rules holes head with
+          | none => simp [headResult] at accepted
+          | some headTargets =>
+              cases tailResult : (callOperations fuel).callsMany rules holes tail with
+              | none => simp [headResult, tailResult] at accepted
+              | some tailTargets =>
+                  have targetEq : headTargets ++ tailTargets = targets := by
+                    simpa [headResult, tailResult] using accepted
+                  rcases List.mem_cons.mp member with same | inTail
+                  · subst child
+                    have childAccepted : calls fuel rules holes head =
+                        some headTargets := by
+                      simpa [calls] using headResult
+                    exact ⟨fuel, headTargets, [], tailTargets, Nat.lt_succ_self fuel,
+                      childAccepted, by simpa using targetEq.symm⟩
+                  · have tailAccepted : callsMany fuel rules holes tail =
+                        some tailTargets := by
+                      simpa [callsMany] using tailResult
+                    obtain ⟨childFuel, childTargets, before, after, childFuelLt,
+                      childAccepted, tailShape⟩ := ih tail tailTargets tailAccepted inTail
+                    refine ⟨childFuel, childTargets, headTargets ++ before, after,
+                      Nat.lt_trans childFuelLt (Nat.lt_succ_self fuel), childAccepted, ?_⟩
+                    calc
+                      targets = headTargets ++ tailTargets := targetEq.symm
+                      _ = headTargets ++ (before ++ childTargets ++ after) := by rw [tailShape]
+                      _ = (headTargets ++ before) ++ childTargets ++ after := by
+                        simp [List.append_assoc]
+
 inductive StaticCall (rules : List (Nat × Tree)) (holes : List String) : Tree → Nat → Prop where
   | direct {head : Atom} {arguments : List Tree} {target : Nat} :
       head.name ∉ holes → target ∈ targetsOfSignature head.name arguments.length 0 rules →
@@ -245,9 +762,313 @@ inductive StaticCall (rules : List (Nat × Tree)) (holes : List String) : Tree �
   | substitutedHead {head : Atom} {arguments : List Tree} {target : Nat} :
       head.name ∈ holes → target ∈ targetsOfArity arguments.length 0 rules →
       StaticCall rules holes (.list (.atom head :: arguments)) target
+  | substitutedExpression {head : Atom} {target : Nat} :
+      head.name ∈ holes → target ∈ targetsOfAnyArity 0 rules →
+      StaticCall rules holes (.atom head) target
   | nested {items : List Tree} {child : Tree} {target : Nat} :
       child ∈ items → StaticCall rules holes child target →
       StaticCall rules holes (.list items) target
+
+inductive StaticCallCandidateBlock : {rules : List (Nat × Tree)} →
+    {holes : List String} → {tree : Tree} → {target : Nat} →
+    StaticCall rules holes tree target → List Nat → Prop where
+  | direct {rules : List (Nat × Tree)} {holes : List String} {head : Atom}
+      {arguments : List Tree} {target : Nat}
+      (notHole : head.name ∉ holes)
+      (member : target ∈ targetsOfSignature head.name arguments.length 0 rules) :
+      StaticCallCandidateBlock (.direct notHole member)
+        (targetsOfSignature head.name arguments.length 0 rules)
+  | substitutedHead {rules : List (Nat × Tree)} {holes : List String} {head : Atom}
+      {arguments : List Tree} {target : Nat}
+      (isHole : head.name ∈ holes)
+      (member : target ∈ targetsOfArity arguments.length 0 rules) :
+      StaticCallCandidateBlock (.substitutedHead isHole member)
+        (targetsOfArity arguments.length 0 rules)
+  | substitutedExpression {rules : List (Nat × Tree)} {holes : List String}
+      {head : Atom} {target : Nat}
+      (isHole : head.name ∈ holes)
+      (member : target ∈ targetsOfAnyArity 0 rules) :
+      StaticCallCandidateBlock (.substitutedExpression isHole member)
+        (targetsOfAnyArity 0 rules)
+  | nested {rules : List (Nat × Tree)} {holes : List String} {items : List Tree}
+      {child : Tree} {target : Nat} {block : List Nat}
+      (childMember : child ∈ items) (inner : StaticCall rules holes child target)
+      (innerBlock : StaticCallCandidateBlock inner block) :
+      StaticCallCandidateBlock (.nested childMember inner) block
+
+theorem StaticCall.candidateBlock_exists {rules : List (Nat × Tree)}
+    {holes : List String} {tree : Tree} {target : Nat}
+    (call : StaticCall rules holes tree target) :
+    ∃ block, StaticCallCandidateBlock call block := by
+  induction call with
+  | direct notHole member =>
+      exact ⟨_, .direct notHole member⟩
+  | substitutedHead isHole member =>
+      exact ⟨_, .substitutedHead isHole member⟩
+  | substitutedExpression isHole member =>
+      exact ⟨_, .substitutedExpression isHole member⟩
+  | nested childMember inner ih =>
+      rcases ih with ⟨block, innerBlock⟩
+      exact ⟨block, .nested childMember inner innerBlock⟩
+
+theorem StaticCallCandidateBlock.target_mem
+    {rules : List (Nat × Tree)} {holes : List String} {tree : Tree}
+    {target : Nat} {call : StaticCall rules holes tree target}
+    {block : List Nat}
+    (blockProof : StaticCallCandidateBlock call block) :
+    target ∈ block := by
+  induction blockProof with
+  | direct notHole member => exact member
+  | substitutedHead isHole member => exact member
+  | substitutedExpression isHole member => exact member
+  | nested childMember inner innerBlock ih => exact ih
+
+/-- Every static call candidate block occurs as a contiguous segment of the
+    extractor output. The proof follows the actual nested-list traversal, so
+    calls inside lambda, let, match, and ordinary list syntax are covered. -/
+theorem StaticCall.candidateBlock_occurs {rules : List (Nat × Tree)}
+    {holes : List String} {tree : Tree} {target : Nat}
+    (call : StaticCall rules holes tree target) (fuel : Nat)
+    (frontier : List Nat)
+    (accepted : calls fuel rules holes tree = some frontier) :
+    ∃ block before after, StaticCallCandidateBlock call block ∧
+      frontier = before ++ block ++ after := by
+  induction call generalizing fuel frontier with
+  | @direct head arguments target headNotHole targetMember =>
+      cases fuel with
+      | zero => simp [calls, callOperations] at accepted
+      | succ fuel =>
+          obtain ⟨nested, _nestedAccepted, frontierEq⟩ :=
+            calls_direct_macro_frontier_block fuel rules holes head arguments frontier
+              headNotHole accepted
+          exact ⟨targetsOfSignature head.name arguments.length 0 rules, [], nested,
+            .direct headNotHole targetMember, by simpa using frontierEq⟩
+  | @substitutedHead head arguments target headIsHole targetMember =>
+      cases fuel with
+      | zero => simp [calls, callOperations] at accepted
+      | succ fuel =>
+          obtain ⟨candidates, nested, _nestedAccepted, frontierEq,
+              candidateEq⟩ := calls_root_macro_frontier_block fuel rules holes head
+                arguments frontier accepted
+          have candidatesEq : candidates = targetsOfArity arguments.length 0 rules := by
+            simpa [headIsHole] using candidateEq
+          rw [candidatesEq] at frontierEq
+          exact ⟨targetsOfArity arguments.length 0 rules, [], nested,
+            .substitutedHead headIsHole targetMember, frontierEq⟩
+  | @substitutedExpression head target headIsHole targetMember =>
+      cases fuel with
+      | zero => simp [calls, callOperations] at accepted
+      | succ fuel =>
+          have frontierEq : targetsOfAnyArity 0 rules = frontier := by
+            simpa [calls, callOperations, headIsHole] using accepted
+          exact ⟨targetsOfAnyArity 0 rules, [], [],
+            .substitutedExpression headIsHole targetMember, by simpa using frontierEq.symm⟩
+  | @nested items child target childMember inner ih =>
+      cases fuel with
+      | zero => simp [calls, callOperations] at accepted
+      | succ fuel =>
+          obtain ⟨rootBlock, nestedTargets, nestedAccepted, frontierEq, _rootEq⟩ :=
+            calls_list_root_block fuel rules holes items frontier accepted
+          obtain ⟨childFuel, childTargets, listBefore, listAfter, _childFuelLt,
+              childAccepted, nestedShape⟩ :=
+            callsMany_member_decomposition fuel rules holes items child nestedTargets
+              nestedAccepted childMember
+          obtain ⟨block, childBefore, childAfter, innerBlock, childBlockShape⟩ :=
+            ih childFuel childTargets childAccepted
+          refine ⟨block, rootBlock ++ listBefore ++ childBefore,
+            childAfter ++ listAfter, .nested childMember inner innerBlock, ?_⟩
+          calc
+            frontier = rootBlock ++ nestedTargets := frontierEq
+            _ = rootBlock ++ (listBefore ++ childTargets ++ listAfter) := by rw [nestedShape]
+            _ = (rootBlock ++ listBefore ++ childBefore) ++ block ++
+                  (childAfter ++ listAfter) := by
+              rw [childBlockShape]
+              simp [List.append_assoc]
+
+/-- Both literal heads and hole-substituted heads occupy a contiguous root
+    candidate block in the extracted frontier. The block is signature-based
+    for literal heads and arity-based for holes; a target known to belong to
+    this root call is retained in that block. -/
+theorem StaticCall.root_call_frontier_block (fuel : Nat)
+    (rules : List (Nat × Tree)) (holes : List String) (head : Atom)
+    (arguments : List Tree) (target : Nat) (frontier : List Nat)
+    (targetAtRoot : target ∈ if head.name ∈ holes then
+      targetsOfArity arguments.length 0 rules else
+      targetsOfSignature head.name arguments.length 0 rules)
+    (accepted : calls (fuel + 1) rules holes
+      (.list (.atom head :: arguments)) = some frontier) :
+    ∃ candidates nested,
+      callsMany fuel rules holes (.atom head :: arguments) = some nested ∧
+      frontier = candidates ++ nested ∧
+      target ∈ candidates ∧
+      candidates = if head.name ∈ holes then
+        targetsOfArity arguments.length 0 rules else
+        targetsOfSignature head.name arguments.length 0 rules := by
+  by_cases headIsHole : head.name ∈ holes
+  · simp only [calls, callOperations] at accepted
+    generalize nestedResult : (callOperations fuel).callsMany rules holes
+        (.atom head :: arguments) = nestedOption at accepted
+    cases nestedOption with
+    | none => simp [nestedResult] at accepted
+    | some nested =>
+        have frontierEq :
+            targetsOfArity arguments.length 0 rules ++ nested = frontier := by
+          simpa [nestedResult, headIsHole] using accepted
+        have nestedAccepted :
+            callsMany fuel rules holes (.atom head :: arguments) = some nested := by
+          simpa [callsMany] using nestedResult
+        have member : target ∈ targetsOfArity arguments.length 0 rules := by
+          simpa [headIsHole] using targetAtRoot
+        refine ⟨targetsOfArity arguments.length 0 rules, nested,
+          nestedAccepted, frontierEq.symm, member, ?_⟩
+        simp [headIsHole]
+  · have headNotHole : head.name ∉ holes := headIsHole
+    obtain ⟨nested, nestedAccepted, frontierEq⟩ :=
+      calls_direct_macro_frontier_block fuel rules holes head arguments frontier
+        headNotHole accepted
+    have member : target ∈ targetsOfSignature head.name arguments.length 0 rules := by
+      simpa [headIsHole] using targetAtRoot
+    refine ⟨targetsOfSignature head.name arguments.length 0 rules, nested,
+      nestedAccepted, frontierEq, member, ?_⟩
+    simp [headIsHole]
+
+/-- Every static candidate of an actual tree occurs in its extracted
+    candidate list. The mutually recursive list theorem preserves call
+    occurrences under arbitrary list nesting; duplicates remain separate
+    list members. -/
+theorem calls_cover_staticCall : ∀ fuel,
+    (∀ rules holes tree target targets, StaticCall rules holes tree target →
+      calls fuel rules holes tree = some targets → target ∈ targets) ∧
+    (∀ rules holes trees child target targets, child ∈ trees →
+      StaticCall rules holes child target →
+      callsMany fuel rules holes trees = some targets → target ∈ targets) := by
+  intro fuel
+  induction fuel with
+  | zero =>
+      constructor
+      · intro rules holes tree target targets _ accepted
+        simp [calls, callOperations] at accepted
+      · intro rules holes trees child target targets _ _ accepted
+        simp [callsMany, callOperations] at accepted
+  | succ fuel ih =>
+      constructor
+      · intro rules holes tree target targets call accepted
+        cases call with
+        | @direct head arguments target headNotHole targetMember =>
+            cases nested : (callOperations fuel).callsMany rules holes
+                (.atom head :: arguments) with
+            | none => simp [calls, callsMany, callOperations, headNotHole, nested] at accepted
+            | some nestedTargets =>
+                have outputEq :
+                    targetsOfSignature head.name arguments.length 0 rules ++ nestedTargets =
+                      targets := by
+                  simpa [calls, callsMany, callOperations, headNotHole, nested] using accepted
+                exact outputEq ▸ mem_append_left _ _ targetMember
+        | @substitutedHead head arguments target headIsHole targetMember =>
+            cases nested : (callOperations fuel).callsMany rules holes
+                (.atom head :: arguments) with
+            | none => simp [calls, callsMany, callOperations, headIsHole, nested] at accepted
+            | some nestedTargets =>
+                have outputEq :
+                    targetsOfArity arguments.length 0 rules ++ nestedTargets = targets := by
+                  simpa [calls, callsMany, callOperations, headIsHole, nested] using accepted
+                exact outputEq ▸ mem_append_left _ _ targetMember
+        | @substitutedExpression head target headIsHole targetMember =>
+            have outputEq : targetsOfAnyArity 0 rules = targets := by
+              simpa [calls, callOperations, headIsHole] using accepted
+            exact outputEq ▸ targetMember
+        | @nested items child target childMember childCall =>
+            cases nested : (callOperations fuel).callsMany rules holes items with
+            | none => simp [calls, callsMany, callOperations, nested] at accepted
+            | some nestedTargets =>
+                have nestedAccepted : callsMany fuel rules holes items = some nestedTargets := by
+                  simpa [callsMany] using nested
+                have nestedMember := ih.2 rules holes items child target nestedTargets
+                  childMember childCall nestedAccepted
+                cases items with
+                | nil => simp at childMember
+                | cons first rest =>
+                    cases first with
+                    | atom firstAtom =>
+                        by_cases firstIsHole : firstAtom.name ∈ holes
+                        · have outputEq :
+                              targetsOfArity rest.length 0 rules ++ nestedTargets = targets := by
+                            simpa [calls, callsMany, callOperations, firstIsHole, nested]
+                              using accepted
+                          exact outputEq ▸ mem_append_right _ _ nestedMember
+                        · have outputEq :
+                              targetsOfSignature firstAtom.name rest.length 0 rules ++
+                                nestedTargets = targets := by
+                            simpa [calls, callsMany, callOperations, firstIsHole, nested]
+                              using accepted
+                          exact outputEq ▸ mem_append_right _ _ nestedMember
+                    | list firstItems =>
+                        have outputEq : nestedTargets = targets := by
+                          simpa [calls, callsMany, callOperations, nested] using accepted
+                        exact outputEq ▸ nestedMember
+      · intro rules holes trees child target targets childMember call accepted
+        cases trees with
+        | nil => simp at childMember
+        | cons head tail =>
+            cases headCalls : (callOperations fuel).calls rules holes head with
+            | none => simp [calls, callsMany, callOperations, headCalls] at accepted
+            | some headTargets =>
+                cases tailCalls : (callOperations fuel).callsMany rules holes tail with
+                | none => simp [calls, callsMany, callOperations, headCalls, tailCalls]
+                    at accepted
+                | some tailTargets =>
+                    have headAccepted : calls fuel rules holes head = some headTargets := by
+                      simpa [calls] using headCalls
+                    have tailAccepted : callsMany fuel rules holes tail = some tailTargets := by
+                      simpa [callsMany] using tailCalls
+                    have outputEq : headTargets ++ tailTargets = targets := by
+                      simpa [calls, callsMany, callOperations, headCalls, tailCalls]
+                        using accepted
+                    rcases List.mem_cons.mp childMember with atHead | inTail
+                    · subst child
+                      have headMember := ih.1 rules holes head target headTargets call headAccepted
+                      exact outputEq ▸ mem_append_left _ _ headMember
+                    · have tailMember := ih.2 rules holes tail child target tailTargets
+                          inTail call tailAccepted
+                      exact outputEq ▸ mem_append_right _ _ tailMember
+
+theorem callsFrontier_covers_staticCall (rules : List (Nat × Tree))
+    {tree : Tree} {target : Nat} (call : StaticCall rules [] tree target) :
+    target ∈ callsFrontier rules tree := by
+  have accepted := callsFrontier_spec rules tree
+  exact calls_cover_staticCall (2 * treeNodeCount tree) |>.1 rules [] tree target
+    (callsFrontier rules tree) call accepted
+
+theorem StaticCall.target_mem_targetsOfAnyArity {rules : List (Nat × Tree)}
+    {holes : List String} {tree : Tree} {target : Nat}
+    (call : StaticCall rules holes tree target) :
+    target ∈ targetsOfAnyArity 0 rules := by
+  induction call with
+  | direct _ member =>
+      exact targetsOfSignature_subset_targetsOfAnyArity _ _ _ _ _ member
+  | substitutedHead _ member =>
+      exact targetsOfArity_subset_targetsOfAnyArity _ _ _ _ member
+  | substitutedExpression _ member => exact member
+  | nested _ _ ih => exact ih
+
+/-- A concrete runtime call remains a possible static call in any enclosing
+    template hole environment. If its head is itself a template hole, the
+    signature-specific candidate is included in the conservative same-arity
+    set. -/
+theorem StaticCall.weaken_from_empty_holes {rules : List (Nat × Tree)}
+    {tree : Tree} {target : Nat} (call : StaticCall rules [] tree target)
+    (holes : List String) : StaticCall rules holes tree target := by
+  induction call with
+  | @direct head arguments target notHole member =>
+      by_cases headIsHole : head.name ∈ holes
+      · exact .substitutedHead headIsHole
+          (targetsOfSignature_subset_targetsOfArity head.name arguments.length 0 rules
+            target member)
+      · exact .direct headIsHole member
+  | substitutedHead impossible _ => simp at impossible
+  | substitutedExpression impossible _ => simp at impossible
+  | @nested items child target childMember childCall ih =>
+      exact .nested childMember ih
 
 theorem macro_step_input_is_static_candidate (rules : List (Nat × Tree)) (origin : Nat)
     (rule input template : Tree) (holes : Holes)
@@ -1570,7 +2391,8 @@ theorem copied_zero_arg_template_call_preserves_static_candidate
   | nested childMember nestedCall =>
       simp at childMember
       subst_vars
-      cases nestedCall
+      cases nestedCall with
+      | substitutedExpression isHole _ => exact False.elim (notHole isHole)
 
 /-- If a macro step immediately follows copying a literal zero-argument call,
 the step's candidate is also a static candidate at the original template site.
@@ -1607,7 +2429,8 @@ theorem zero_arg_template_call_to_next_macro_step (rules : List (Nat × Tree))
   | nested member nestedCall =>
       simp at member
       subst_vars
-      cases nestedCall
+      cases nestedCall with
+      | substitutedExpression isHole _ => simp at isHole
 
 /-- General root-call correspondence through copying: when a literal macro
 head is not a hole, copying preserves its name and the argument count, so a
@@ -2578,6 +3401,100 @@ theorem literal_call_at_list_index_to_certified_macro_step (rules : List (Nat ×
 /- A recursive description of literal macro calls beneath ordinary copied
 lists. The cost records the copy fuel needed for every sibling scan and list
 wrapper along the selected path. -/
+inductive TreeSubtree : Tree → Tree → Prop where
+  | refl (tree : Tree) : TreeSubtree tree tree
+  | child {subtree child parent : Tree} :
+      TreeSubtree subtree child → TreeChild child parent → TreeSubtree subtree parent
+
+theorem TreeSubtree.trans {first middle last : Tree}
+    (left : TreeSubtree first middle) (right : TreeSubtree middle last) :
+    TreeSubtree first last := by
+  induction right with
+  | refl => exact left
+  | @child _ child parent edge ih => exact .child ih edge
+
+/-- The call-extractor output for a subtree is a contiguous segment of the
+    enclosing tree's output. This follows the extractor's preorder list walk
+    and retains duplicate equal-valued siblings as distinct contributions. -/
+theorem TreeSubtree.calls_segment {rules : List (Nat × Tree)} {holes : List String}
+    {subtree parent : Tree} (contained : TreeSubtree subtree parent)
+    (fuel : Nat) (frontier : List Nat)
+    (accepted : calls fuel rules holes parent = some frontier) :
+    ∃ subFuel subFrontier before after,
+      subFuel ≤ fuel ∧ calls subFuel rules holes subtree = some subFrontier ∧
+      frontier = before ++ subFrontier ++ after := by
+  induction contained generalizing fuel frontier with
+  | refl => exact ⟨fuel, frontier, [], [], Nat.le_refl _, accepted, by simp⟩
+  | child inner edge ih =>
+      rename_i childTree parentTree
+      cases edge with
+      | listMember items childMember =>
+          cases fuel with
+          | zero => simp [calls, callOperations] at accepted
+          | succ fuel =>
+              obtain ⟨rootBlock, nested, nestedAccepted, frontierEq, _rootEq⟩ :=
+                calls_list_root_block fuel rules holes items frontier accepted
+              obtain ⟨childFuel, childFrontier, before, after, childFuelLt,
+                  childAccepted, nestedShape⟩ :=
+                callsMany_member_decomposition fuel rules holes items childTree nested
+                  nestedAccepted childMember
+              obtain ⟨subFuel, subFrontier, subBefore, subAfter, subFuelLe,
+                  subAccepted, childShape⟩ :=
+                ih childFuel childFrontier childAccepted
+              refine ⟨subFuel, subFrontier, rootBlock ++ before ++ subBefore,
+                subAfter ++ after, ?_, subAccepted, ?_⟩
+              · omega
+              · calc
+                  frontier = rootBlock ++ nested := frontierEq
+                  _ = rootBlock ++ (before ++ childFrontier ++ after) := by rw [nestedShape]
+                  _ = (rootBlock ++ before ++ subBefore) ++ subFrontier ++
+                        (subAfter ++ after) := by
+                    rw [childShape]
+                    simp [List.append_assoc]
+
+theorem TreeSubtree.proper_subtree_in_list {subtree : Tree} {items : List Tree}
+    (relation : TreeSubtree subtree (.list items))
+    (proper : subtree ≠ .list items) :
+    ∃ child, child ∈ items ∧ TreeSubtree subtree child := by
+  cases relation with
+  | refl => exact False.elim (proper rfl)
+  | @child child parent inner edge =>
+      cases edge with
+      | listMember children member => exact ⟨child, member, inner⟩
+
+theorem TreeSubtree.liftStaticCall {rules : List (Nat × Tree)} {holes : List String}
+    {subtree parent : Tree} {target : Nat}
+    (relation : TreeSubtree subtree parent) (call : StaticCall rules holes subtree target) :
+    StaticCall rules holes parent target := by
+  induction relation with
+  | refl => exact call
+  | @child subtree child parent edge ih =>
+      cases edge with
+      | listMember items member => exact .nested member ih
+
+/-- A call copied through a formal hole is statically represented by that
+    hole atom, regardless of the argument's syntax or call nesting depth.
+    The conservative any-arity candidate set is what makes this valid for
+    lambda, let, match, lists, and a hole used as the call head. -/
+theorem StaticCall.hole_argument_lifts_to_template
+    {rules : List (Nat × Tree)} {holes : List String} {head : Atom}
+    {argument template : Tree} {target : Nat}
+    (holeKey : head.name ∈ holes)
+    (holeSite : TreeSubtree (.atom head) template)
+    (argumentCall : StaticCall rules [] argument target) :
+    StaticCall rules holes template target := by
+  have holeCall : StaticCall rules holes (.atom head) target :=
+    .substitutedExpression holeKey argumentCall.target_mem_targetsOfAnyArity
+  exact holeSite.liftStaticCall holeCall
+
+theorem TreeSubtree.nodeCount_le {subtree parent : Tree}
+    (relation : TreeSubtree subtree parent) :
+    treeNodeCount subtree ≤ treeNodeCount parent := by
+  induction relation with
+  | refl => exact Nat.le_refl _
+  | child inner edge ih =>
+      exact Nat.le_trans ih (Nat.le_of_lt (treeChild_nodeCount_decreases edge))
+
 inductive LiteralCallSite (macros : List String) (head : Atom)
     (arguments : List Tree) : List Tree → Nat → Prop where
   | direct (before after : List Tree) :
@@ -2588,6 +3505,283 @@ inductive LiteralCallSite (macros : List String) (head : Atom)
       (inner : LiteralCallSite macros head arguments innerItems innerCost) :
       LiteralCallSite macros head arguments
         (before ++ .list innerItems :: after) (innerCost + before.length + 2)
+
+theorem LiteralCallSite.source_subtree {macros : List String} {head : Atom}
+    {arguments items : List Tree} {cost : Nat}
+    (site : LiteralCallSite macros head arguments items cost) :
+    TreeSubtree (.list (.atom head :: arguments)) (.list items) := by
+  induction site with
+  | direct before after =>
+      apply TreeSubtree.child (TreeSubtree.refl _)
+      apply TreeChild.listMember
+      apply mem_append_right
+      simp
+  | @nested before after innerItems innerCost _innerCostOK _innerSite ih =>
+      apply TreeSubtree.child ih
+      apply TreeChild.listMember
+      apply mem_append_right
+      simp
+
+/- Exact occurrence locations for copied syntax. `TreeSubtree` is convenient
+   for static-call lifting, while this relation retains a particular list
+   index when equal expressions occur more than once. -/
+inductive CopyPath : Tree → List Nat → Tree → Prop where
+  | root (tree : Tree) : CopyPath tree [] tree
+  | child {items : List Tree} {index : Nat} {child : Tree}
+      {path : List Nat} {subtree : Tree} :
+      items.get? index = some child → CopyPath child path subtree →
+      CopyPath (.list items) (index :: path) subtree
+
+private theorem get?_append_cons_at_length {α : Type} (beforeItems suffix : List α)
+    (item : α) : (beforeItems ++ item :: suffix).get? beforeItems.length = some item := by
+  induction beforeItems with
+  | nil => simp
+  | cons head tail ih => simpa using ih
+
+/-- `LiteralCallSite` retains an exact source path as well as a subtree
+    relation. The path distinguishes equal sibling calls and composes through
+    arbitrarily nested ordinary-list positions. -/
+theorem LiteralCallSite.source_copy_path {macros : List String} {head : Atom}
+    {arguments items : List Tree} {cost : Nat}
+    (site : LiteralCallSite macros head arguments items cost) :
+    ∃ path, CopyPath (.list items) path (.list (.atom head :: arguments)) := by
+  induction site with
+  | direct before after =>
+      refine ⟨[before.length], ?_⟩
+      exact CopyPath.child
+        (by exact get?_append_cons_at_length before after (.list (.atom head :: arguments)))
+        (.root _)
+  | @nested before after innerItems innerCost headSafe innerSite ih =>
+      obtain ⟨innerPath, innerLocated⟩ := ih
+      refine ⟨before.length :: innerPath, ?_⟩
+      exact CopyPath.child
+        (by exact get?_append_cons_at_length before after (.list innerItems))
+        innerLocated
+
+/-- Follow the exact call occurrence selected by `LiteralCallSite` through a
+    successful copy. The witness is tied to the copied output subtree, so a
+    later runtime step can match this call without assuming that every copied
+    sibling matches the same rule. -/
+theorem literal_call_site_copy_exposes_call
+    (macros : List String) (holes : Holes) (renames : Renames)
+    (origin copyFuel fresh final : Nat) (head : Atom) (arguments : List Tree)
+    (items copied : List Tree) (cost : Nat)
+    (site : LiteralCallSite macros head arguments items cost)
+    (known : macros.contains head.name = true)
+    (notHole : head.name ∉ holes.map Prod.fst)
+    (lookupNone : (lookup head.name holes).isNone = true)
+    (outerCopied : copyManyWithMacros macros (copyFuel + cost) origin holes renames fresh
+      items = some (copied, final)) :
+    ∃ copiedCall callFresh callFinal sourcePath path,
+      copyWithMacros macros (copyFuel + 1) origin holes renames callFresh
+        (.list (.atom head :: arguments)) = some (copiedCall, callFinal) ∧
+      TreeSubtree copiedCall (.list copied) ∧
+      CopyPath (.list items) sourcePath (.list (.atom head :: arguments)) ∧
+      CopyPath (.list copied) path copiedCall ∧
+      path = sourcePath := by
+  induction site generalizing fresh copied final with
+  | direct before after =>
+      have selectedFuel : copyManyWithMacros macros
+          ((copyFuel + 1) + before.length + 1) origin holes renames fresh
+          (before ++ .list (.atom head :: arguments) :: after) = some (copied, final) := by
+        simpa [Nat.add_assoc, Nat.add_comm, Nat.add_left_comm] using outerCopied
+      obtain ⟨copiedPrefix, copiedCall, copiedSuffix, callFresh, middle,
+          callCopy, _suffixCopy, outputShape, copiedPrefixLength⟩ :=
+        copyManyWithMacros_extract_element_prefix_length macros (copyFuel + 1) origin fresh holes
+          renames
+          before (.list (.atom head :: arguments)) after copied final selectedFuel
+      have callCopy' : copyWithMacros macros (copyFuel + 1) origin holes renames callFresh
+          (.list (.atom head :: arguments)) = some (copiedCall, middle) := by
+        simpa [copyWithMacros] using callCopy
+      have inOutput : copiedCall ∈ copied := by
+        rw [outputShape]
+        exact mem_append_right _ _ (List.mem_cons_self _ _)
+      have exactLocation : CopyPath (.list copied) [copiedPrefix.length] copiedCall := by
+        refine CopyPath.child (index := copiedPrefix.length) (child := copiedCall) ?_
+          (.root copiedCall)
+        rw [outputShape]
+        exact get?_append_cons_at_length copiedPrefix copiedSuffix copiedCall
+      have sourceLocation : CopyPath
+          (.list (before ++ .list (.atom head :: arguments) :: after)) [before.length]
+          (.list (.atom head :: arguments)) :=
+        .child (get?_append_cons_at_length before after (.list (.atom head :: arguments)))
+          (.root _)
+      have pathEq : [copiedPrefix.length] = [before.length] := by
+        rw [copiedPrefixLength]
+      exact ⟨copiedCall, callFresh, middle, [before.length], [copiedPrefix.length], callCopy',
+        .child (.refl copiedCall) (.listMember copiedCall copied inOutput),
+        sourceLocation, exactLocation, pathEq⟩
+  | @nested before after innerItems innerCost headSafe innerSite ih =>
+      let innerFuel := copyFuel + innerCost
+      have selectedFuel : copyManyWithMacros macros
+          ((innerFuel + 1) + before.length + 1) origin holes renames fresh
+          (before ++ .list innerItems :: after) = some (copied, final) := by
+        simpa [innerFuel, Nat.add_assoc, Nat.add_comm, Nat.add_left_comm] using outerCopied
+      obtain ⟨copiedPrefix, copiedNested, copiedSuffix, beforeCounter, outerMiddle,
+          nestedCopy, _suffixCopy, outerShape, copiedPrefixLength⟩ :=
+        copyManyWithMacros_extract_element_prefix_length macros (innerFuel + 1) origin fresh holes
+          renames
+          before (.list innerItems) after copied final selectedFuel
+      have nestedCopy' : (operations macros (innerFuel + 1)).copy origin holes renames
+          beforeCounter (.list innerItems) = some (copiedNested, outerMiddle) := by
+        simpa [innerFuel] using nestedCopy
+      rw [copyNeutralList_uses_copyMany macros innerFuel origin holes renames beforeCounter
+        innerItems headSafe] at nestedCopy'
+      obtain ⟨innerPair, innerRun, outputRun⟩ := option_bind_some nestedCopy'
+      rcases innerPair with ⟨copiedInner, innerFinal⟩
+      have outputEq : (.list copiedInner, innerFinal) = (copiedNested, outerMiddle) := by
+        simpa using Option.some.inj outputRun
+      have nestedShape : copiedNested = .list copiedInner := by
+        exact congrArg Prod.fst outputEq |>.symm
+      have innerFinalEq : innerFinal = outerMiddle := congrArg Prod.snd outputEq
+      have innerAccepted : copyManyWithMacros macros (copyFuel + innerCost) origin holes
+          renames beforeCounter innerItems = some (copiedInner, innerFinal) := by
+        simpa [copyManyWithMacros, innerFuel] using innerRun
+      obtain ⟨copiedCall, callFresh, callFinal, innerSourcePath, innerPath, callCopy,
+          innerSubtree, innerSourceLocation, innerLocation, innerPathEq⟩ :=
+        ih (fresh := beforeCounter) (copied := copiedInner) (final := innerFinal) innerAccepted
+      subst outerMiddle
+      have innerSubtree' : TreeSubtree copiedCall copiedNested := by
+        rw [nestedShape]
+        exact innerSubtree
+      have nestedMember : copiedNested ∈ copied := by
+        rw [outerShape]
+        exact mem_append_right _ _ (List.mem_cons_self _ _)
+      have exactLocation : CopyPath (.list copied) (copiedPrefix.length :: innerPath)
+          copiedCall := by
+        refine CopyPath.child (index := copiedPrefix.length) (child := copiedNested) ?_ ?_
+        · rw [outerShape]
+          exact get?_append_cons_at_length copiedPrefix copiedSuffix copiedNested
+        · change CopyPath copiedNested innerPath copiedCall
+          rw [nestedShape]
+          exact innerLocation
+      have sourceLocation : CopyPath (.list (before ++ .list innerItems :: after))
+          (before.length :: innerSourcePath) (.list (.atom head :: arguments)) := by
+        exact .child (get?_append_cons_at_length before after (.list innerItems))
+          innerSourceLocation
+      have pathsEq : copiedPrefix.length :: innerPath = before.length :: innerSourcePath := by
+        rw [copiedPrefixLength, innerPathEq]
+      exact ⟨copiedCall, callFresh, callFinal, before.length :: innerSourcePath,
+        copiedPrefix.length :: innerPath, callCopy,
+        .child innerSubtree' (.listMember copiedNested copied nestedMember),
+        sourceLocation, exactLocation, pathsEq⟩
+
+/-- A matching runtime child call copied from a selected literal site yields
+    the corresponding StaticCall at the original template location. The
+    copied occurrence is explicit, so unrelated siblings need no match premise. -/
+theorem literal_call_site_runtime_child_static_call
+    (rules : List (Nat × Tree)) (macros : List String)
+    (templateHoles : List String) (copyHoles : Holes) (renames : Renames)
+    (origin childOrigin copyFuel : Nat) (head : Atom) (arguments : List Tree)
+    (items copied : List Tree) (cost : Nat)
+    (site : LiteralCallSite macros head arguments items cost)
+    (childRule : Tree) (known : macros.contains head.name = true)
+    (notHole : head.name ∉ templateHoles)
+    (lookupNone : (lookup head.name copyHoles).isNone = true)
+    (childMember : (childOrigin, childRule) ∈ rules)
+    (siteMatch : ∃ copiedCall callFresh callFinal,
+      copyWithMacros macros (copyFuel + 1) origin copyHoles renames callFresh
+        (.list (.atom head :: arguments)) = some (copiedCall, callFinal) ∧
+      TreeSubtree copiedCall (.list copied) ∧
+      ∃ childHoles childTemplate,
+        matchRule childRule copiedCall = some (childHoles, childTemplate)) :
+    ∃ target, StaticCall rules templateHoles (.list items) target := by
+  obtain ⟨copiedCall, callFresh, callFinal, callCopy, _located, childHoles,
+      childTemplate, childMatched⟩ := siteMatch
+  obtain ⟨copiedArguments, argumentsCopied, _shape⟩ :=
+    copyWithMacros_root_macro_call_parts macros copyFuel origin copyHoles renames callFresh
+      callFinal head arguments copiedCall known lookupNone callCopy
+  obtain ⟨target, sourceCall⟩ := root_template_call_to_next_macro_step rules macros
+    templateHoles copyHoles renames origin childOrigin copyFuel callFresh callFinal head
+    arguments copiedArguments childRule childTemplate copiedCall childHoles known notHole
+    lookupNone argumentsCopied callCopy childMember childMatched
+  exact ⟨target, site.source_subtree.liftStaticCall sourceCall⟩
+
+/-- Combine exact site extraction with the runtime match at that occurrence.
+    This is the reusable interface for ordinary-list paths of any finite depth. -/
+theorem literal_call_site_copy_and_match_to_static_call
+    (rules : List (Nat × Tree)) (macros : List String)
+    (templateHoles : List String) (copyHoles : Holes) (renames : Renames)
+    (origin childOrigin copyFuel fresh final : Nat) (head : Atom)
+    (arguments : List Tree) (items copied : List Tree) (cost : Nat)
+    (site : LiteralCallSite macros head arguments items cost)
+    (childRule : Tree) (known : macros.contains head.name = true)
+    (notHole : head.name ∉ templateHoles)
+    (lookupNone : (lookup head.name copyHoles).isNone = true)
+    (outerCopied : copyManyWithMacros macros (copyFuel + cost) origin copyHoles renames
+      fresh items = some (copied, final))
+    (childMember : (childOrigin, childRule) ∈ rules)
+    (childMatchesAtSite : ∀ copiedCall callFresh callFinal,
+      copyWithMacros macros (copyFuel + 1) origin copyHoles renames callFresh
+        (.list (.atom head :: arguments)) = some (copiedCall, callFinal) →
+      TreeSubtree copiedCall (.list copied) →
+      ∃ childHoles childTemplate,
+        matchRule childRule copiedCall = some (childHoles, childTemplate)) :
+    ∃ target, StaticCall rules templateHoles (.list items) target := by
+  have notHoleCopy : head.name ∉ copyHoles.map Prod.fst := by
+    intro member
+    have found := lookup_isSome_of_mem_keys head.name copyHoles member
+    cases lookupResult : lookup head.name copyHoles with
+    | none => simp [lookupResult] at found
+    | some argument => simp [lookupResult] at lookupNone
+  obtain ⟨copiedCall, callFresh, callFinal, _sourcePath, _path, callCopy, copiedLocated,
+      _sourceLocation, _exactLocation, _pathEq⟩ :=
+    literal_call_site_copy_exposes_call macros copyHoles renames origin copyFuel fresh final
+      head arguments items copied cost site known notHoleCopy lookupNone outerCopied
+  have childMatched := childMatchesAtSite copiedCall callFresh callFinal callCopy copiedLocated
+  exact literal_call_site_runtime_child_static_call rules macros templateHoles copyHoles renames
+    origin childOrigin copyFuel head arguments items copied cost site childRule known notHole
+    lookupNone childMember ⟨copiedCall, callFresh, callFinal, callCopy, copiedLocated,
+      childMatched⟩
+
+/-- Keep both exact occurrence paths when a copied literal call is matched by
+    a runtime child rule. This is the path-indexed form needed to transport
+    source provenance through copied syntax with repeated equal siblings. -/
+theorem literal_call_site_copy_and_match_with_paths
+    (rules : List (Nat × Tree)) (macros : List String)
+    (templateHoles : List String) (copyHoles : Holes) (renames : Renames)
+    (origin childOrigin copyFuel fresh final : Nat) (head : Atom)
+    (arguments : List Tree) (items copied : List Tree) (cost : Nat)
+    (site : LiteralCallSite macros head arguments items cost)
+    (childRule : Tree) (known : macros.contains head.name = true)
+    (notHole : head.name ∉ templateHoles)
+    (lookupNone : (lookup head.name copyHoles).isNone = true)
+    (outerCopied : copyManyWithMacros macros (copyFuel + cost) origin copyHoles renames
+      fresh items = some (copied, final))
+    (childMember : (childOrigin, childRule) ∈ rules)
+    (childMatchesAtSite : ∀ copiedCall callFresh callFinal,
+      copyWithMacros macros (copyFuel + 1) origin copyHoles renames callFresh
+        (.list (.atom head :: arguments)) = some (copiedCall, callFinal) →
+      TreeSubtree copiedCall (.list copied) →
+      ∃ childHoles childTemplate,
+        matchRule childRule copiedCall = some (childHoles, childTemplate)) :
+    ∃ sourcePath copiedCall callFresh callFinal copiedPath target,
+      CopyPath (.list items) sourcePath (.list (.atom head :: arguments)) ∧
+      copyWithMacros macros (copyFuel + 1) origin copyHoles renames callFresh
+        (.list (.atom head :: arguments)) = some (copiedCall, callFinal) ∧
+      CopyPath (.list copied) copiedPath copiedCall ∧
+      copiedPath = sourcePath ∧
+      (∃ childHoles childTemplate,
+        matchRule childRule copiedCall = some (childHoles, childTemplate)) ∧
+      StaticCall rules templateHoles (.list items) target := by
+  have notHoleCopy : head.name ∉ copyHoles.map Prod.fst := by
+    intro member
+    have found := lookup_isSome_of_mem_keys head.name copyHoles member
+    cases lookupResult : lookup head.name copyHoles with
+    | none => simp [lookupResult] at found
+    | some argument => simp [lookupResult] at lookupNone
+  obtain ⟨copiedCall, callFresh, callFinal, sourcePath, copiedPath, callCopy, copiedSubtree,
+      sourceLocated, copiedLocated, pathEq⟩ :=
+    literal_call_site_copy_exposes_call macros copyHoles renames origin copyFuel fresh final
+      head arguments items copied cost site known notHoleCopy lookupNone outerCopied
+  have childMatched := childMatchesAtSite copiedCall callFresh callFinal callCopy copiedSubtree
+  obtain ⟨target, staticCall⟩ :=
+    literal_call_site_runtime_child_static_call rules macros templateHoles copyHoles renames
+      origin childOrigin copyFuel head arguments items copied cost site childRule known notHole
+      lookupNone childMember ⟨copiedCall, callFresh, callFinal, callCopy, copiedSubtree,
+        childMatched⟩
+  exact ⟨sourcePath, copiedCall, callFresh, callFinal, copiedPath, target,
+    sourceLocated, callCopy, copiedLocated, pathEq, childMatched, staticCall⟩
 
 /-- Arbitrary-depth copy-to-callsite correspondence for a literal macro head.
 Each nested list on the path follows the ordinary copyMany branch; the premise
@@ -2700,6 +3894,55 @@ theorem lambda_body_call_site_to_next_macro_step (rules : List (Nat × Tree))
   refine ⟨target, StaticCall.nested ?_ bodyCall⟩
   simp [lambdaForm]
 
+/-- Exact-occurrence variant of the lambda body correspondence. Only the
+    copied call selected by `site` needs to match the child rule. -/
+theorem lambda_body_copy_and_match_to_static_call (rules : List (Nat × Tree))
+    (macros : List String) (templateHoles : List String) (copyHoles : Holes)
+    (renames : Renames) (origin childOrigin bodyFuel fresh final : Nat)
+    (lambdaHead : Atom) (lambdaParameters : List Tree) (result : Tree)
+    (head : Atom) (arguments bodyItems copiedBodyItems : List Tree) (cost : Nat)
+    (childRule : Tree) (site : LiteralCallSite macros head arguments bodyItems cost)
+    (lambdaForm : lambdaHead.name = "lambda")
+    (bodyHeadSafe : counterNeutralListHead macros bodyItems = true)
+    (known : macros.contains head.name = true)
+    (notHole : head.name ∉ templateHoles)
+    (lookupNone : (lookup head.name copyHoles).isNone = true)
+    (bodyCopied : copyWithMacros macros (bodyFuel + cost + 1) origin copyHoles renames fresh
+      (.list bodyItems) = some (.list copiedBodyItems, final))
+    (childMember : (childOrigin, childRule) ∈ rules)
+    (childMatchesAtSite : ∀ copiedCall callFresh callFinal,
+      copyWithMacros macros (bodyFuel + 1) origin copyHoles renames callFresh
+        (.list (.atom head :: arguments)) = some (copiedCall, callFinal) →
+      TreeSubtree copiedCall (.list copiedBodyItems) →
+      ∃ childHoles childTemplate,
+        matchRule childRule copiedCall = some (childHoles, childTemplate)) :
+    ∃ target, StaticCall rules templateHoles
+      (.list [.atom lambdaHead, .list lambdaParameters, result, .list bodyItems]) target := by
+  have bodyCopyOperation :
+      (operations macros (bodyFuel + cost + 1)).copy origin copyHoles renames fresh
+        (.list bodyItems) = some (.list copiedBodyItems, final) := by
+    change (operations macros (bodyFuel + cost + 1)).copy origin copyHoles renames fresh
+      (.list bodyItems) = _ at bodyCopied
+    exact bodyCopied
+  rw [copyNeutralList_uses_copyMany macros (bodyFuel + cost) origin copyHoles renames fresh
+    bodyItems bodyHeadSafe] at bodyCopyOperation
+  obtain ⟨pair, bodyMany, outputRun⟩ := option_bind_some bodyCopyOperation
+  rcases pair with ⟨copiedItems, afterBody⟩
+  have outputEq : (Tree.list copiedItems, afterBody) = (Tree.list copiedBodyItems, final) := by
+    simpa using Option.some.inj outputRun
+  have bodyItemsCopied : copyManyWithMacros macros (bodyFuel + cost) origin copyHoles renames
+      fresh bodyItems = some (copiedBodyItems, final) := by
+    rcases Prod.mk.inj outputEq with ⟨itemsEq, finalEq⟩
+    cases Tree.list.inj itemsEq
+    cases finalEq
+    simpa [copyManyWithMacros] using bodyMany
+  obtain ⟨target, bodyCall⟩ := literal_call_site_copy_and_match_to_static_call rules macros
+    templateHoles copyHoles renames origin childOrigin bodyFuel fresh final head arguments
+    bodyItems copiedBodyItems cost site childRule known notHole lookupNone bodyItemsCopied
+    childMember childMatchesAtSite
+  refine ⟨target, StaticCall.nested ?_ bodyCall⟩
+  simp [lambdaForm]
+
 /-- Extract the parameter and body copies from the successful whole-lambda
 copy, then connect a body callsite to the corresponding template edge. -/
 theorem lambda_copy_body_call_site_to_next_macro_step (rules : List (Nat × Tree))
@@ -2765,6 +4008,73 @@ theorem lambda_copy_body_call_site_to_next_macro_step (rules : List (Nat × Tree
     origin childOrigin bodyFuel next final lambdaHead lambdaParameters result head arguments
     bodyItems copiedBodyItems cost childRule site lambdaForm bodyHeadSafe known notHole lookupNone
     bodyCopied' childMember copiedChildMatches
+
+/-- Whole-lambda variant using a match witness for the selected copied call
+    instead of a premise covering all calls in the copied body. -/
+theorem lambda_copy_body_call_site_exact (rules : List (Nat × Tree))
+    (macros : List String) (templateHoles : List String) (copyHoles : Holes)
+    (renames : Renames) (origin childOrigin bodyFuel fresh final : Nat)
+    (lambdaHead : Atom) (lambdaParameters : List Tree) (result : Tree)
+    (bodyItems copiedBodyItems : List Tree) (cost : Nat) (copied : Tree)
+    (head : Atom) (arguments : List Tree) (childRule : Tree)
+    (site : LiteralCallSite macros head arguments bodyItems cost)
+    (originalNames : List String)
+    (lambdaForm : lambdaHead.name = "lambda")
+    (lambdaNotMacro : macros.contains lambdaHead.name = false)
+    (lambdaNotHole : (lookup lambdaHead.name copyHoles).isNone = true)
+    (parameterNamesMatch : parameterNames lambdaParameters = some originalNames)
+    (parametersDistinct : Lexical.distinctNames originalNames = true)
+    (bodyHeadSafe : counterNeutralListHead macros bodyItems = true)
+    (known : macros.contains head.name = true)
+    (notHole : head.name ∉ templateHoles)
+    (lookupNone : (lookup head.name copyHoles).isNone = true)
+    (wholeCopied : copyWithMacros macros (bodyFuel + cost + 2) origin copyHoles renames fresh
+      (.list [.atom lambdaHead, .list lambdaParameters, result, .list bodyItems]) =
+        some (copied, final))
+    (outputShape : ∃ copiedParameters,
+      copied = .list [.atom lambdaHead, .list copiedParameters, result, .list copiedBodyItems])
+    (childMember : (childOrigin, childRule) ∈ rules)
+    (childMatchesAtSite : ∀ bodyRenames copiedCall callFresh callFinal,
+      copyWithMacros macros (bodyFuel + 1) origin copyHoles bodyRenames callFresh
+        (.list (.atom head :: arguments)) = some (copiedCall, callFinal) →
+      TreeSubtree copiedCall (.list copiedBodyItems) →
+      ∃ childHoles childTemplate,
+        matchRule childRule copiedCall = some (childHoles, childTemplate)) :
+    ∃ target, StaticCall rules templateHoles
+      (.list [.atom lambdaHead, .list lambdaParameters, result, .list bodyItems]) target := by
+  obtain ⟨copiedParameters, outputShape⟩ := outputShape
+  obtain ⟨copiedParameters', names, next, copiedBody, _parametersCopied, bodyCopied,
+      copiedShape⟩ := copyWithMacros_lambda_parts macros (bodyFuel + cost + 1) origin fresh final
+        copyHoles renames lambdaHead lambdaParameters result (.list bodyItems) copied
+        originalNames lambdaForm lambdaNotMacro lambdaNotHole parameterNamesMatch
+        parametersDistinct wholeCopied
+  have formEq :
+      Tree.list [.atom lambdaHead, .list copiedParameters', result, copiedBody] =
+        Tree.list [.atom lambdaHead, .list copiedParameters, result, .list copiedBodyItems] := by
+    calc
+      Tree.list [.atom lambdaHead, .list copiedParameters', result, copiedBody] = copied :=
+        copiedShape.symm
+      _ = Tree.list [.atom lambdaHead, .list copiedParameters, result,
+        Tree.list copiedBodyItems] := outputShape
+  have bodyListEq :
+      [.atom lambdaHead, .list copiedParameters', result, copiedBody] =
+        [.atom lambdaHead, .list copiedParameters, result, .list copiedBodyItems] :=
+    Tree.list.inj formEq
+  have bodyShape : copiedBody = .list copiedBodyItems := by
+    injection bodyListEq with _ tailEq
+    injection tailEq with _ tailEq
+    injection tailEq with _ singletonEq
+    injection singletonEq with bodyShape
+  have bodyCopied' : copyWithMacros macros (bodyFuel + cost + 1) origin copyHoles names next
+      (.list bodyItems) = some (.list copiedBodyItems, final) := by
+    change (operations macros (bodyFuel + cost + 1)).copy origin copyHoles names next
+      (.list bodyItems) = some (.list copiedBodyItems, final)
+    rw [bodyShape] at bodyCopied
+    exact bodyCopied
+  exact lambda_body_copy_and_match_to_static_call rules macros templateHoles copyHoles names
+    origin childOrigin bodyFuel next final lambdaHead lambdaParameters result head arguments
+    bodyItems copiedBodyItems cost childRule site lambdaForm bodyHeadSafe known notHole lookupNone
+    bodyCopied' childMember (childMatchesAtSite names)
 
 /-- Calls in a let body retain their template callsite after the binding
 copy has established the local rename environment. -/
@@ -2868,6 +4178,93 @@ theorem let_copy_body_call_site_to_next_macro_step (rules : List (Nat × Tree))
     childOrigin bodyFuel next final letHead bindings bodyItems copiedBodyItems cost head arguments
     childRule site letForm bodyHeadSafe known notHole lookupNone bodyCopied' childMember
     copiedChildMatches
+
+/-- Let-body variant whose match evidence is tied to the call copied from the
+selected source site, rather than an arbitrary sibling call. -/
+theorem let_copy_body_call_site_exact (rules : List (Nat × Tree))
+    (macros : List String) (templateHoles : List String) (copyHoles : Holes)
+    (renames : Renames) (origin childOrigin bodyFuel fresh final : Nat)
+    (letHead : Atom) (bindings : List Tree) (bodyItems copiedBodyItems : List Tree)
+    (cost : Nat) (copied : Tree) (head : Atom) (arguments : List Tree)
+    (childRule : Tree) (site : LiteralCallSite macros head arguments bodyItems cost)
+    (originalNames : List String)
+    (letForm : letHead.name = "let")
+    (letNotMacro : macros.contains letHead.name = false)
+    (letNotHole : (lookup letHead.name copyHoles).isNone = true)
+    (bindingNamesMatch : bindingNames bindings = some originalNames)
+    (bindingsDistinct : Lexical.distinctNames originalNames = true)
+    (bodyHeadSafe : counterNeutralListHead macros bodyItems = true)
+    (known : macros.contains head.name = true)
+    (notHole : head.name ∉ templateHoles)
+    (lookupNone : (lookup head.name copyHoles).isNone = true)
+    (wholeCopied : copyWithMacros macros (bodyFuel + cost + 2) origin copyHoles renames fresh
+      (.list [.atom letHead, .list bindings, .list bodyItems]) = some (copied, final))
+    (outputShape : ∃ copiedBindings,
+      copied = .list [.atom letHead, .list copiedBindings, .list copiedBodyItems])
+    (childMember : (childOrigin, childRule) ∈ rules)
+    (childMatchesAtSite : ∀ bodyRenames copiedCall callFresh callFinal,
+      copyWithMacros macros (bodyFuel + 1) origin copyHoles bodyRenames callFresh
+        (.list (.atom head :: arguments)) = some (copiedCall, callFinal) →
+      TreeSubtree copiedCall (.list copiedBodyItems) →
+      ∃ childHoles childTemplate,
+        matchRule childRule copiedCall = some (childHoles, childTemplate)) :
+    ∃ target, StaticCall rules templateHoles
+      (.list [.atom letHead, .list bindings, .list bodyItems]) target := by
+  obtain ⟨copiedBindings, outputShape⟩ := outputShape
+  obtain ⟨copiedBindings', names, next, copiedBody, _bindingsCopied, bodyCopied,
+      copiedShape⟩ := copyWithMacros_let_parts macros (bodyFuel + cost + 1) origin fresh final
+        copyHoles renames letHead bindings (.list bodyItems) copied originalNames letForm
+        letNotMacro letNotHole bindingNamesMatch bindingsDistinct wholeCopied
+  have formEq :
+      Tree.list [.atom letHead, .list copiedBindings', copiedBody] =
+        Tree.list [.atom letHead, .list copiedBindings, .list copiedBodyItems] := by
+    calc
+      Tree.list [.atom letHead, .list copiedBindings', copiedBody] = copied := copiedShape.symm
+      _ = Tree.list [.atom letHead, .list copiedBindings, .list copiedBodyItems] := outputShape
+  have bodyListEq : [.atom letHead, .list copiedBindings', copiedBody] =
+      [.atom letHead, .list copiedBindings, .list copiedBodyItems] := Tree.list.inj formEq
+  have bodyShape : copiedBody = .list copiedBodyItems := by
+    injection bodyListEq with _ tailEq
+    injection tailEq with _ singletonEq
+    injection singletonEq with bodyShape
+  have bodyCopied' : copyWithMacros macros (bodyFuel + cost + 1) origin copyHoles names next
+      (.list bodyItems) = some (.list copiedBodyItems, final) := by
+    change (operations macros (bodyFuel + cost + 1)).copy origin copyHoles names next
+      (.list bodyItems) = some (.list copiedBodyItems, final)
+    rw [bodyShape] at bodyCopied
+    exact bodyCopied
+  have bodyCopyOperation :
+      (operations macros (bodyFuel + cost + 1)).copy origin copyHoles names next
+        (.list bodyItems) = some (.list copiedBodyItems, final) := bodyCopied'
+  rw [copyNeutralList_uses_copyMany macros (bodyFuel + cost) origin copyHoles names next
+    bodyItems bodyHeadSafe] at bodyCopyOperation
+  obtain ⟨pair, bodyMany, outputRun⟩ := option_bind_some bodyCopyOperation
+  rcases pair with ⟨copiedItems, afterBody⟩
+  have outputEq : (Tree.list copiedItems, afterBody) =
+      (Tree.list copiedBodyItems, final) := by
+    simpa using Option.some.inj outputRun
+  have bodyItemsCopied : copyManyWithMacros macros (bodyFuel + cost) origin copyHoles names
+      next bodyItems = some (copiedBodyItems, final) := by
+    rcases Prod.mk.inj outputEq with ⟨itemsEq, finalEq⟩
+    cases Tree.list.inj itemsEq
+    cases finalEq
+    simpa [copyManyWithMacros] using bodyMany
+  have notHoleCopy : head.name ∉ copyHoles.map Prod.fst := by
+    intro member
+    have found := lookup_isSome_of_mem_keys head.name copyHoles member
+    cases lookupResult : lookup head.name copyHoles with
+    | none => simp [lookupResult] at found
+    | some argument => simp [lookupResult] at lookupNone
+  obtain ⟨copiedCall, callFresh, callFinal, _sourcePath, _path, callCopy, callLocated,
+      _sourceLocation, _exactLocation, _pathEq⟩ :=
+    literal_call_site_copy_exposes_call macros copyHoles names origin bodyFuel next final
+      head arguments bodyItems copiedBodyItems cost site known notHoleCopy lookupNone bodyItemsCopied
+  obtain ⟨target, bodyCall⟩ := literal_call_site_runtime_child_static_call rules macros
+    templateHoles copyHoles names origin childOrigin bodyFuel head arguments bodyItems
+    copiedBodyItems cost site childRule known notHole lookupNone childMember
+    ⟨copiedCall, callFresh, callFinal, callCopy, callLocated,
+      childMatchesAtSite names copiedCall callFresh callFinal callCopy callLocated⟩
+  exact ⟨target, StaticCall.nested (by simp [letForm]) bodyCall⟩
 
 /-- Connect a call in the first let initializer to its source template site.
 The initializer is copied outside the newly introduced let bindings. -/
@@ -3202,6 +4599,113 @@ theorem match_default_body_call_site_at_index_to_next_macro_step (rules : List (
         List.mem_cons_of_mem _ (List.mem_cons_of_mem _ selectedMember)
       exact ⟨target, StaticCall.nested rootMember caseCall⟩
 
+/-- Exact-occurrence version for an empty-pattern case at an arbitrary index.
+The match premise only covers the call copied from this source site. -/
+theorem match_default_body_call_site_at_index_exact (rules : List (Nat × Tree))
+    (macros : List String) (templateHoles : List String) (copyHoles : Holes)
+    (renames : Renames) (origin childOrigin bodyFuel fresh final : Nat)
+    (matchHead : Atom) (scrutineeItems bodyItems : List Tree)
+    (before suffix : List Tree) (beforeValid : CaseRows before)
+    (twoCases : ∃ firstCase secondCase tail,
+      before ++ .list [.list [], .list bodyItems] :: suffix = firstCase :: secondCase :: tail)
+    (cost : Nat) (copied : Tree) (head : Atom) (arguments : List Tree)
+    (childRule : Tree) (site : LiteralCallSite macros head arguments bodyItems cost)
+    (matchForm : matchHead.name = "match")
+    (matchNotMacro : macros.contains matchHead.name = false)
+    (matchNotHole : (lookup matchHead.name copyHoles).isNone = true)
+    (bodyHeadSafe : counterNeutralListHead macros bodyItems = true)
+    (known : macros.contains head.name = true)
+    (notHole : head.name ∉ templateHoles)
+    (lookupNone : (lookup head.name copyHoles).isNone = true)
+    (wholeCopied : copyWithMacros macros (bodyFuel + cost + before.length + 3) origin
+      copyHoles renames fresh
+      (.list (.atom matchHead :: .list scrutineeItems ::
+        (before ++ .list [.list [], .list bodyItems] :: suffix))) = some (copied, final))
+    (childMember : (childOrigin, childRule) ∈ rules)
+    (childMatchesAtSite : ∀ bodyFresh copiedItems afterBody copiedCall callFresh callFinal,
+      copyManyWithMacros macros (bodyFuel + cost) origin copyHoles renames bodyFresh
+        bodyItems = some (copiedItems, afterBody) →
+      copyWithMacros macros (bodyFuel + 1) origin copyHoles renames callFresh
+        (.list (.atom head :: arguments)) = some (copiedCall, callFinal) →
+      TreeSubtree copiedCall (.list copiedItems) →
+      ∃ childHoles childTemplate,
+        matchRule childRule copiedCall = some (childHoles, childTemplate)) :
+    ∃ target, StaticCall rules templateHoles
+      (.list (.atom matchHead :: .list scrutineeItems ::
+        (before ++ .list [.list [], .list bodyItems] :: suffix))) target := by
+  obtain ⟨firstCase, secondCase, tail, casesEq⟩ := twoCases
+  have wholeCopied' : copyWithMacros macros (bodyFuel + cost + before.length + 3) origin
+      copyHoles renames fresh
+      (.list (.atom matchHead :: .list scrutineeItems :: firstCase :: secondCase :: tail)) =
+        some (copied, final) := by
+    simpa only [casesEq] using wholeCopied
+  obtain ⟨copiedScrutinee, afterScrutinee, copiedCases, _scrutineeCopied, casesCopied,
+      _wholeShape⟩ := copyWithMacros_match_cases_parts macros
+        (bodyFuel + cost + before.length + 2) origin fresh final copyHoles renames matchHead
+        scrutineeItems firstCase secondCase tail copied matchForm matchNotMacro matchNotHole
+        wholeCopied'
+  have casesCopied' : copyCasesWithMacros macros (bodyFuel + cost + before.length + 2) origin
+      copyHoles renames afterScrutinee
+      (before ++ .list [.list [], .list bodyItems] :: suffix) = some (copiedCases, final) := by
+    rw [casesEq]
+    simpa [copyCasesWithMacros] using casesCopied
+  have extracted := copyCasesWithMacros_extract_default macros (bodyFuel + cost + 1) origin
+    afterScrutinee final copyHoles renames before (.list bodyItems) suffix copiedCases beforeValid
+    (by
+      have fuelEq : (bodyFuel + cost + 1) + before.length + 1 =
+          bodyFuel + cost + before.length + 2 := by omega
+      rw [fuelEq]
+      exact casesCopied')
+  obtain ⟨bodyFresh, copiedBody, afterBody, bodyCopied⟩ := extracted
+  have bodyCopyOperation :
+      (operations macros (bodyFuel + cost + 1)).copy origin copyHoles renames bodyFresh
+        (.list bodyItems) = some (copiedBody, afterBody) := bodyCopied
+  rw [copyNeutralList_uses_copyMany macros (bodyFuel + cost) origin copyHoles renames
+    bodyFresh bodyItems bodyHeadSafe] at bodyCopyOperation
+  obtain ⟨pair, bodyMany, outputRun⟩ := option_bind_some bodyCopyOperation
+  rcases pair with ⟨copiedItems, afterCopy⟩
+  have outputEq : (Tree.list copiedItems, afterCopy) = (copiedBody, afterBody) := by
+    simpa using Option.some.inj outputRun
+  have bodyListEq : Tree.list copiedItems = copiedBody := congrArg Prod.fst outputEq
+  cases copiedBody with
+  | atom _ => simp at bodyListEq
+  | list copiedItems' =>
+      have itemsEq : copiedItems = copiedItems' := Tree.list.inj bodyListEq
+      subst copiedItems'
+      have bodyItemsCopied : copyManyWithMacros macros (bodyFuel + cost) origin copyHoles
+          renames bodyFresh bodyItems = some (copiedItems, afterBody) := by
+        have afterEq : afterCopy = afterBody := congrArg Prod.snd outputEq
+        rw [afterEq] at bodyMany
+        simpa [copyManyWithMacros] using bodyMany
+      have notHoleCopy : head.name ∉ copyHoles.map Prod.fst := by
+        intro member
+        have found := lookup_isSome_of_mem_keys head.name copyHoles member
+        cases lookupResult : lookup head.name copyHoles with
+        | none => simp [lookupResult] at found
+        | some argument => simp [lookupResult] at lookupNone
+      obtain ⟨copiedCall, callFresh, callFinal, _sourcePath, _path, callCopy, callLocated,
+          _sourceLocation, _exactLocation, _pathEq⟩ :=
+        literal_call_site_copy_exposes_call macros copyHoles renames origin bodyFuel bodyFresh
+          afterBody head arguments bodyItems copiedItems cost site known notHoleCopy lookupNone
+          bodyItemsCopied
+      obtain ⟨target, bodyCall⟩ := literal_call_site_runtime_child_static_call rules macros
+        templateHoles copyHoles renames origin childOrigin bodyFuel head arguments bodyItems
+        copiedItems cost site childRule known notHole lookupNone childMember
+        ⟨copiedCall, callFresh, callFinal, callCopy, callLocated,
+          childMatchesAtSite bodyFresh copiedItems afterBody copiedCall callFresh callFinal bodyItemsCopied
+            callCopy callLocated⟩
+      have caseCall : StaticCall rules templateHoles
+          (.list [.list [], .list bodyItems]) target := StaticCall.nested (by simp) bodyCall
+      have selectedMember : .list [.list [], .list bodyItems] ∈
+          before ++ .list [.list [], .list bodyItems] :: suffix := by
+        apply mem_append_right
+        simp
+      have rootMember : .list [.list [], .list bodyItems] ∈
+          .atom matchHead :: .list scrutineeItems ::
+            (before ++ .list [.list [], .list bodyItems] :: suffix) :=
+        List.mem_cons_of_mem _ (List.mem_cons_of_mem _ selectedMember)
+      exact ⟨target, StaticCall.nested rootMember caseCall⟩
+
 /-- Lift a call from a nonempty-pattern case at an arbitrary index in a
 multi-case match, preserving the freshened rename environment and counter. -/
 theorem match_pattern_body_call_site_at_index_to_next_macro_step (rules : List (Nat × Tree))
@@ -3303,6 +4807,122 @@ theorem match_pattern_body_call_site_at_index_to_next_macro_step (rules : List (
         List.mem_cons_of_mem _ (List.mem_cons_of_mem _ selectedMember)
       exact ⟨target, StaticCall.nested rootMember patternCaseCall⟩
 
+theorem match_pattern_body_call_site_at_index_exact (rules : List (Nat × Tree))
+    (macros : List String) (templateHoles : List String) (copyHoles : Holes)
+    (renames : Renames) (origin childOrigin bodyFuel fresh final : Nat)
+    (matchHead : Atom) (scrutineeItems : List Tree) (constructor : Tree)
+    (patternParameters bodyItems before suffix : List Tree) (beforeValid : CaseRows before)
+    (twoCases : ∃ firstCase secondCase tail,
+      before ++ .list [.list (constructor :: patternParameters), .list bodyItems] :: suffix =
+        firstCase :: secondCase :: tail)
+    (cost : Nat) (copied : Tree) (head : Atom) (arguments : List Tree)
+    (childRule : Tree) (site : LiteralCallSite macros head arguments bodyItems cost)
+    (originalNames : List String)
+    (matchForm : matchHead.name = "match")
+    (matchNotMacro : macros.contains matchHead.name = false)
+    (matchNotHole : (lookup matchHead.name copyHoles).isNone = true)
+    (patternNamesMatch : patternNames patternParameters = some originalNames)
+    (patternNamesDistinct : Lexical.distinctNames originalNames = true)
+    (bodyHeadSafe : counterNeutralListHead macros bodyItems = true)
+    (known : macros.contains head.name = true)
+    (notHole : head.name ∉ templateHoles)
+    (lookupNone : (lookup head.name copyHoles).isNone = true)
+    (wholeCopied : copyWithMacros macros (bodyFuel + cost + before.length + 3) origin
+      copyHoles renames fresh
+      (.list (.atom matchHead :: .list scrutineeItems ::
+        (before ++ .list [.list (constructor :: patternParameters), .list bodyItems] :: suffix))) =
+          some (copied, final))
+    (childMember : (childOrigin, childRule) ∈ rules)
+    (childMatchesAtSite : ∀ localNames bodyFresh copiedItems afterBody copiedCall callFresh callFinal,
+      copyManyWithMacros macros (bodyFuel + cost) origin copyHoles localNames bodyFresh
+        bodyItems = some (copiedItems, afterBody) →
+      copyWithMacros macros (bodyFuel + 1) origin copyHoles localNames callFresh
+        (.list (.atom head :: arguments)) = some (copiedCall, callFinal) →
+      TreeSubtree copiedCall (.list copiedItems) →
+      ∃ childHoles childTemplate,
+        matchRule childRule copiedCall = some (childHoles, childTemplate)) :
+    ∃ target, StaticCall rules templateHoles
+      (.list (.atom matchHead :: .list scrutineeItems ::
+        (before ++ .list [.list (constructor :: patternParameters), .list bodyItems] :: suffix)))
+        target := by
+  obtain ⟨firstCase, secondCase, tail, casesEq⟩ := twoCases
+  have wholeCopied' : copyWithMacros macros (bodyFuel + cost + before.length + 3) origin
+      copyHoles renames fresh
+      (.list (.atom matchHead :: .list scrutineeItems :: firstCase :: secondCase :: tail)) =
+        some (copied, final) := by
+    simpa only [casesEq] using wholeCopied
+  obtain ⟨copiedScrutinee, afterScrutinee, copiedCases, _scrutineeCopied, casesCopied,
+    _wholeShape⟩ := copyWithMacros_match_cases_parts macros
+      (bodyFuel + cost + before.length + 2) origin fresh final copyHoles renames matchHead
+      scrutineeItems firstCase secondCase tail copied matchForm matchNotMacro matchNotHole
+      wholeCopied'
+  have casesCopied' : copyCasesWithMacros macros (bodyFuel + cost + before.length + 2) origin
+      copyHoles renames afterScrutinee
+      (before ++ .list [.list (constructor :: patternParameters), .list bodyItems] :: suffix) =
+        some (copiedCases, final) := by
+    rw [casesEq]
+    simpa [copyCasesWithMacros] using casesCopied
+  have extracted := copyCasesWithMacros_extract_pattern macros (bodyFuel + cost + 1) origin
+    afterScrutinee final copyHoles renames before constructor patternParameters (.list bodyItems)
+    suffix copiedCases beforeValid originalNames patternNamesMatch patternNamesDistinct
+    (by
+      have fuelEq : (bodyFuel + cost + 1) + before.length + 1 =
+          bodyFuel + cost + before.length + 2 := by omega
+      rw [fuelEq]
+      exact casesCopied')
+  obtain ⟨_patternFresh, _copiedParameters, localNames, afterPattern, copiedBody, afterBody,
+    _patternCopied, bodyCopied⟩ := extracted
+  have bodyCopyOperation :
+      (operations macros (bodyFuel + cost + 1)).copy origin copyHoles localNames afterPattern
+        (.list bodyItems) = some (copiedBody, afterBody) := bodyCopied
+  rw [copyNeutralList_uses_copyMany macros (bodyFuel + cost) origin copyHoles localNames
+    afterPattern bodyItems bodyHeadSafe] at bodyCopyOperation
+  obtain ⟨pair, bodyMany, outputRun⟩ := option_bind_some bodyCopyOperation
+  rcases pair with ⟨copiedItems, afterCopy⟩
+  have outputEq : (Tree.list copiedItems, afterCopy) = (copiedBody, afterBody) := by
+    simpa using Option.some.inj outputRun
+  have bodyListEq : Tree.list copiedItems = copiedBody := congrArg Prod.fst outputEq
+  cases copiedBody with
+  | atom _ => simp at bodyListEq
+  | list copiedItems' =>
+      have itemsEq : copiedItems = copiedItems' := Tree.list.inj bodyListEq
+      subst copiedItems'
+      have bodyItemsCopied : copyManyWithMacros macros (bodyFuel + cost) origin copyHoles
+          localNames afterPattern bodyItems = some (copiedItems, afterBody) := by
+        have afterEq : afterCopy = afterBody := congrArg Prod.snd outputEq
+        rw [afterEq] at bodyMany
+        simpa [copyManyWithMacros] using bodyMany
+      have notHoleCopy : head.name ∉ copyHoles.map Prod.fst := by
+        intro member
+        have found := lookup_isSome_of_mem_keys head.name copyHoles member
+        cases lookupResult : lookup head.name copyHoles with
+        | none => simp [lookupResult] at found
+        | some argument => simp [lookupResult] at lookupNone
+      obtain ⟨copiedCall, callFresh, callFinal, _sourcePath, _path, callCopy, callLocated,
+          _sourceLocation, _exactLocation, _pathEq⟩ :=
+        literal_call_site_copy_exposes_call macros copyHoles localNames origin bodyFuel
+          afterPattern afterBody head arguments bodyItems copiedItems cost site known
+          notHoleCopy lookupNone bodyItemsCopied
+      obtain ⟨target, bodyCall⟩ := literal_call_site_runtime_child_static_call rules macros
+        templateHoles copyHoles localNames origin childOrigin bodyFuel head arguments bodyItems
+        copiedItems cost site childRule known notHole lookupNone childMember
+        ⟨copiedCall, callFresh, callFinal, callCopy, callLocated,
+          childMatchesAtSite localNames afterPattern copiedItems afterBody copiedCall callFresh
+            callFinal bodyItemsCopied callCopy callLocated⟩
+      have patternCaseCall : StaticCall rules templateHoles
+          (.list [.list (constructor :: patternParameters), .list bodyItems]) target :=
+        StaticCall.nested (List.mem_cons_of_mem _ (List.mem_cons_self _ _)) bodyCall
+      have selectedMember : .list [.list (constructor :: patternParameters), .list bodyItems] ∈
+          before ++ .list [.list (constructor :: patternParameters), .list bodyItems] :: suffix := by
+        exact mem_append_right before
+          (.list [.list (constructor :: patternParameters), .list bodyItems] :: suffix)
+          (List.mem_cons_self _ _)
+      have rootMember : .list [.list (constructor :: patternParameters), .list bodyItems] ∈
+          .atom matchHead :: .list scrutineeItems ::
+            (before ++ .list [.list (constructor :: patternParameters), .list bodyItems] :: suffix) :=
+        List.mem_cons_of_mem _ (List.mem_cons_of_mem _ selectedMember)
+      exact ⟨target, StaticCall.nested rootMember patternCaseCall⟩
+
 /-- Lift a call from the scrutinee of a successful multi-case match copy to
 the same callsite in the source template. -/
 theorem match_scrutinee_call_site_at_index_to_next_macro_step (rules : List (Nat × Tree))
@@ -3357,6 +4977,80 @@ theorem match_scrutinee_call_site_at_index_to_next_macro_step (rules : List (Nat
         templateHoles copyHoles renames origin childOrigin scrutineeFuel fresh afterScrutinee head
         arguments copiedItems childRule site known notHole lookupNone copiedArguments childMember
         copiedChildMatches
+      have scrutineeMember : .list scrutineeItems ∈
+          .atom matchHead :: .list scrutineeItems :: firstCase :: secondCase :: tail :=
+        List.mem_cons_of_mem _ (List.mem_cons_self _ _)
+      exact ⟨target, StaticCall.nested scrutineeMember sourceCall⟩
+
+theorem match_scrutinee_call_site_at_index_exact (rules : List (Nat × Tree))
+    (macros : List String) (templateHoles : List String) (copyHoles : Holes)
+    (renames : Renames) (origin childOrigin scrutineeFuel fresh final : Nat)
+    (matchHead : Atom) (scrutineeItems : List Tree) (firstCase secondCase : Tree)
+    (tail : List Tree) (cost : Nat) (copied : Tree) (head : Atom)
+    (arguments : List Tree) (childRule : Tree)
+    (site : LiteralCallSite macros head arguments scrutineeItems cost)
+    (matchForm : matchHead.name = "match")
+    (matchNotMacro : macros.contains matchHead.name = false)
+    (matchNotHole : (lookup matchHead.name copyHoles).isNone = true)
+    (scrutineeHeadSafe : counterNeutralListHead macros scrutineeItems = true)
+    (known : macros.contains head.name = true)
+    (notHole : head.name ∉ templateHoles)
+    (lookupNone : (lookup head.name copyHoles).isNone = true)
+    (wholeCopied : copyWithMacros macros (scrutineeFuel + cost + 2) origin copyHoles renames
+      fresh (.list (.atom matchHead :: .list scrutineeItems :: firstCase :: secondCase :: tail)) =
+        some (copied, final))
+    (childMember : (childOrigin, childRule) ∈ rules)
+    (childMatchesAtSite : ∀ copyFresh copiedItems afterCopy copiedCall callFresh callFinal,
+      copyManyWithMacros macros (scrutineeFuel + cost) origin copyHoles renames copyFresh
+        scrutineeItems = some (copiedItems, afterCopy) →
+      copyWithMacros macros (scrutineeFuel + 1) origin copyHoles renames callFresh
+        (.list (.atom head :: arguments)) = some (copiedCall, callFinal) →
+      TreeSubtree copiedCall (.list copiedItems) →
+      ∃ childHoles childTemplate, matchRule childRule copiedCall =
+        some (childHoles, childTemplate)) :
+    ∃ target, StaticCall rules templateHoles
+      (.list (.atom matchHead :: .list scrutineeItems :: firstCase :: secondCase :: tail)) target := by
+  obtain ⟨copiedScrutinee, afterScrutinee, _copiedCases, scrutineeCopied, _casesCopied,
+    _wholeShape⟩ := copyWithMacros_match_cases_parts macros (scrutineeFuel + cost + 1) origin
+      fresh final copyHoles renames matchHead scrutineeItems firstCase secondCase tail copied
+      matchForm matchNotMacro matchNotHole wholeCopied
+  have scrutineeCopyOperation :
+      (operations macros (scrutineeFuel + cost + 1)).copy origin copyHoles renames fresh
+        (.list scrutineeItems) = some (copiedScrutinee, afterScrutinee) := scrutineeCopied
+  rw [copyNeutralList_uses_copyMany macros (scrutineeFuel + cost) origin copyHoles renames
+    fresh scrutineeItems scrutineeHeadSafe] at scrutineeCopyOperation
+  obtain ⟨pair, copiedMany, outputRun⟩ := option_bind_some scrutineeCopyOperation
+  rcases pair with ⟨copiedItems, afterCopy⟩
+  have outputEq : (Tree.list copiedItems, afterCopy) = (copiedScrutinee, afterScrutinee) := by
+    simpa using Option.some.inj outputRun
+  have listEq : Tree.list copiedItems = copiedScrutinee := congrArg Prod.fst outputEq
+  cases copiedScrutinee with
+  | atom _ => simp at listEq
+  | list copiedScrutineeItems =>
+      have itemsEq : copiedItems = copiedScrutineeItems := Tree.list.inj listEq
+      subst copiedScrutineeItems
+      have copiedArguments : copyManyWithMacros macros (scrutineeFuel + cost) origin copyHoles
+          renames fresh scrutineeItems = some (copiedItems, afterScrutinee) := by
+        have afterEq : afterCopy = afterScrutinee := congrArg Prod.snd outputEq
+        rw [afterEq] at copiedMany
+        simpa [copyManyWithMacros] using copiedMany
+      have notHoleCopy : head.name ∉ copyHoles.map Prod.fst := by
+        intro member
+        have found := lookup_isSome_of_mem_keys head.name copyHoles member
+        cases lookupResult : lookup head.name copyHoles with
+        | none => simp [lookupResult] at found
+        | some argument => simp [lookupResult] at lookupNone
+      obtain ⟨copiedCall, callFresh, callFinal, _sourcePath, _path, callCopy, callLocated,
+          _sourceLocation, _exactLocation, _pathEq⟩ :=
+        literal_call_site_copy_exposes_call macros copyHoles renames origin scrutineeFuel
+          fresh afterScrutinee head arguments scrutineeItems copiedItems cost site known
+          notHoleCopy lookupNone copiedArguments
+      obtain ⟨target, sourceCall⟩ := literal_call_site_runtime_child_static_call rules macros
+        templateHoles copyHoles renames origin childOrigin scrutineeFuel head arguments
+        scrutineeItems copiedItems cost site childRule known notHole lookupNone childMember
+        ⟨copiedCall, callFresh, callFinal, callCopy, callLocated,
+          childMatchesAtSite fresh copiedItems afterScrutinee copiedCall callFresh callFinal
+            copiedArguments callCopy callLocated⟩
       have scrutineeMember : .list scrutineeItems ∈
           .atom matchHead :: .list scrutineeItems :: firstCase :: secondCase :: tail :=
         List.mem_cons_of_mem _ (List.mem_cons_self _ _)
@@ -3493,6 +5187,100 @@ theorem match_pattern_body_call_site_to_next_macro_step (rules : List (Nat × Tr
         templateHoles copyHoles localNames origin childOrigin bodyFuel afterPattern final head
         arguments copiedItems childRule site known notHole lookupNone bodyItemsCopied childMember
         copiedChildMatches
+      have caseCall : StaticCall rules templateHoles
+          (.list [.list (constructor :: patternParameters), .list bodyItems]) target :=
+        StaticCall.nested (by simp) bodyCall
+      exact ⟨target, StaticCall.nested (by simp) caseCall⟩
+
+theorem match_pattern_body_call_site_exact (rules : List (Nat × Tree))
+    (macros : List String) (templateHoles : List String) (copyHoles : Holes)
+    (renames : Renames) (origin childOrigin bodyFuel fresh final : Nat)
+    (matchHead : Atom) (scrutineeItems : List Tree) (constructor : Tree)
+    (patternParameters bodyItems : List Tree) (cost : Nat) (copied : Tree)
+    (head : Atom) (arguments : List Tree) (childRule : Tree)
+    (site : LiteralCallSite macros head arguments bodyItems cost)
+    (originalNames : List String)
+    (matchForm : matchHead.name = "match")
+    (matchNotMacro : macros.contains matchHead.name = false)
+    (matchNotHole : (lookup matchHead.name copyHoles).isNone = true)
+    (patternNamesMatch : patternNames patternParameters = some originalNames)
+    (patternNamesDistinct : Lexical.distinctNames originalNames = true)
+    (bodyHeadSafe : counterNeutralListHead macros bodyItems = true)
+    (known : macros.contains head.name = true)
+    (notHole : head.name ∉ templateHoles)
+    (lookupNone : (lookup head.name copyHoles).isNone = true)
+    (wholeCopied : copyWithMacros macros (bodyFuel + cost + 3) origin copyHoles renames fresh
+      (.list [.atom matchHead, .list scrutineeItems,
+        .list [.list (constructor :: patternParameters), .list bodyItems]]) =
+          some (copied, final))
+    (childMember : (childOrigin, childRule) ∈ rules)
+    (childMatchesAtSite : ∀ localNames bodyFresh copiedItems afterBody copiedCall callFresh callFinal,
+      copyManyWithMacros macros (bodyFuel + cost) origin copyHoles localNames bodyFresh
+        bodyItems = some (copiedItems, afterBody) →
+      copyWithMacros macros (bodyFuel + 1) origin copyHoles localNames callFresh
+        (.list (.atom head :: arguments)) = some (copiedCall, callFinal) →
+      TreeSubtree copiedCall (.list copiedItems) →
+      ∃ childHoles childTemplate, matchRule childRule copiedCall =
+        some (childHoles, childTemplate)) :
+    ∃ target, StaticCall rules templateHoles
+      (.list [.atom matchHead, .list scrutineeItems,
+        .list [.list (constructor :: patternParameters), .list bodyItems]]) target := by
+  obtain ⟨_copiedScrutinee, afterScrutinee, copiedCases, _scrutineeCopied, casesCopied,
+    _wholeShape⟩ := copyWithMacros_match_default_parts macros (bodyFuel + cost + 2) origin fresh
+      final copyHoles renames matchHead scrutineeItems
+      (.list [.list (constructor :: patternParameters), .list bodyItems]) copied
+      matchForm matchNotMacro matchNotHole wholeCopied
+  have casesCopied' : copyCasesWithMacros macros (bodyFuel + cost + 2) origin copyHoles renames
+      afterScrutinee [.list [.list (constructor :: patternParameters), .list bodyItems]] =
+        some (copiedCases, final) := by
+    simpa [copyCasesWithMacros] using casesCopied
+  obtain ⟨_copiedParameters, localNames, afterPattern, copiedBody, afterBody, copiedTail,
+    _patternCopied, bodyCopied, tailCopied, _caseShape⟩ :=
+    copyCasesWithMacros_pattern_parts macros (bodyFuel + cost + 1) origin afterScrutinee final
+      copyHoles renames constructor patternParameters (.list bodyItems) [] copiedCases
+      originalNames patternNamesMatch patternNamesDistinct casesCopied'
+  have tailParts : [] = copiedTail ∧ afterBody = final := by
+    simpa [operations] using tailCopied
+  rw [tailParts.2] at bodyCopied
+  have tailEmpty : copiedTail = [] := tailParts.1.symm
+  subst copiedTail
+  have bodyCopyOperation :
+      (operations macros (bodyFuel + cost + 1)).copy origin copyHoles localNames afterPattern
+        (.list bodyItems) = some (copiedBody, final) := bodyCopied
+  rw [copyNeutralList_uses_copyMany macros (bodyFuel + cost) origin copyHoles localNames
+    afterPattern bodyItems bodyHeadSafe] at bodyCopyOperation
+  obtain ⟨pair, bodyMany, outputRun⟩ := option_bind_some bodyCopyOperation
+  rcases pair with ⟨copiedItems, afterCopy⟩
+  have outputEq : (Tree.list copiedItems, afterCopy) = (copiedBody, final) := by
+    simpa using Option.some.inj outputRun
+  have bodyListEq : Tree.list copiedItems = copiedBody := congrArg Prod.fst outputEq
+  have finalEq : afterCopy = final := congrArg Prod.snd outputEq
+  cases copiedBody with
+  | atom _ => simp at bodyListEq
+  | list copiedItems' =>
+      have itemsEq : copiedItems = copiedItems' := Tree.list.inj bodyListEq
+      subst copiedItems'
+      subst afterCopy
+      have bodyItemsCopied : copyManyWithMacros macros (bodyFuel + cost) origin copyHoles
+          localNames afterPattern bodyItems = some (copiedItems, final) := by
+        simpa [copyManyWithMacros] using bodyMany
+      have notHoleCopy : head.name ∉ copyHoles.map Prod.fst := by
+        intro member
+        have found := lookup_isSome_of_mem_keys head.name copyHoles member
+        cases lookupResult : lookup head.name copyHoles with
+        | none => simp [lookupResult] at found
+        | some argument => simp [lookupResult] at lookupNone
+      obtain ⟨copiedCall, callFresh, callFinal, _sourcePath, _path, callCopy, callLocated,
+          _sourceLocation, _exactLocation, _pathEq⟩ :=
+        literal_call_site_copy_exposes_call macros copyHoles localNames origin bodyFuel
+          afterPattern final head arguments bodyItems copiedItems cost site known notHoleCopy
+          lookupNone bodyItemsCopied
+      obtain ⟨target, bodyCall⟩ := literal_call_site_runtime_child_static_call rules macros
+        templateHoles copyHoles localNames origin childOrigin bodyFuel head arguments bodyItems
+        copiedItems cost site childRule known notHole lookupNone childMember
+        ⟨copiedCall, callFresh, callFinal, callCopy, callLocated,
+          childMatchesAtSite localNames afterPattern copiedItems final copiedCall callFresh
+            callFinal bodyItemsCopied callCopy callLocated⟩
       have caseCall : StaticCall rules templateHoles
           (.list [.list (constructor :: patternParameters), .list bodyItems]) target :=
         StaticCall.nested (by simp) bodyCall
@@ -3937,7 +5725,12 @@ theorem call_extraction_complete (fuel : Nat) :
       constructor
       · intro rules holes tree targets checked target call
         cases tree with
-        | atom atom => cases call
+        | atom atom =>
+            cases call with
+            | substitutedExpression isHole member =>
+                simp [calls, callOperations, isHole] at checked
+                subst targets
+                exact member
         | list items =>
             simp only [calls, callOperations] at checked
             generalize nestedResult : (callOperations fuel).callsMany rules holes items = nestedOption at checked
@@ -3996,13 +5789,148 @@ theorem call_extraction_complete (fuel : Nat) :
                     · exact mem_append_right _ _
                         (ih.2 rules holes tail tailCalls tailResult target ⟨tree, inTail, inside⟩)
 
+private theorem callTargets_mem_append_iff {α : Type} (left right : List α)
+    (value : α) : value ∈ left ++ right ↔ value ∈ left ∨ value ∈ right := by
+  induction left with
+  | nil => simp
+  | cons head tail ih => simp [ih, or_assoc]
+
+/-- Soundness in the other direction: every index emitted by the finite call
+    extractor has a corresponding `StaticCall` derivation at that syntax
+    occurrence. This lets runtime frontier children be fed back into the
+    checked graph without a separate case analysis at each consumer. -/
+theorem call_extraction_sound (fuel : Nat) :
+    (∀ rules holes tree targets, calls fuel rules holes tree = some targets →
+      ∀ target, target ∈ targets → StaticCall rules holes tree target) ∧
+    (∀ rules holes trees targets, callsMany fuel rules holes trees = some targets →
+      ∀ target, target ∈ targets → HasStaticCall rules holes trees target) := by
+  induction fuel with
+  | zero =>
+      constructor
+      · intro rules holes tree targets checked target member
+        simp [calls, callOperations] at checked
+      · intro rules holes trees targets checked target member
+        simp [callsMany, callOperations] at checked
+  | succ fuel ih =>
+      constructor
+      · intro rules holes tree targets checked target member
+        cases tree with
+        | atom head =>
+            by_cases isHole : head.name ∈ holes
+            · have targetsEq : targetsOfAnyArity 0 rules = targets := by
+                simpa [calls, callOperations, isHole] using checked
+              apply StaticCall.substitutedExpression isHole
+              simpa [targetsEq] using member
+            · simp [calls, callOperations, isHole] at checked
+              subst targets
+              simp at member
+        | list items =>
+            simp only [calls, callOperations] at checked
+            generalize nestedResult : (callOperations fuel).callsMany rules holes items =
+              nestedOption at checked
+            cases nestedOption with
+            | none => simp [nestedResult] at checked
+            | some nested =>
+                have nestedAccepted : callsMany fuel rules holes items = some nested := by
+                  simpa [callsMany] using nestedResult
+                cases items with
+                | nil =>
+                    have targetsEq : nested = targets := by
+                      simpa [nestedResult] using checked
+                    subst targets
+                    rcases ih.2 rules holes [] nested nestedAccepted target member with ⟨child, h, call⟩
+                    simp at h
+                | cons first rest =>
+                    cases first with
+                    | atom head =>
+                        by_cases isHole : head.name ∈ holes
+                        · let candidates := targetsOfArity rest.length 0 rules
+                          have targetsEq : candidates ++ nested = targets := by
+                            simpa [nestedResult, candidates, isHole] using checked
+                          subst targets
+                          rcases (callTargets_mem_append_iff candidates nested target).mp member
+                            with rootMember | nestedMember
+                          · exact StaticCall.substitutedHead isHole rootMember
+                          · obtain ⟨child, childMember, childCall⟩ :=
+                              ih.2 rules holes (.atom head :: rest) nested nestedAccepted target nestedMember
+                            exact StaticCall.nested childMember childCall
+                        · let candidates := targetsOfSignature head.name rest.length 0 rules
+                          have targetsEq : candidates ++ nested = targets := by
+                            simpa [nestedResult, candidates, isHole] using checked
+                          subst targets
+                          rcases (callTargets_mem_append_iff candidates nested target).mp member
+                            with rootMember | nestedMember
+                          · exact StaticCall.direct isHole rootMember
+                          · obtain ⟨child, childMember, childCall⟩ :=
+                              ih.2 rules holes (.atom head :: rest) nested nestedAccepted target nestedMember
+                            exact StaticCall.nested childMember childCall
+                    | list firstItems =>
+                        have targetsEq : nested = targets := by
+                          simpa [nestedResult] using checked
+                        subst targets
+                        obtain ⟨child, childMember, childCall⟩ :=
+                          ih.2 rules holes (.list firstItems :: rest) nested nestedAccepted target member
+                        exact StaticCall.nested childMember childCall
+      · intro rules holes trees targets checked target member
+        cases trees with
+        | nil =>
+            simp [callsMany, callOperations] at checked
+            subst targets
+            simp at member
+        | cons head tail =>
+            simp only [callsMany, callOperations] at checked
+            generalize headResult : (callOperations fuel).calls rules holes head = headOption at checked
+            cases headOption with
+            | none => simp [headResult] at checked
+            | some headCalls =>
+                generalize tailResult : (callOperations fuel).callsMany rules holes tail =
+                  tailOption at checked
+                cases tailOption with
+                | none => simp [headResult, tailResult] at checked
+                | some tailCalls =>
+                    have targetsEq : headCalls ++ tailCalls = targets := by
+                      simpa [headResult, tailResult] using checked
+                    subst targets
+                    rcases (callTargets_mem_append_iff headCalls tailCalls target).mp member
+                      with headMember | tailMember
+                    · have headAccepted : calls fuel rules holes head = some headCalls := by
+                        simpa [calls] using headResult
+                      exact ⟨head, by simp, ih.1 rules holes head headCalls headAccepted
+                        target headMember⟩
+                    · have tailAccepted : callsMany fuel rules holes tail = some tailCalls := by
+                        simpa [callsMany] using tailResult
+                      obtain ⟨child, childMember, childCall⟩ :=
+                        ih.2 rules holes tail tailCalls tailAccepted target tailMember
+                      exact ⟨child, List.mem_cons_of_mem _ childMember, childCall⟩
+
+/-- Every candidate in the canonical runtime frontier corresponds to a
+    static call at an exact occurrence in the scanned tree. This works for
+    arbitrary syntax and preserves duplicate candidate occurrences. -/
+theorem callsFrontier_sound (rules : List (Nat × Tree)) (tree : Tree)
+    (target : Nat) (member : target ∈ callsFrontier rules tree) :
+    StaticCall rules [] tree target := by
+  exact (call_extraction_sound (2 * treeNodeCount tree)).1 rules [] tree
+    (callsFrontier rules tree) (callsFrontier_spec rules tree) target member
+
+/-- The canonical frontier contains exactly the candidates described by
+    `StaticCall`, at arbitrary syntax depth. This packages extractor
+    completeness and soundness into one occurrence-level specification. -/
+theorem callsFrontier_mem_iff_staticCall (rules : List (Nat × Tree))
+    (tree : Tree) (target : Nat) :
+    target ∈ callsFrontier rules tree ↔ StaticCall rules [] tree target := by
+  constructor
+  · exact callsFrontier_sound rules tree target
+  · exact callsFrontier_covers_staticCall rules
+
 def graphRows (fuel : Nat) (rules : List (Nat × Tree)) : Nat → List (Nat × Tree) → Option (List Edge)
   | _, [] => some []
   | index, (_, rule) :: tail => do
       let (holes, template) ← parameters rule
       let dependencies ← calls fuel rules holes template
       let remaining ← graphRows fuel rules (index + 1) tail
-      pure (dependencies.map (fun child => (child, index)) ++ remaining)
+      pure ((dependencies.map (fun child => (child, index)) ++
+        (rootLiteralAtomTargets rules holes template).map (fun child => (child, index))) ++
+        remaining)
 
 theorem graphRows_dependency_edge (fuel : Nat) (rules : List (Nat × Tree))
     (index owner : Nat) (rule : Tree) (tail : List (Nat × Tree))
@@ -4018,10 +5946,35 @@ theorem graphRows_dependency_edge (fuel : Nat) (rules : List (Nat × Tree))
   have sameDependencies : actualDependencies = dependencies :=
     Option.some.inj (actualCheck.symm.trans dependencyCheck)
   subst actualDependencies
-  have edgesEq : dependencies.map (fun child => (child, index)) ++ remaining = edges := by
+  have edgesEq : dependencies.map (fun child => (child, index)) ++
+      ((rootLiteralAtomTargets rules holes template).map (fun child => (child, index)) ++
+        remaining) = edges := by
     simpa using resultEq
   rw [← edgesEq]
   exact mem_append_left _ _ (mem_map_counter dependencies dependency index member)
+
+theorem graphRows_root_literal_atom_edge (fuel : Nat) (rules : List (Nat × Tree))
+    (index owner : Nat) (rule : Tree) (tail : List (Nat × Tree))
+    (holes : List String) (template : Tree) (head : Atom) (target : Nat)
+    (edges : List Edge)
+    (parsed : parameters rule = some (holes, template))
+    (templateShape : template = .atom head)
+    (headNotHole : head.name ∉ holes)
+    (member : target ∈ targetsOfName head.name 0 rules)
+    (checked : graphRows fuel rules index ((owner, rule) :: tail) = some edges) :
+    (target, index) ∈ edges := by
+  simp only [graphRows, parsed, bind, Option.bind] at checked
+  obtain ⟨dependencies, dependencyCheck, restCheck⟩ := option_bind_some checked
+  obtain ⟨remaining, _remainingCheck, resultEq⟩ := option_bind_some restCheck
+  have edgesEq : dependencies.map (fun child => (child, index)) ++
+      ((targetsOfName head.name 0 rules).map (fun child => (child, index)) ++
+        remaining) = edges := by
+    simpa [templateShape, rootLiteralAtomTargets, headNotHole] using resultEq
+  have mapped : (target, index) ∈
+      (targetsOfName head.name 0 rules).map (fun child => (child, index)) :=
+    mem_map_counter (targetsOfName head.name 0 rules) target index member
+  rw [← edgesEq]
+  exact mem_append_right _ _ (mem_append_left _ _ mapped)
 
 theorem graphRows_root_call_edge (fuel : Nat) (rules : List (Nat × Tree))
     (index owner : Nat) (rule : Tree) (tail : List (Nat × Tree))
@@ -4061,14 +6014,18 @@ private theorem graphRows_cons_parts (fuel : Nat) (rules : List (Nat × Tree))
       parameters rule = some (holes, template) ∧
       calls fuel rules holes template = some dependencies ∧
       graphRows fuel rules (index + 1) tail = some remaining ∧
-      dependencies.map (fun child => (child, index)) ++ remaining = edges := by
+      dependencies.map (fun child => (child, index)) ++
+        ((rootLiteralAtomTargets rules holes template).map (fun child => (child, index)) ++
+          remaining) = edges := by
   simp only [graphRows, bind, Option.bind] at accepted
   obtain ⟨parsed, parsedResult, restCheck⟩ := option_bind_some accepted
   rcases parsed with ⟨holes, template⟩
   have parsedRule : parameters rule = some (holes, template) := parsedResult
   obtain ⟨dependencies, dependencyCheck, restCheck⟩ := option_bind_some restCheck
   obtain ⟨remaining, remainingCheck, resultEq⟩ := option_bind_some restCheck
-  have edgesEq : dependencies.map (fun child => (child, index)) ++ remaining = edges := by
+  have edgesEq : dependencies.map (fun child => (child, index)) ++
+      ((rootLiteralAtomTargets rules holes template).map (fun child => (child, index)) ++
+        remaining) = edges := by
     simpa using resultEq
   exact ⟨holes, template, dependencies, remaining, parsedRule, dependencyCheck,
     remainingCheck, edgesEq⟩
@@ -4082,6 +6039,27 @@ inductive GraphCall (rules : List (Nat × Tree)) : Nat → List (Nat × Tree) �
       GraphCall rules (index + 1) tail edge →
       GraphCall rules index ((owner, head) :: tail) edge
 
+theorem GraphCall.of_split (rules : List (Nat × Tree))
+    (index owner : Nat) (rule : Tree) (pre suffix : List (Nat × Tree))
+    (holes : List String) (template : Tree) (target : Nat)
+    (parsed : parameters rule = some (holes, template))
+    (call : StaticCall rules holes template target) :
+    GraphCall rules index (pre ++ (owner, rule) :: suffix)
+      (target, index + pre.length) := by
+  induction pre generalizing index with
+  | nil => simpa using (GraphCall.here parsed call)
+  | cons first rest ih =>
+      rcases first with ⟨firstOwner, firstRule⟩
+      have tailCall := ih (index + 1)
+      have parentIndexEq : index + 1 + rest.length = index + (rest.length + 1) := by
+        omega
+      rw [parentIndexEq] at tailCall
+      have tailCall' : GraphCall rules (index + 1) (rest ++ (owner, rule) :: suffix)
+          (target, index + (rest.length + 1)) := tailCall
+      have stepCall := @GraphCall.later rules index firstOwner firstRule
+        (rest ++ (owner, rule) :: suffix) (target, index + (rest.length + 1)) tailCall'
+      simpa [List.length_cons] using stepCall
+
 theorem graphRows_contains_static_calls (fuel : Nat) (rules : List (Nat × Tree))
     (index : Nat) (rows : List (Nat × Tree)) (edges : List Edge)
     (checked : graphRows fuel rules index rows = some edges)
@@ -4093,9 +6071,14 @@ theorem graphRows_contains_static_calls (fuel : Nat) (rules : List (Nat × Tree)
       obtain ⟨remaining, _remainingCheck, resultEq⟩ := option_bind_some restCheck
       have included := (call_extraction_complete fuel).1 rules holes template dependencies
         dependencyCheck child staticCall
-      have mapped := mem_append_left (dependencies.map (fun target => (target, index)))
-        remaining (mem_map_counter dependencies child index included)
-      have edgesEq : dependencies.map (fun target => (target, index)) ++ remaining = edges := by
+      have mapped := mem_append_left
+        (dependencies.map (fun target => (target, index)))
+        ((rootLiteralAtomTargets rules holes template).map (fun target => (target, index)) ++
+          remaining)
+        (mem_map_counter dependencies child index included)
+      have edgesEq : dependencies.map (fun target => (target, index)) ++
+          ((rootLiteralAtomTargets rules holes template).map (fun target => (target, index)) ++
+            remaining) = edges := by
         simpa using resultEq
       rw [← edgesEq]
       exact mapped
@@ -4104,7 +6087,27 @@ theorem graphRows_contains_static_calls (fuel : Nat) (rules : List (Nat × Tree)
         remainingCheck, edgesEq⟩ := graphRows_cons_parts fuel rules index owner head tail edges checked
       have edgeInTail := ih remaining remainingCheck
       rw [← edgesEq]
-      exact mem_append_right _ _ edgeInTail
+      exact mem_append_right _ _
+        (mem_append_right _ _ edgeInTail)
+
+theorem graphRows_member_static_call_edge (fuel : Nat) (rules : List (Nat × Tree))
+    (owner : Nat) (rule : Tree) (holes : List String) (template : Tree)
+    (target : Nat) (edges : List Edge)
+    (member : (owner, rule) ∈ rules)
+    (parsed : parameters rule = some (holes, template))
+    (call : StaticCall rules holes template target)
+    (checked : graphRows fuel rules 0 rules = some edges) :
+    ∃ index, (target, index) ∈ edges ∧
+      ∃ pre suffix, rules = pre ++ (owner, rule) :: suffix ∧ index = pre.length := by
+  obtain ⟨pre, suffix, split⟩ := List.mem_decompose_append member
+  have checked' : graphRows fuel rules 0 (pre ++ (owner, rule) :: suffix) =
+      some edges := by simpa [split] using checked
+  have graphCall := GraphCall.of_split rules 0 owner rule pre suffix holes template target
+    parsed call
+  have edge := graphRows_contains_static_calls fuel rules 0
+    (pre ++ (owner, rule) :: suffix) edges checked' graphCall
+  refine ⟨pre.length, ?_, pre, suffix, split, rfl⟩
+  simpa using edge
 
 def graph (fuel : Nat) (rules : List (Nat × Tree)) : Option (List Edge) := graphRows fuel rules 0 rules
 
@@ -4133,6 +6136,30 @@ theorem template_static_call_rank_decreases (fuel : Nat) (rules : List (Nat × T
   checkRanks_decreases ranksAccepted
     (graphRows_static_call_edge fuel rules index owner rule tail holes template target edges
       parsed dependencyCheck staticCall graphAccepted)
+
+/-- Rank corollary for any call copied from a hole argument at any syntax
+    position in a template. The only structural premise is the exact source
+    hole subtree; the argument itself may contain arbitrary lists or special
+    forms. -/
+theorem hole_argument_template_call_rank_decreases (fuel : Nat)
+    (rules : List (Nat × Tree)) (index owner : Nat) (rule template argument : Tree)
+    (tail : List (Nat × Tree)) (holes : List String) (head : Atom) (target : Nat)
+    (edges : List Edge) (ranks dependencies : List Nat)
+    (parsed : parameters rule = some (holes, template))
+    (dependencyCheck : calls fuel rules holes template = some dependencies)
+    (graphAccepted : graphRows fuel rules index ((owner, rule) :: tail) = some edges)
+    (ranksAccepted : checkRanks edges ranks = true)
+    (holeKey : head.name ∈ holes)
+    (holeSite : TreeSubtree (.atom head) template)
+    (argumentCall : StaticCall rules [] argument target) :
+    (target, index) ∈ edges ∧ rank ranks target < rank ranks index := by
+  have templateCall := StaticCall.hole_argument_lifts_to_template
+    holeKey holeSite argumentCall
+  have rankDecrease := template_static_call_rank_decreases fuel rules index owner rule tail
+    holes template target edges ranks parsed dependencyCheck templateCall
+    graphAccepted ranksAccepted
+  exact ⟨graphRows_static_call_edge fuel rules index owner rule tail holes template target
+    edges parsed dependencyCheck templateCall graphAccepted, rankDecrease⟩
 
 /-- Add the accepted template graph rank to the certified local-copy result.
 The child certificate therefore determines a decreasing graph edge for this

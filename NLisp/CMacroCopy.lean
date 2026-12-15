@@ -287,6 +287,29 @@ theorem binder_success_counter (holes : Holes) (renames : Renames) (fresh : Nat)
         rcases accepted with ⟨rfl, _, rfl⟩
         exact ⟨_, rfl, rfl, rfl⟩
 
+/-- Record the exact reserved spelling emitted by a successful lexical
+    binder. This lets higher-level proofs track only values actually created
+    by the copier. -/
+theorem binder_success_generated_atom (holes : Holes) (renames : Renames)
+    (fresh : Nat) (source : Atom) (copied : Tree) (finalNames : Renames)
+    (final : Nat)
+    (accepted : binder holes renames fresh (.atom source) =
+      some (copied, finalNames, final)) :
+    ∃ generated, copied = .atom generated ∧
+      generated.name = "#%nlisp" ++ toString (fresh + 1) ∧
+      generated.token = 3 * (fresh + 1) + 2 ∧
+      finalNames = (source.name, generated) :: renames ∧ final = fresh + 1 := by
+  unfold binder at accepted
+  by_cases invalid : (!Lexical.identifier source.name ||
+      (lookup source.name holes).isSome)
+  · simp [invalid] at accepted
+  · simp only [invalid, ↓reduceIte, Option.some.injEq, Prod.mk.injEq] at accepted
+    rcases accepted with ⟨copyEq, namesEq, finalEq⟩
+    subst copied
+    subst finalNames
+    subst final
+    exact ⟨_, rfl, rfl, rfl, rfl, rfl⟩
+
 /-- A successful atom binder records its source spelling in the returned
 rename environment, pointing to exactly the generated atom it emitted. -/
 theorem binder_atom_success_records_lookup (holes : Holes) (renames : Renames)
@@ -524,6 +547,114 @@ def copyPatternWithMacros (macros : List String) (fuel : Nat) :=
   (operations macros fuel).copyPattern
 def copyCasesWithMacros (macros : List String) (fuel : Nat) :=
   (operations macros fuel).copyCases
+
+/-- Exact invariant for values emitted by lexical binders, retaining both the
+    generated spelling and its reserved token formula. -/
+def RenameValuesHaveBinderForm (renames : Renames) : Prop :=
+  ∀ key replacement, lookup key renames = some replacement →
+    ∃ counter, replacement.name = "#%nlisp" ++ toString counter ∧
+      replacement.token = 3 * counter + 2
+
+theorem binder_success_preserves_binderForm
+    (holes : Holes) (renames : Renames) (fresh : Nat) (source : Atom)
+    (copied : Tree) (finalRenames : Renames) (final : Nat)
+    (previous : RenameValuesHaveBinderForm renames)
+    (accepted : binder holes renames fresh (.atom source) =
+      some (copied, finalRenames, final)) :
+    RenameValuesHaveBinderForm finalRenames := by
+  obtain ⟨generated, copiedShape, nameShape, tokenShape, namesShape, _finalShape⟩ :=
+    binder_success_generated_atom holes renames fresh source copied finalRenames final accepted
+  rw [namesShape]
+  intro key replacement found
+  by_cases same : key = source.name
+  · subst key
+    have replacementEq : generated = replacement :=
+      (Option.some.inj (by simpa [lookup] using found.symm)).symm
+    subst replacement
+    exact ⟨fresh + 1, nameShape, tokenShape⟩
+  · simp only [lookup, if_neg same] at found
+    exact previous key replacement found
+
+theorem copyParametersWithMacros_success_preserves_binderForm
+    (macros : List String) (fuel : Nat) (holes : Holes)
+    (renames : Renames) (fresh : Nat) (parameters copied : List Tree)
+    (finalRenames : Renames) (final : Nat)
+    (previous : RenameValuesHaveBinderForm renames)
+    (accepted : (operations macros fuel).copyParameters holes renames fresh parameters =
+      some (copied, finalRenames, final)) :
+    RenameValuesHaveBinderForm finalRenames := by
+  induction fuel generalizing holes renames fresh parameters copied finalRenames final with
+  | zero => simp [operations] at accepted
+  | succ fuel ih =>
+      cases parameters with
+      | nil =>
+          simp only [operations] at accepted
+          have pairEq := Option.some.inj accepted
+          have namesEq : renames = finalRenames :=
+            congrArg (fun result : List Tree × Renames × Nat => result.2.1) pairEq
+          subst finalRenames
+          exact previous
+      | cons parameter tail =>
+          cases parameter with
+          | atom atom => simp [operations] at accepted
+          | list fields =>
+              cases fields with
+              | nil => simp [operations] at accepted
+              | cons name rest =>
+                  cases rest with
+                  | nil => simp [operations] at accepted
+                  | cons typ rest =>
+                      cases rest with
+                      | cons extra _ => simp [operations] at accepted
+                      | nil =>
+                          simp only [operations] at accepted
+                          generalize binderResult : binder holes renames fresh name = binderOption
+                            at accepted
+                          cases binderOption with
+                          | none => simp [binderResult] at accepted
+                          | some result =>
+                              rcases result with ⟨nameCopy, names, next⟩
+                              generalize tailResult : (operations macros fuel).copyParameters
+                                  holes names next tail = tailOption at accepted
+                              cases tailOption with
+                              | none => simp [binderResult, tailResult] at accepted
+                              | some tailCopy =>
+                                  rcases tailCopy with ⟨outputs, endNames, endCounter⟩
+                                  have outputNamesEq : endNames = finalRenames := by
+                                    have tupleEq : (.list [nameCopy, typ] :: outputs,
+                                        endNames, endCounter) =
+                                        (copied, finalRenames, final) := by
+                                      simpa [binderResult, tailResult] using accepted
+                                    exact congrArg
+                                      (fun result : List Tree × Renames × Nat => result.2.1)
+                                      tupleEq
+                                  simp [binderResult, tailResult] at accepted
+                                  subst finalRenames
+                                  have tailAccepted :
+                                      (operations macros fuel).copyParameters holes names next tail =
+                                        some (outputs, endNames, endCounter) := tailResult
+                                  cases name with
+                                  | atom source =>
+                                      have binderAccepted : binder holes renames fresh
+                                          (.atom source) = some (nameCopy, names, next) := by
+                                        simpa [binderResult]
+                                      have binderInvariant := binder_success_preserves_binderForm
+                                        holes renames fresh source nameCopy names next previous
+                                        binderAccepted
+                                      exact ih holes names next tail outputs endNames endCounter
+                                        binderInvariant tailAccepted
+                                  | list items => simp [binder] at binderResult
+
+theorem copyParameters_success_preserves_binderForm (fuel : Nat) (holes : Holes)
+    (renames : Renames) (fresh : Nat) (parameters copied : List Tree)
+    (finalRenames : Renames) (final : Nat)
+    (previous : RenameValuesHaveBinderForm renames)
+    (accepted : copyParameters fuel holes renames fresh parameters =
+      some (copied, finalRenames, final)) :
+    RenameValuesHaveBinderForm finalRenames := by
+  exact copyParametersWithMacros_success_preserves_binderForm [] fuel holes renames fresh
+    parameters copied finalRenames final previous
+    (by simpa [copyParameters, operations] using accepted)
 
 /- Partial cost model for parameter-binder copying. Each parameter-list node
 costs one unit for the structural scan, and binder lookup charges the number
@@ -4313,6 +4444,91 @@ theorem copyManyWithMacros_extract_element (macros : List String)
         itemCopy, suffixCopy, ?_⟩
       rw [outputEq, restShape]
       simp [List.append_assoc]
+
+theorem copyManyWithMacros_extract_element_prefix_length (macros : List String)
+    (childFuel origin fresh : Nat) (holes : Holes) (renames : Renames)
+    (beforeItems : List Tree) (item : Tree) (suffix copied : List Tree) (final : Nat)
+    (accepted : copyManyWithMacros macros (childFuel + beforeItems.length + 1) origin
+      holes renames fresh (beforeItems ++ item :: suffix) = some (copied, final)) :
+    ∃ copiedPrefix copiedItem copiedSuffix before middle,
+      (operations macros childFuel).copy origin holes renames before item =
+        some (copiedItem, middle) ∧
+      copyManyWithMacros macros childFuel origin holes renames middle suffix =
+        some (copiedSuffix, final) ∧
+      copied = copiedPrefix ++ copiedItem :: copiedSuffix ∧
+      copiedPrefix.length = beforeItems.length := by
+  obtain ⟨copiedPrefix, copiedItem, copiedSuffix, before, middle,
+      itemCopy, suffixCopy, outputShape⟩ :=
+    copyManyWithMacros_extract_element macros childFuel origin fresh holes renames
+      beforeItems item suffix copied final accepted
+  have allLength := copyManyWithMacros_preserves_length macros
+    (childFuel + beforeItems.length + 1) origin holes renames fresh
+    (beforeItems ++ item :: suffix) copied final accepted
+  have suffixLength := copyManyWithMacros_preserves_length macros childFuel origin holes
+    renames middle suffix copiedSuffix final suffixCopy
+  have sourceLength : (beforeItems ++ item :: suffix).length =
+      beforeItems.length + (suffix.length + 1) := by simp
+  have copiedLength : copied.length =
+      copiedPrefix.length + (copiedSuffix.length + 1) := by
+    rw [outputShape]
+    simp
+  have prefixEq : copiedPrefix.length + (copiedSuffix.length + 1) =
+      beforeItems.length + (suffix.length + 1) := by
+    calc
+      _ = copied.length := copiedLength.symm
+      _ = (beforeItems ++ item :: suffix).length := allLength
+      _ = _ := sourceLength
+  rw [suffixLength] at prefixEq
+  exact ⟨copiedPrefix, copiedItem, copiedSuffix, before, middle, itemCopy, suffixCopy,
+    outputShape, Nat.add_right_cancel prefixEq⟩
+
+/-- Extract an element copy from any successful `copyMany` run without
+    requiring the caller to guess how much fuel remains at its list index.
+    The result records the exact residual fuel and output position. -/
+theorem copyManyWithMacros_extract_element_any_fuel (macros : List String)
+    (origin fresh : Nat) (holes : Holes) (renames : Renames)
+    (beforeItems : List Tree) (item : Tree) (suffix copied : List Tree) (final : Nat) :
+    ∀ fuel,
+      copyManyWithMacros macros fuel origin holes renames fresh
+        (beforeItems ++ item :: suffix) = some (copied, final) →
+      ∃ childFuel copiedPrefix copiedItem copiedSuffix before middle,
+        fuel = childFuel + beforeItems.length + 1 ∧
+        (operations macros childFuel).copy origin holes renames before item =
+          some (copiedItem, middle) ∧
+        copyManyWithMacros macros childFuel origin holes renames middle suffix =
+          some (copiedSuffix, final) ∧
+        copied = copiedPrefix ++ copiedItem :: copiedSuffix ∧
+        copiedPrefix.length = beforeItems.length := by
+  induction beforeItems generalizing fresh copied final with
+  | nil =>
+      intro fuel accepted
+      cases fuel with
+      | zero => simp [copyManyWithMacros, operations] at accepted
+      | succ fuel =>
+          obtain ⟨copiedItem, copiedSuffix, middle, itemCopy, suffixCopy, outputShape⟩ :=
+            copyManyWithMacros_cons_parts_succ macros fuel origin holes renames fresh
+              item suffix copied final accepted
+          exact ⟨fuel, [], copiedItem, copiedSuffix, fresh, middle, by simp,
+            itemCopy, suffixCopy, by simpa using outputShape, by simp⟩
+  | cons head beforeItems ih =>
+      intro fuel accepted
+      cases fuel with
+      | zero => simp [copyManyWithMacros, operations] at accepted
+      | succ fuel =>
+          obtain ⟨copiedHead, copiedRest, afterHead, headCopy, restCopy, outputEq⟩ :=
+            copyManyWithMacros_cons_parts_succ macros fuel origin holes renames fresh head
+              (beforeItems ++ item :: suffix) copied final accepted
+          obtain ⟨childFuel, copiedPrefix, copiedItem, copiedSuffix, before, middle,
+              fuelEq, itemCopy, suffixCopy, restShape, prefixLength⟩ :=
+            ih afterHead copiedRest final fuel restCopy
+          have totalFuel : fuel + 1 = childFuel + (head :: beforeItems).length + 1 := by
+            simp only [List.length_cons]
+            omega
+          refine ⟨childFuel, copiedHead :: copiedPrefix, copiedItem, copiedSuffix,
+            before, middle, totalFuel, itemCopy, suffixCopy, ?_, ?_⟩
+          · rw [outputEq, restShape]
+            simp [List.cons_append]
+          · simp [prefixLength]
 
 theorem copyWithMacros_preserves_root_macro_call (macros : List String)
     (fuel origin : Nat) (holes : Holes) (renames : Renames) (fresh final : Nat)
