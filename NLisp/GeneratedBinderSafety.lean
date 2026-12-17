@@ -229,6 +229,29 @@ def CopyRankRelevantAtAllFuels (macros : List String) (copyOrigin : Nat)
         ∃ sourceHead, tree = .atom sourceHead) ∧
       ListSubbag (callsFrontier rules copied) (callsFrontier rules tree)
 
+/-- The same invariant specialized to one checked rule table. This form is
+    compositional for syntax-directed recursive proofs whose dispatch facts
+    depend on the actual macro names and signatures. -/
+def CopyRankRelevantForRules (macros : List String) (copyOrigin : Nat)
+    (holes : Holes) (rules : List (Nat × Tree)) (tree : Tree) : Prop :=
+  ∀ (generatedAvoid : GeneratedBinderNamesAvoidRules rules)
+    fuel (renames : Renames) (fresh : Nat) (copied : Tree) (final : Nat),
+      RenameValuesHaveBinderForm renames →
+      NoHoleOccurrence (holes.map Prod.fst) tree →
+      copyWithMacros macros fuel copyOrigin holes renames fresh tree =
+        some (copied, final) →
+      (∀ outputHead, copied = .atom outputHead →
+        ∃ sourceHead, tree = .atom sourceHead) ∧
+      ListSubbag (callsFrontier rules copied) (callsFrontier rules tree)
+
+theorem copyRankRelevantForRules_of_atAllFuels
+    {macros : List String} {copyOrigin : Nat} {holes : Holes}
+    {rules : List (Nat × Tree)} {tree : Tree}
+    (safe : CopyRankRelevantAtAllFuels macros copyOrigin holes tree) :
+    CopyRankRelevantForRules macros copyOrigin holes rules tree := by
+  intro generatedAvoid fuel renames fresh copied final binderForm noHoles accepted
+  exact safe generatedAvoid fuel renames fresh copied final binderForm noHoles accepted
+
 theorem binder_success_preserves_binderForm
     (holes : Holes) (renames : Renames) (fresh : Nat) (source : Atom)
     (copied : Tree) (finalRenames : Renames) (final : Nat)
@@ -973,6 +996,599 @@ theorem copyManyWithMacros_rankRelevant_of_pointwise
           rw [copiedEq]
           simpa [callsFrontierMany] using ListSubbag.append headFacts.2 tailFacts
 
+/-- Rank-relevant child copies lift through `copyMany` for one checked rule
+    table. Unlike the generic variant above, this keeps lambda certificates
+    specialized to the actual signatures that govern dispatch. -/
+def CopyRankRelevantManyForRules (macros : List String) (copyOrigin : Nat)
+    (holes : Holes) (rules : List (Nat × Tree)) (trees : List Tree) : Prop :=
+  ∀ (generatedAvoid : GeneratedBinderNamesAvoidRules rules)
+    fuel (renames : Renames) (fresh : Nat) (copied : List Tree) (final : Nat),
+      RenameValuesHaveBinderForm renames →
+      NoHoleOccurrence (holes.map Prod.fst) (.list trees) →
+      copyManyWithMacros macros fuel copyOrigin holes renames fresh trees =
+        some (copied, final) →
+      ListSubbag (callsFrontierMany rules copied) (callsFrontierMany rules trees)
+
+theorem copyManyWithMacros_rankRelevantForRules_of_pointwise
+    (macros : List String) (copyOrigin : Nat) (holes : Holes)
+    (rules : List (Nat × Tree)) (trees : List Tree)
+    (each : ∀ tree, tree ∈ trees →
+      CopyRankRelevantForRules macros copyOrigin holes rules tree) :
+    CopyRankRelevantManyForRules macros copyOrigin holes rules trees := by
+  intro generatedAvoid fuel renames fresh copied final binderForm noHoles accepted
+  induction fuel generalizing trees renames fresh copied final with
+  | zero => simp [copyManyWithMacros, operations] at accepted
+  | succ fuel ih =>
+      cases trees with
+      | nil =>
+          have pairEq : ([], fresh) = (copied, final) := by
+            apply Option.some.inj
+            simpa [copyManyWithMacros, operations] using accepted
+          have copiedEq : copied = [] := (congrArg Prod.fst pairEq).symm
+          subst copied
+          exact .nil _
+      | cons head tail =>
+          obtain ⟨copiedHead, copiedTail, middle, headAccepted, tailAccepted,
+              copiedEq⟩ := copyManyWithMacros_cons_parts_succ macros fuel copyOrigin
+                holes renames fresh head tail copied final accepted
+          have headNoHoles : NoHoleOccurrence (holes.map Prod.fst) head := by
+            intro atom occurs holeMember
+            exact noHoles atom (.inList (by simp) occurs) holeMember
+          have tailNoHoles : NoHoleOccurrence (holes.map Prod.fst) (.list tail) := by
+            intro atom occurs holeMember
+            cases occurs with
+            | inList member nested =>
+                exact noHoles atom (.inList (List.mem_cons_of_mem _ member) nested)
+                  holeMember
+          have headFacts := each head (by simp) generatedAvoid fuel renames fresh
+            copiedHead middle binderForm headNoHoles headAccepted
+          have tailFacts := ih (each := fun tree member =>
+              each tree (List.mem_cons_of_mem head member))
+            renames middle copiedTail final binderForm tailNoHoles tailAccepted
+          rw [copiedEq]
+          simpa [callsFrontierMany] using ListSubbag.append headFacts.2 tailFacts
+
+theorem name_mem_macroNames_of_signature
+    (owner : Nat) (rule : Tree) (name : String) (arity : Nat)
+    (sigEq : signature rule = some (name, arity)) :
+    name ∈ macroNames [(owner, rule)] := by
+  unfold signature at sigEq
+  split at sigEq
+  · rcases sigEq with ⟨nameEq, arityEq⟩
+    simp [macroNames, List.filterMap]
+  · simp at sigEq
+
+theorem macroNames_cons_eq_append (owner : Nat) (rule : Tree)
+    (tail : List (Nat × Tree)) :
+    macroNames ((owner, rule) :: tail) =
+      macroNames [(owner, rule)] ++ macroNames tail := by
+  unfold macroNames
+  simp only [List.filterMap]
+  split <;> rfl
+
+theorem targetsOfSignature_eq_nil_of_not_mem_macroNames
+    (rules : List (Nat × Tree)) (name : String) (arity start : Nat)
+    (notMacro : name ∉ macroNames rules) :
+    targetsOfSignature name arity start rules = [] := by
+  induction rules generalizing start with
+  | nil => simp [targetsOfSignature]
+  | cons entry tail ih =>
+      rcases entry with ⟨owner, rule⟩
+      by_cases sigEq : signature rule = some (name, arity)
+      · have headMember := name_mem_macroNames_of_signature owner rule name arity sigEq
+        have member : name ∈ macroNames ((owner, rule) :: tail) := by
+          rw [macroNames_cons_eq_append]
+          exact List.mem_append_of_mem_left _ headMember
+        exact False.elim (notMacro member)
+      · have tailNotMacro : name ∉ macroNames tail := by
+          intro member
+          apply notMacro
+          rw [macroNames_cons_eq_append]
+          exact List.mem_append_of_mem_right _ member
+        simp [targetsOfSignature, sigEq, ih (start := start + 1) tailNotMacro]
+
+private theorem contains_eq_false_iff_not_mem (name : String) (names : List String) :
+    names.contains name = false ↔ name ∉ names := by
+  induction names with
+  | nil => simp
+  | cons head tail ih =>
+      by_cases equal : name == head
+      · have same : name = head := (beq_iff_eq name head).mp (by simpa using equal)
+        subst head
+        simp [List.contains, List.elem, equal]
+      · have different : name ≠ head := by
+          intro same
+          subst head
+          simp at equal
+        simp [List.contains, List.elem, equal, different, ih]
+
+/-- The root-call part of a recursively copied list can be stated separately
+    from the calls in its children. This is the explicit operator-position
+    safety premise needed when rank-relevant children may change shape. -/
+def CopyRootCandidatesSubbagForRules (macros : List String) (copyOrigin : Nat)
+    (holes : Holes) (rules : List (Nat × Tree)) (items : List Tree) : Prop :=
+  ∀ (generatedAvoid : GeneratedBinderNamesAvoidRules rules)
+    fuel (renames : Renames) (fresh : Nat) (copied : List Tree) (final : Nat),
+      RenameValuesHaveBinderForm renames →
+      NoHoleOccurrence (holes.map Prod.fst) (.list items) →
+      copyWithMacros macros fuel copyOrigin holes renames fresh (.list items) =
+        some (.list copied, final) →
+      ListSubbag (callsRootCandidates rules [] copied)
+        (callsRootCandidates rules [] items)
+
+/-- Explicit dispatch evidence for a list shape that falls through the
+    copier's special-form and literal-macro checks to `copyMany`. -/
+def CopyListUsesCopyMany (macros : List String) (holes : Holes)
+    (items : List Tree) : Prop :=
+  ∀ (fuel origin fresh : Nat) (renames : Renames),
+    (operations macros (fuel + 1)).copy origin holes renames fresh (.list items) = do
+      let (copies, final) ←
+        (operations macros fuel).copyMany origin holes renames fresh items
+      pure (.list copies, final)
+
+/-- The literal macro-call dispatch does not take priority for this list. -/
+def CopyRootMacroDispatchFalse (macros : List String) (holes : Holes)
+    (items : List Tree) : Prop :=
+  match items with
+  | .atom head :: _ =>
+      (macros.contains head.name && (lookup head.name holes).isNone) = false
+  | _ => True
+
+/-- Boolean dispatch condition for any list shape that reaches `copyMany`.
+    It follows the same outer macro precedence and list-shape cases as
+    `operations`. -/
+def CopyManyFallbackConditions (macros : List String) (holes : Holes)
+    (items : List Tree) : Prop :=
+  (match items with
+   | .atom head :: _ =>
+      (macros.contains head.name && (lookup head.name holes).isNone) = false
+   | _ => True) ∧
+  (match items with
+   | [head, .list _, _, _] => named head "lambda" = false ∧ named head "match" = false
+   | [head, .list _, _] => named head "let" = false ∧ named head "match" = false
+   | head :: _ :: _ :: _ => named head "match" = false
+   | _ => True)
+
+theorem CopyManyFallbackConditions.match_false_of_three_or_more
+    (macros : List String) (holes : Holes) (head second third : Tree)
+    (tail : List Tree)
+    (conditions : CopyManyFallbackConditions macros holes
+      (head :: second :: third :: tail)) :
+    named head "match" = false := by
+  cases second <;> cases tail with
+  | nil => simp_all [CopyManyFallbackConditions]
+  | cons fourth rest =>
+      cases rest <;> simp_all [CopyManyFallbackConditions]
+
+/-- Exhaustive top-level classification of the list branches in `operations`.
+    The proof includes the literal macro-call priority before the ordinary
+    lambda, let, and match forms; every remaining shape is a `copyMany`
+    fallback. -/
+inductive CopyListDispatchCase (macros : List String) (holes : Holes) :
+    List Tree → Prop where
+  | macroCall (head : Atom) (arguments : List Tree)
+      (macroGate :
+        (macros.contains head.name && (lookup head.name holes).isNone) = true) :
+      CopyListDispatchCase macros holes (.atom head :: arguments)
+  | lambdaForm (head : Atom) (parameters : List Tree) (result body : Tree)
+      (macroGateFalse :
+        (macros.contains head.name && (lookup head.name holes).isNone) = false)
+      (namedLambda : named (.atom head) "lambda" = true) :
+      CopyListDispatchCase macros holes
+        [.atom head, .list parameters, result, body]
+  | letForm (head : Atom) (bindings : List Tree) (body : Tree)
+      (macroGateFalse :
+        (macros.contains head.name && (lookup head.name holes).isNone) = false)
+      (namedLet : named (.atom head) "let" = true) :
+      CopyListDispatchCase macros holes [.atom head, .list bindings, body]
+  | matchRoot (head : Atom) (scrutinee firstCase : Tree) (tail : List Tree)
+      (macroGateFalse :
+        (macros.contains head.name && (lookup head.name holes).isNone) = false)
+      (namedMatch : named (.atom head) "match" = true) :
+      CopyListDispatchCase macros holes
+        (.atom head :: scrutinee :: firstCase :: tail)
+  | fallback (items : List Tree)
+      (conditions : CopyManyFallbackConditions macros holes items) :
+      CopyListDispatchCase macros holes items
+
+private theorem bool_eq_false_of_ne_true {value : Bool}
+    (notTrue : value ≠ true) : value = false := by
+  cases value <;> simp_all
+
+/-- Every list has a classification that respects the dispatch priority. -/
+theorem copyListDispatchCase_total (macros : List String) (holes : Holes)
+    (items : List Tree) : CopyListDispatchCase macros holes items := by
+  cases items with
+  | nil => exact .fallback [] (by simp [CopyManyFallbackConditions])
+  | cons first rest =>
+      cases first with
+      | list nested =>
+          cases rest with
+          | nil => exact .fallback _ (by simp [CopyManyFallbackConditions])
+          | cons second rest' =>
+              cases rest' with
+              | nil => exact .fallback _ (by
+                  cases second <;> simp [CopyManyFallbackConditions, named])
+              | cons third rest'' =>
+                  cases rest'' with
+                  | nil => exact .fallback _ (by
+                      cases second <;> simp [CopyManyFallbackConditions, named])
+                  | cons fourth rest''' =>
+                      cases rest''' with
+                      | nil => exact .fallback _ (by
+                          cases second <;> simp [CopyManyFallbackConditions, named])
+                      | cons fifth tail =>
+                          exact .fallback _ (by
+                            simp [CopyManyFallbackConditions, named])
+      | atom head =>
+          let gate := (macros.contains head.name && (lookup head.name holes).isNone)
+          by_cases macroGate : gate = true
+          · exact .macroCall head rest (by simpa [gate] using macroGate)
+          · have macroGateFalse : gate = false := bool_eq_false_of_ne_true macroGate
+            have macroGateFalse' :
+                (macros.contains head.name && (lookup head.name holes).isNone) = false := by
+              simpa [gate] using macroGateFalse
+            cases rest with
+            | nil => exact .fallback _ (by
+                simp [CopyManyFallbackConditions, macroGateFalse'])
+            | cons second rest' =>
+                cases rest' with
+                | nil => exact .fallback _ (by
+                    simp [CopyManyFallbackConditions, macroGateFalse'])
+                | cons third rest'' =>
+                    cases rest'' with
+                    | nil =>
+                        cases second with
+                        | atom secondAtom =>
+                            by_cases matchBranch : named (.atom head) "match" = true
+                            · exact .matchRoot head (.atom secondAtom) third []
+                                macroGateFalse' matchBranch
+                            · exact .fallback _ (by
+                                simp [CopyManyFallbackConditions, macroGateFalse',
+                                  matchBranch])
+                        | list bindings =>
+                            by_cases letBranch : named (.atom head) "let" = true
+                            · exact .letForm head bindings third macroGateFalse' letBranch
+                            · by_cases matchBranch : named (.atom head) "match" = true
+                              · exact .matchRoot head (.list bindings) third []
+                                  macroGateFalse' matchBranch
+                              · have letFalse : named (.atom head) "let" = false :=
+                                  bool_eq_false_of_ne_true letBranch
+                                have matchFalse : named (.atom head) "match" = false :=
+                                  bool_eq_false_of_ne_true matchBranch
+                                exact .fallback _ (by
+                                  simp [CopyManyFallbackConditions, macroGateFalse',
+                                    letFalse, matchFalse])
+                    | cons fourth rest''' =>
+                        cases rest''' with
+                        | nil =>
+                            cases second with
+                            | atom secondAtom =>
+                                by_cases matchBranch :
+                                    named (.atom head) "match" = true
+                                · exact .matchRoot head (.atom secondAtom) third
+                                    [fourth] macroGateFalse' matchBranch
+                                · have matchFalse :
+                                      named (.atom head) "match" = false :=
+                                    bool_eq_false_of_ne_true matchBranch
+                                  exact .fallback _ (by
+                                    simp [CopyManyFallbackConditions, macroGateFalse',
+                                      matchFalse])
+                            | list parameters =>
+                                by_cases lambdaBranch :
+                                    named (.atom head) "lambda" = true
+                                · exact .lambdaForm head parameters third fourth
+                                    macroGateFalse' lambdaBranch
+                                · have lambdaFalse :
+                                      named (.atom head) "lambda" = false :=
+                                    bool_eq_false_of_ne_true lambdaBranch
+                                  by_cases matchBranch :
+                                      named (.atom head) "match" = true
+                                  · exact .matchRoot head (.list parameters) third
+                                      [fourth] macroGateFalse' matchBranch
+                                  · have matchFalse :
+                                        named (.atom head) "match" = false :=
+                                      bool_eq_false_of_ne_true matchBranch
+                                    exact .fallback _ (by
+                                      simp [CopyManyFallbackConditions, macroGateFalse',
+                                        lambdaFalse, matchFalse])
+                        | cons fifth tail =>
+                            by_cases matchBranch :
+                                named (.atom head) "match" = true
+                            · exact .matchRoot head second third (fourth :: fifth :: tail)
+                                macroGateFalse' matchBranch
+                            · have matchFalse :
+                                  named (.atom head) "match" = false :=
+                                bool_eq_false_of_ne_true matchBranch
+                              exact .fallback _ (by
+                                simp [CopyManyFallbackConditions, macroGateFalse', matchFalse])
+
+theorem copyListUsesCopyMany_of_dispatchSafe
+    (macros : List String) (holes : Holes) (items : List Tree)
+    (dispatchSafe : CopyManyFallbackConditions macros holes items) :
+    CopyListUsesCopyMany macros holes items := by
+  intro fuel origin fresh renames
+  cases items with
+  | nil => simp [CopyListUsesCopyMany, operations]
+  | cons first tail =>
+      cases first with
+      | list nested =>
+          cases tail with
+          | nil => simp only [operations] at *
+          | cons second tail =>
+              cases tail with
+              | nil => simp only [operations] at *
+              | cons third tail =>
+                  cases tail with
+                  | nil =>
+                      simp only [operations] at *
+                      cases second <;> simp_all [CopyManyFallbackConditions, named]
+                  | cons fourth tail =>
+                      cases tail with
+                      | nil =>
+                          simp only [operations] at *
+                          cases second <;> simp_all [CopyManyFallbackConditions, named]
+                      | cons fifth tail => simp only [operations] at *; simp_all [CopyManyFallbackConditions, named]
+      | atom head =>
+          cases tail with
+          | nil => simp only [operations] at *; simp_all [CopyManyFallbackConditions, named]
+          | cons second tail =>
+              cases tail with
+              | nil => simp only [operations] at *; simp_all [CopyManyFallbackConditions, named]
+              | cons third tail =>
+                  cases tail with
+                  | nil =>
+                      simp only [operations] at *
+                      cases second <;> simp_all [CopyManyFallbackConditions, named]
+                  | cons fourth tail =>
+                      cases tail with
+                      | nil =>
+                          simp only [operations] at *
+                          cases second <;> simp_all [CopyManyFallbackConditions, named]
+                      | cons fifth tail =>
+                          simp only [operations] at *
+                          simp_all [CopyManyFallbackConditions, named]
+
+/-- Lists with fewer than three elements always use the ordinary recursive
+    list copier, provided the outer literal-macro dispatch is inactive. -/
+theorem copyListUsesCopyMany_of_shortList
+    (macros : List String) (holes : Holes) (items : List Tree)
+    (short : items.length ≤ 2)
+    (macroDispatchFalse : CopyRootMacroDispatchFalse macros holes items) :
+    CopyListUsesCopyMany macros holes items := by
+  intro fuel origin fresh renames
+  cases items with
+  | nil => simp [CopyListUsesCopyMany, operations]
+  | cons first rest =>
+      cases rest with
+      | nil =>
+          cases first with
+          | atom head =>
+              have gateFalse := macroDispatchFalse
+              simp [CopyRootMacroDispatchFalse] at gateFalse
+              have gateFalseBool :
+                  (macros.contains head.name && (lookup head.name holes).isNone) = false := by
+                by_cases macroName : macros.contains head.name = true
+                · have holeIsNoneFalse := gateFalse macroName
+                  simp [macroName, holeIsNoneFalse]
+                · simp [macroName]
+              change (operations macros (fuel + 1)).copy origin holes renames fresh
+                (.list [.atom head]) = _
+              simp only [operations]
+              rw [gateFalseBool]
+              rfl
+          | list nested =>
+              change (operations macros (fuel + 1)).copy origin holes renames fresh
+                (.list [.list nested]) = _
+              simp only [operations]
+      | cons second rest' =>
+          have restNil : rest' = [] := by
+            have restLength : rest'.length = 0 := by
+              simp at short
+              omega
+            exact List.length_eq_zero.mp restLength
+          subst rest'
+          cases first with
+          | atom head =>
+              have gateFalse := macroDispatchFalse
+              simp [CopyRootMacroDispatchFalse] at gateFalse
+              have gateFalseBool :
+                  (macros.contains head.name && (lookup head.name holes).isNone) = false := by
+                by_cases macroName : macros.contains head.name = true
+                · have holeIsNoneFalse := gateFalse macroName
+                  simp [macroName, holeIsNoneFalse]
+                · simp [macroName]
+              change (operations macros (fuel + 1)).copy origin holes renames fresh
+                (.list [.atom head, second]) = _
+              simp only [operations]
+              rw [gateFalseBool]
+              rfl
+          | list nested =>
+              change (operations macros (fuel + 1)).copy origin holes renames fresh
+                (.list [.list nested, second]) = _
+              simp only [operations]
+
+theorem copyListUsesCopyMany_of_counterNeutral
+    (macros : List String) (holes : Holes) (items : List Tree)
+    (headSafe : counterNeutralListHead macros items = true) :
+    CopyListUsesCopyMany macros holes items := by
+  intro fuel origin fresh renames
+  exact copyNeutralList_uses_copyMany macros fuel origin holes renames fresh items headSafe
+
+theorem contains_true_of_mem (values : List String) (name : String)
+    (member : name ∈ values) : values.contains name = true := by
+  induction values with
+  | nil => simp at member
+  | cons head tail ih =>
+      rcases List.mem_cons.mp member with same | rest
+      · subst head
+        simp [List.contains, List.elem]
+      · have tailContains := ih rest
+        cases compare : name == head <;> simp [List.contains, List.elem, compare, tailContains]
+
+/-- A checked macro name cannot appear as the root of an ordinary list after
+    copying: list-valued heads stay lists by rank relevance, while atom-valued
+    heads either keep their ordinary name or become generated binder names. -/
+theorem rootCandidates_subbag_of_copyManyChildren
+    (macros : List String) (copyOrigin : Nat) (holes : Holes)
+    (rules : List (Nat × Tree)) (items : List Tree)
+    (usesCopyMany : CopyListUsesCopyMany macros holes items)
+    (macroDispatchFalse : CopyRootMacroDispatchFalse macros holes items)
+    (childrenRank : ∀ child, child ∈ items →
+      CopyRankRelevantForRules macros copyOrigin holes rules child)
+    (ordinaryNamesNoTargets : ∀ name, name ∉ macros → ∀ arity,
+      targetsOfSignature name arity 0 rules = []) :
+    CopyRootCandidatesSubbagForRules macros copyOrigin holes rules items := by
+  intro generatedAvoid fuel renames fresh copiedItems final binderForm noHoles accepted
+  cases items with
+  | nil =>
+      cases fuel with
+      | zero => simp [copyWithMacros, operations] at accepted
+      | succ fuel =>
+          have listAccepted : (operations macros (fuel + 1)).copy copyOrigin holes
+              renames fresh (.list []) = some (.list copiedItems, final) := by
+            simpa [copyWithMacros] using accepted
+          rw [usesCopyMany fuel copyOrigin fresh renames]
+            at listAccepted
+          cases manyResult : (operations macros fuel).copyMany copyOrigin holes renames fresh [] with
+          | none => simp [manyResult] at listAccepted
+          | some result =>
+              rcases result with ⟨copies, finalFresh⟩
+              rcases (by simpa [manyResult] using listAccepted) with ⟨listEq, _finalEq⟩
+              subst copiedItems
+              have manyAccepted : copyManyWithMacros macros fuel copyOrigin holes renames
+                  fresh [] = some (copies, finalFresh) := by
+                simpa [copyManyWithMacros] using manyResult
+              have copiedLength := copyManyWithMacros_preserves_length macros fuel copyOrigin
+                holes renames fresh [] copies finalFresh manyAccepted
+              have copiesEq : copies = [] := List.length_eq_zero.mp copiedLength
+              subst copies
+              exact .nil _
+  | cons head tail =>
+      cases fuel with
+      | zero => simp [copyWithMacros, operations] at accepted
+      | succ fuel =>
+          have accepted' : (operations macros (fuel + 1)).copy copyOrigin holes renames fresh
+              (.list (head :: tail)) = some (.list copiedItems, final) := by
+            simpa [copyWithMacros] using accepted
+          rw [usesCopyMany fuel copyOrigin fresh renames] at accepted'
+          cases manyResult : (operations macros fuel).copyMany copyOrigin holes
+              renames fresh (head :: tail) with
+          | none => simp [manyResult] at accepted'
+          | some result =>
+              rcases result with ⟨copies, finalFresh⟩
+              rcases (by simpa [manyResult] using accepted') with ⟨listEq, finalEq⟩
+              subst copiedItems
+              subst finalFresh
+              cases fuel with
+              | zero => simp [copyManyWithMacros, operations] at manyResult
+              | succ childFuel =>
+                  have manyAccepted : copyManyWithMacros macros (childFuel + 1)
+                      copyOrigin holes renames fresh (head :: tail) =
+                        some (copies, final) := by
+                    simpa [copyManyWithMacros] using manyResult
+                  obtain ⟨copiedHead, copiedTail, middle, headAccepted, tailAccepted,
+                      listEq⟩ := copyManyWithMacros_cons_parts_succ macros childFuel
+                    copyOrigin holes renames fresh head tail copies final manyAccepted
+                  subst copies
+                  have headNoHoles : NoHoleOccurrence (holes.map Prod.fst) head := by
+                    intro atom occurs
+                    exact noHoles atom (.inList (by simp) occurs)
+                  have headFacts := childrenRank head (by simp) generatedAvoid childFuel
+                    renames fresh copiedHead middle binderForm headNoHoles headAccepted
+                  cases head with
+                  | list nested =>
+                      have copiedNotAtom : ∀ out, copiedHead ≠ .atom out := by
+                        intro out equal
+                        obtain ⟨source, sourceEq⟩ := headFacts.1 out equal
+                        cases sourceEq
+                      cases copiedHead with
+                      | list copiedNested => exact .nil []
+                      | atom out => exact False.elim (copiedNotAtom out rfl)
+                  | atom source =>
+                      have gateFalse := macroDispatchFalse
+                      simp [CopyRootMacroDispatchFalse] at gateFalse
+                      have sourceNoHole : lookup source.name holes = none := by
+                        have sourceNotHole : source.name ∉ holes.map Prod.fst :=
+                          headNoHoles source (AtomOccurs.here source)
+                        cases lookupResult : lookup source.name holes with
+                        | none => rfl
+                        | some value =>
+                            have member := lookup_some_implies_mem_keys source.name holes value
+                              lookupResult
+                            exact False.elim (sourceNotHole member)
+                      have notMacroBool : macros.contains source.name = false := by
+                        by_cases macroMember : macros.contains source.name = true
+                        · rw [sourceNoHole] at gateFalse
+                          simp [macroMember] at gateFalse
+                        · cases macroValue : macros.contains source.name <;> simp_all [macroValue]
+                      have notMacro : source.name ∉ macros := by
+                        intro member
+                        have containsTrue := contains_true_of_mem macros source.name member
+                        rw [notMacroBool] at containsTrue
+                        contradiction
+                      cases childFuel with
+                      | zero => simp [copyWithMacros, operations] at headAccepted
+                      | succ atomFuel =>
+                        have provenance := copyWithMacros_atom_has_provenance macros atomFuel
+                          copyOrigin fresh holes renames source copiedHead middle
+                          (by simpa [copyWithMacros] using headAccepted)
+                        cases provenance with
+                        | renamed replacement found =>
+                            have noTargets := binderForm.noMacroCandidates generatedAvoid source
+                              replacement found copiedTail.length
+                            have sourceTargets := ordinaryNamesNoTargets source.name notMacro tail.length
+                            have tailLength := copyManyWithMacros_preserves_length macros (atomFuel + 1)
+                              copyOrigin holes renames middle tail copiedTail final tailAccepted
+                            have noTargets' : targetsOfSignature replacement.name tail.length 0 rules = [] := by
+                              rw [← tailLength]
+                              exact noTargets
+                            change ListSubbag (targetsOfSignature replacement.name copiedTail.length 0 rules)
+                              (targetsOfSignature source.name tail.length 0 rules)
+                            simp [tailLength, noTargets', sourceTargets]
+                            exact .nil _
+                        | inherited argument renameMiss holeHit =>
+                            simp [sourceNoHole] at holeHit
+                        | templateAtom renameMiss holeMiss =>
+                            have noTargets := ordinaryNamesNoTargets source.name notMacro copiedTail.length
+                            have sourceTargets := ordinaryNamesNoTargets source.name notMacro tail.length
+                            have tailLength := copyManyWithMacros_preserves_length macros (atomFuel + 1)
+                              copyOrigin holes renames middle tail copiedTail final tailAccepted
+                            have noTargets' : targetsOfSignature source.name tail.length 0 rules = [] := by
+                              rw [← tailLength]
+                              exact noTargets
+                            change ListSubbag (targetsOfSignature source.name copiedTail.length 0 rules)
+                              (targetsOfSignature source.name tail.length 0 rules)
+                            simp [tailLength, noTargets', sourceTargets]
+                            exact .nil _
+
+theorem rootCandidates_subbag_of_rankSafeChildren
+    (macros : List String) (copyOrigin : Nat) (holes : Holes)
+    (rules : List (Nat × Tree)) (items : List Tree)
+    (headSafe : counterNeutralListHead macros items = true)
+    (childrenRank : ∀ child, child ∈ items →
+      CopyRankRelevantForRules macros copyOrigin holes rules child)
+    (ordinaryNamesNoTargets : ∀ name, name ∉ macros → ∀ arity,
+      targetsOfSignature name arity 0 rules = []) :
+    CopyRootCandidatesSubbagForRules macros copyOrigin holes rules items := by
+  have usesCopyMany := copyListUsesCopyMany_of_counterNeutral macros holes items headSafe
+  have macroDispatchFalse : CopyRootMacroDispatchFalse macros holes items := by
+    cases items with
+    | nil => trivial
+    | cons first tail =>
+        cases first with
+        | list nested => trivial
+        | atom head =>
+            have headSafe' :
+                (!(macros.contains head.name) && head.name != "match" &&
+                  head.name != "let" && head.name != "lambda") = true := by
+              simpa [counterNeutralListHead] using headSafe
+            have macroFalse : macros.contains head.name = false := by
+              cases macroValue : macros.contains head.name <;> simp_all [macroValue]
+            simp [CopyRootMacroDispatchFalse, macroFalse]
+  exact rootCandidates_subbag_of_copyManyChildren macros copyOrigin holes rules items
+    usesCopyMany macroDispatchFalse childrenRank ordinaryNamesNoTargets
+
 theorem callsMany_eq_callsFrontierMany (fuel : Nat) (rules : List (Nat × Tree))
     (items : List Tree) (enough : 2 * treeListNodeCount items < fuel) :
     callsMany fuel rules [] items = some (callsFrontierMany rules items) := by
@@ -1054,6 +1670,104 @@ theorem callsFrontier_list_eq_rootCandidates_append_frontierMany
   have nestedEq : nested = callsFrontierMany rules items :=
     Option.some.inj (nestedAccepted.symm.trans nestedCanonical)
   simpa [nestedEq] using canonical
+
+theorem copyWithMacros_ordinaryList_rankRelevant_of_components
+    (macros : List String) (copyOrigin : Nat) (holes : Holes)
+    (rules : List (Nat × Tree)) (items : List Tree)
+    (headSafe : counterNeutralListHead macros items = true)
+    (rootCandidatesSubbag : CopyRootCandidatesSubbagForRules
+      macros copyOrigin holes rules items)
+    (childrenRank : ∀ child, child ∈ items →
+      CopyRankRelevantForRules macros copyOrigin holes rules child) :
+    CopyRankRelevantForRules macros copyOrigin holes rules (.list items) := by
+  intro generatedAvoid fuel renames fresh copied final binderForm noHoles accepted
+  cases fuel with
+  | zero => simp [copyWithMacros, operations] at accepted
+  | succ fuel =>
+      have accepted' :
+          (operations macros (fuel + 1)).copy copyOrigin holes renames fresh
+              (.list items) = some (copied, final) := by
+        simpa [copyWithMacros] using accepted
+      rw [copyNeutralList_uses_copyMany macros fuel copyOrigin holes renames fresh
+        items headSafe] at accepted'
+      cases manyResult : (operations macros fuel).copyMany
+          copyOrigin holes renames fresh items with
+      | none => simp [manyResult] at accepted'
+      | some result =>
+          rcases result with ⟨copiedItems, finalFresh⟩
+          have outputEq : (.list copiedItems, finalFresh) = (copied, final) := by
+            simpa [manyResult] using accepted'
+          have copiedEq : copied = .list copiedItems :=
+            (congrArg Prod.fst outputEq).symm
+          have finalEq : finalFresh = final := congrArg Prod.snd outputEq
+          subst copied
+          subst finalFresh
+          have manyAccepted : copyManyWithMacros macros fuel copyOrigin holes
+              renames fresh items = some (copiedItems, final) := by
+            change (operations macros fuel).copyMany copyOrigin holes renames fresh items = _
+            exact manyResult
+          have childrenSubbag :=
+            copyManyWithMacros_rankRelevantForRules_of_pointwise macros copyOrigin holes
+              rules items childrenRank generatedAvoid fuel renames fresh copiedItems final
+              binderForm noHoles manyAccepted
+          have rootSubbag := rootCandidatesSubbag generatedAvoid (fuel + 1) renames fresh
+            copiedItems final binderForm noHoles accepted
+          constructor
+          · intro outputHead outputEq
+            cases outputEq
+          · rw [callsFrontier_list_eq_rootCandidates_append_frontierMany,
+              callsFrontier_list_eq_rootCandidates_append_frontierMany]
+            exact ListSubbag.append rootSubbag childrenSubbag
+
+/-- Rank proof for fallback list shapes. The caller supplies explicit
+    evidence that copier dispatch reaches `copyMany`, together with the
+    root-candidate subbag condition and recursive child proofs. -/
+theorem copyWithMacros_fallbackList_rankRelevant_of_components
+    (macros : List String) (copyOrigin : Nat) (holes : Holes)
+    (rules : List (Nat × Tree)) (items : List Tree)
+    (usesCopyMany : CopyListUsesCopyMany macros holes items)
+    (rootCandidatesSubbag : CopyRootCandidatesSubbagForRules
+      macros copyOrigin holes rules items)
+    (childrenRank : ∀ child, child ∈ items →
+      CopyRankRelevantForRules macros copyOrigin holes rules child) :
+    CopyRankRelevantForRules macros copyOrigin holes rules (.list items) := by
+  intro generatedAvoid fuel renames fresh copied final binderForm noHoles accepted
+  cases fuel with
+  | zero => simp [copyWithMacros, operations] at accepted
+  | succ fuel =>
+      have accepted' :
+          (operations macros (fuel + 1)).copy copyOrigin holes renames fresh
+              (.list items) = some (copied, final) := by
+        simpa [copyWithMacros] using accepted
+      rw [usesCopyMany fuel copyOrigin fresh renames] at accepted'
+      cases manyResult : (operations macros fuel).copyMany
+          copyOrigin holes renames fresh items with
+      | none => simp [manyResult] at accepted'
+      | some result =>
+          rcases result with ⟨copiedItems, finalFresh⟩
+          have outputEq : (.list copiedItems, finalFresh) = (copied, final) := by
+            simpa [manyResult] using accepted'
+          have copiedEq : copied = .list copiedItems :=
+            (congrArg Prod.fst outputEq).symm
+          have finalEq : finalFresh = final := congrArg Prod.snd outputEq
+          subst copied
+          subst finalFresh
+          have manyAccepted : copyManyWithMacros macros fuel copyOrigin holes
+              renames fresh items = some (copiedItems, final) := by
+            change (operations macros fuel).copyMany copyOrigin holes renames fresh items = _
+            exact manyResult
+          have childrenSubbag :=
+            copyManyWithMacros_rankRelevantForRules_of_pointwise macros copyOrigin holes
+              rules items childrenRank generatedAvoid fuel renames fresh copiedItems final
+              binderForm noHoles manyAccepted
+          have rootSubbag := rootCandidatesSubbag generatedAvoid (fuel + 1) renames fresh
+            copiedItems final binderForm noHoles accepted
+          constructor
+          · intro outputHead outputEq
+            cases outputEq
+          · rw [callsFrontier_list_eq_rootCandidates_append_frontierMany,
+              callsFrontier_list_eq_rootCandidates_append_frontierMany]
+            exact ListSubbag.append rootSubbag childrenSubbag
 
 theorem ExpansionContextFrontierStable.frontierExpansionBlock_lift
     {rules : List (Nat × Tree)}
@@ -1713,6 +2427,99 @@ theorem copyWithMacros_lambda_parameter_body_shapes_of_copyShape
   exact ⟨copiedParameters, names, next, copiedBody, parameterShape, parameterCopies,
     namesBinderForm, bodyCopies, outputShape⟩
 
+/-- A lambda needs only rank-relevant evidence for its body. Parameter
+    freshening preserves the parameter frontier, while the body may change
+    shape as long as its calls remain a subbag under the updated names. -/
+theorem copyWithMacros_lambda_rankRelevant_of_components
+    (macros : List String) (copyOrigin : Nat) (rules : List (Nat × Tree))
+    (generatedAvoid : GeneratedBinderNamesAvoidRules rules) (holes : Holes)
+    (head : Atom) (parameters : List Tree) (result body : Tree)
+    (originalNames : List String)
+    (lambdaForm : head.name = "lambda")
+    (notMacro : macros.contains head.name = false)
+    (notHole : lookup head.name holes = none)
+    (noLambdaCandidates : targetsOfSignature head.name 3 0 rules = [])
+    (parameterNamesMatch : parameterNames parameters = some originalNames)
+    (parametersDistinct : Lexical.distinctNames originalNames = true)
+    (bodyRank : CopyRankRelevantForRules macros copyOrigin holes rules body) :
+    ∀ fuel (renames : Renames) (fresh : Nat) (copied : Tree) (final : Nat),
+      RenameValuesHaveBinderForm renames →
+      NoHoleOccurrence (holes.map Prod.fst)
+        (.list [.atom head, .list parameters, result, body]) →
+      copyWithMacros macros fuel copyOrigin holes renames fresh
+        (.list [.atom head, .list parameters, result, body]) = some (copied, final) →
+      (∀ outputHead, copied = .atom outputHead →
+        ∃ sourceHead : Atom,
+          Tree.list [.atom head, .list parameters, result, body] = .atom sourceHead) ∧
+      ListSubbag (callsFrontier rules copied)
+        (callsFrontier rules (.list [.atom head, .list parameters, result, body])) := by
+  intro fuel
+  induction fuel with
+  | zero =>
+      intro renames fresh copied final binderForm noHoles accepted
+      simp [copyWithMacros, operations] at accepted
+  | succ fuel ih =>
+      intro renames fresh copied final binderForm noHoles accepted
+      obtain ⟨copiedParameters, names, next, copiedBody, parameterCopy, bodyCopy,
+          outputShape⟩ :=
+        MacroTermination.copyWithMacros_lambda_parts macros fuel copyOrigin fresh final holes
+          renames head parameters result body copied originalNames lambdaForm notMacro
+          (by simpa [Option.isNone, notHole])
+          parameterNamesMatch parametersDistinct accepted
+      have parameterShape := copyParameters_success_shape macros fuel holes renames fresh
+        parameters copiedParameters names next parameterCopy
+      have parameterCopies := copyParameters_success_shapePreserving macros copyOrigin fuel
+        holes renames fresh parameters copiedParameters names next parameterCopy
+      have namesBinderForm := copyParametersWithMacros_success_preserves_binderForm
+        macros fuel holes renames fresh parameters copiedParameters names next binderForm
+        parameterCopy
+      have bodyNoHoles : NoHoleOccurrence (holes.map Prod.fst) body := by
+        intro atom occurs
+        exact noHoles atom (.inList (by simp) occurs)
+      have bodyAccepted : copyWithMacros macros fuel copyOrigin holes names next body =
+          some (copiedBody, final) := by
+        simpa [copyWithMacros] using bodyCopy
+      obtain ⟨_bodyAtomRoot, bodySubbag⟩ := bodyRank generatedAvoid fuel names next
+        copiedBody final namesBinderForm bodyNoHoles bodyAccepted
+      have parametersSubbag := parameterCopies.callsFrontierMany_subbag parameterShape
+        generatedAvoid
+      have headFrontier : callsFrontier rules (.atom head) = [] := by
+        apply callsFrontier_eq_of_success rules (.atom head) 1 []
+        simp [calls, callOperations]
+      obtain ⟨sourceParametersRootEmpty, copiedParametersRootEmpty⟩ :=
+        parameterShape.rootCandidates_empty rules
+      have sourceParametersFrontier :
+          callsFrontier rules (.list parameters) = callsFrontierMany rules parameters := by
+        rw [callsFrontier_list_eq_rootCandidates_append_frontierMany]
+        simp [sourceParametersRootEmpty]
+      have copiedParametersFrontier :
+          callsFrontier rules (.list copiedParameters) =
+            callsFrontierMany rules copiedParameters := by
+        rw [callsFrontier_list_eq_rootCandidates_append_frontierMany]
+        simp [copiedParametersRootEmpty]
+      have sourceFrontier :
+          callsFrontier rules (.list [.atom head, .list parameters, result, body]) =
+            callsFrontierMany rules parameters ++ callsFrontier rules result ++
+              callsFrontier rules body := by
+        rw [callsFrontier_list_eq_rootCandidates_append_frontierMany]
+        simp [callsRootCandidates, noLambdaCandidates, callsFrontierMany, headFrontier,
+          sourceParametersFrontier]
+      have outputFrontier : callsFrontier rules copied =
+          callsFrontierMany rules copiedParameters ++ callsFrontier rules result ++
+            callsFrontier rules copiedBody := by
+        rw [outputShape, callsFrontier_list_eq_rootCandidates_append_frontierMany]
+        simp [callsRootCandidates, noLambdaCandidates, callsFrontierMany, headFrontier,
+          copiedParametersFrontier]
+      constructor
+      · intro outputHead outputEq
+        have impossible := outputShape.symm.trans outputEq
+        cases impossible
+      · rw [outputFrontier, sourceFrontier]
+        simpa [List.append_assoc] using
+          ListSubbag.append
+            (ListSubbag.append parametersSubbag
+              (ListSubbag.refl (callsFrontier rules result))) bodySubbag
+
 /-- A lambda copy can use the general recursive shape invariant for its body,
     including bodies with nested macro calls. -/
 theorem RootExpansionEvidence.lambda_output_frontier_subbag_at_split
@@ -1823,6 +2630,78 @@ theorem RootExpansionEvidence.lambda_output_frontier_subbag_at_split
         evidence.template) := ListSubbag.append_suffix outputSubbagTemplate
   rw [childrenEq]
   exact outputWithLiteralSuffix
+
+/-- The same lambda frontier bound needs only rank-relevant evidence for the
+    body, so callers can handle nested binder copies without proving that the
+    body keeps every tree position unchanged. -/
+theorem RootExpansionEvidence.lambda_output_frontier_subbag_at_split_rankRelevant
+    {rules : List (Nat × Tree)} (graph : CheckedMacroGraph rules)
+    (generatedAvoid : GeneratedBinderNamesAvoidRules rules)
+    {copyFuel fresh final : Nat} {rootInput rootOutput : Tree}
+    (evidence : RootExpansionEvidence rules (copyFuel + 1) fresh
+      rootInput rootOutput final)
+    (head : Atom) (parameters : List Tree) (result body : Tree)
+    (templateShape : evidence.template =
+      .list [.atom head, .list parameters, result, body])
+    (lambdaForm : head.name = "lambda")
+    (notMacro : (macroNames rules).contains head.name = false)
+    (notHole : (lookup head.name evidence.holes).isNone = true)
+    (noLambdaCandidates : targetsOfSignature head.name 3 0 rules = [])
+    (originalNames : List String)
+    (parameterNamesMatch : parameterNames parameters = some originalNames)
+    (parametersDistinct : Lexical.distinctNames originalNames = true)
+    (bodyRank : CopyRankRelevantForRules (macroNames rules) evidence.origin
+      evidence.holes rules body)
+    (beforeRows afterRows : List (Nat × Tree))
+    (split : rules = beforeRows ++ (evidence.origin, evidence.rule) :: afterRows)
+    (parsed : MacroTermination.parameters evidence.rule =
+      some (evidence.holes.map Prod.fst, evidence.template)) :
+    ListSubbag (callsFrontier rules rootOutput)
+      (staticChildren graph.edges beforeRows.length) := by
+  obtain ⟨dependencies, dependencyCheck, childrenEq⟩ :=
+    graph.rule_staticChildren_at_split beforeRows afterRows evidence.origin
+      evidence.rule (evidence.holes.map Prod.fst) evidence.template split parsed
+  have noTemplateHoles : NoHoleOccurrence (evidence.holes.map Prod.fst) evidence.template := by
+    intro atom occurs holeMember
+    exact graph.no_template_hole_occurrence evidence.origin evidence.rule
+      (evidence.holes.map Prod.fst) evidence.template evidence.member parsed atom occurs holeMember
+  have emptyBinderForm : RenameValuesHaveBinderForm [] := by
+    intro sourceHead replacement found
+    simp [lookup] at found
+  have lambdaNoHoles : NoHoleOccurrence (evidence.holes.map Prod.fst)
+      (.list [.atom head, .list parameters, result, body]) := by
+    intro atom occurs holeMember
+    apply noTemplateHoles atom ?_ holeMember
+    simpa [templateShape] using occurs
+  have notHole' : lookup head.name evidence.holes = none := by
+    cases found : lookup head.name evidence.holes with
+    | none => rfl
+    | some argument => simp [Option.isNone, found] at notHole
+  have rankResult := copyWithMacros_lambda_rankRelevant_of_components
+    (macroNames rules) evidence.origin rules generatedAvoid evidence.holes head parameters
+    result body originalNames lambdaForm notMacro notHole' noLambdaCandidates
+    parameterNamesMatch parametersDistinct bodyRank
+  obtain ⟨_atomRoot, outputSubbagTemplate⟩ := rankResult (copyFuel + 1) [] fresh
+    rootOutput final emptyBinderForm lambdaNoHoles
+    (by simpa [templateShape] using evidence.copied)
+  have noHoleCalls := (calls_ignore_absent_holes graph.graphFuel).1 rules
+    (evidence.holes.map Prod.fst) evidence.template noTemplateHoles
+  have templateAccepted : calls graph.graphFuel rules [] evidence.template =
+      some dependencies := by
+    calc
+      calls graph.graphFuel rules [] evidence.template =
+          calls graph.graphFuel rules (evidence.holes.map Prod.fst) evidence.template :=
+        noHoleCalls.symm
+      _ = some dependencies := dependencyCheck
+  have templateFrontierEq := callsFrontier_eq_of_success rules evidence.template
+    graph.graphFuel dependencies templateAccepted
+  have outputSubbagEvidence : ListSubbag (callsFrontier rules rootOutput)
+      (callsFrontier rules evidence.template) := by
+    rw [templateShape]
+    exact outputSubbagTemplate
+  rw [templateFrontierEq] at outputSubbagEvidence
+  rw [childrenEq]
+  exact ListSubbag.append_suffix outputSubbagEvidence
 
 theorem RootExpansionEvidence.shapePreserving_output_frontier_subbag_at_split
     {rules : List (Nat × Tree)} (graph : CheckedMacroGraph rules)
@@ -2050,9 +2929,89 @@ structure LambdaRootCopyFacts {rules : List (Nat × Tree)}
   parametersDistinct : Lexical.distinctNames originalNames = true
   bodyShapeAll : CopyShapeAtAllFuels (macroNames rules) evidence.origin
     evidence.holes lambdaBody
-  generatedNamesAvoid : GeneratedBinderNamesAvoidRules rules
   parsed : MacroTermination.parameters evidence.rule =
     some (evidence.holes.map Prod.fst, evidence.template)
+
+structure LambdaRootRankRelevantFacts {rules : List (Nat × Tree)}
+    {copyFuel fresh final : Nat} {input output : Tree}
+    (evidence : RootExpansionEvidence rules (copyFuel + 1) fresh input output final) where
+  head : Atom
+  parameters : List Tree
+  resultExpr : Tree
+  lambdaBody : Tree
+  originalNames : List String
+  templateShape : evidence.template =
+    .list [.atom head, .list parameters, resultExpr, lambdaBody]
+  lambdaForm : head.name = "lambda"
+  notMacro : (macroNames rules).contains head.name = false
+  notHole : (lookup head.name evidence.holes).isNone = true
+  noLambdaCandidates : targetsOfSignature head.name 3 0 rules = []
+  parameterNamesMatch : parameterNames parameters = some originalNames
+  parametersDistinct : Lexical.distinctNames originalNames = true
+  bodyRank : CopyRankRelevantForRules (macroNames rules) evidence.origin
+    evidence.holes rules lambdaBody
+  parsed : MacroTermination.parameters evidence.rule =
+    some (evidence.holes.map Prod.fst, evidence.template)
+
+theorem LambdaRootRankRelevantFacts.toRootCopyReductionFacts
+    {rules : List (Nat × Tree)} {copyFuel fresh final : Nat}
+    {input output : Tree}
+    {evidence : RootExpansionEvidence rules (copyFuel + 1) fresh input output final}
+    (facts : LambdaRootRankRelevantFacts evidence)
+    (graph : CheckedMacroGraph rules)
+    (generatedAvoid : GeneratedBinderNamesAvoidRules rules)
+    (beforeRows afterRows : List (Nat × Tree))
+    (split : rules = beforeRows ++ (evidence.origin, evidence.rule) :: afterRows) :
+    (∀ outputHead, output = .atom outputHead →
+      ∃ templateHead, evidence.template = .atom templateHead) ∧
+    ListSubbag (callsFrontier rules output)
+      (staticChildren graph.edges beforeRows.length) := by
+  have accepted := evidence.copied
+  rw [facts.templateShape] at accepted
+  obtain ⟨copiedParameters, _names, _next, copiedBody, _parameterCopy, _bodyCopy,
+      outputShape⟩ :=
+    MacroTermination.copyWithMacros_lambda_parts (macroNames rules) copyFuel evidence.origin
+      fresh final evidence.holes [] facts.head facts.parameters facts.resultExpr facts.lambdaBody
+      output facts.originalNames facts.lambdaForm facts.notMacro
+      (by simpa [Option.isNone] using facts.notHole) facts.parameterNamesMatch
+      facts.parametersDistinct accepted
+  constructor
+  · intro outputHead outputEq
+    have impossible :
+        Tree.list [.atom facts.head, .list copiedParameters, facts.resultExpr, copiedBody] =
+          Tree.atom outputHead := outputShape.symm.trans outputEq
+    cases impossible
+  · exact evidence.lambda_output_frontier_subbag_at_split_rankRelevant graph generatedAvoid
+      facts.head facts.parameters facts.resultExpr facts.lambdaBody facts.templateShape
+      facts.lambdaForm facts.notMacro facts.notHole facts.noLambdaCandidates
+      facts.originalNames facts.parameterNamesMatch facts.parametersDistinct facts.bodyRank
+      beforeRows afterRows split facts.parsed
+
+def LambdaRootCopyFacts.of_counterNeutralBody
+    {rules : List (Nat × Tree)} {copyFuel fresh final : Nat}
+    {input output : Tree}
+    (evidence : RootExpansionEvidence rules (copyFuel + 1) fresh input output final)
+    (head : Atom) (parameters : List Tree) (resultExpr body : Tree)
+    (originalNames : List String)
+    (templateShape : evidence.template =
+      .list [.atom head, .list parameters, resultExpr, body])
+    (lambdaForm : head.name = "lambda")
+    (notMacro : (macroNames rules).contains head.name = false)
+    (notHole : (lookup head.name evidence.holes).isNone = true)
+    (noLambdaCandidates : targetsOfSignature head.name 3 0 rules = [])
+    (parameterNamesMatch : parameterNames parameters = some originalNames)
+    (parametersDistinct : Lexical.distinctNames originalNames = true)
+    (bodySafe : CounterNeutralTree (macroNames rules) body)
+    (generatedNamesAvoid : GeneratedBinderNamesAvoidRules rules)
+    (parsed : MacroTermination.parameters evidence.rule =
+      some (evidence.holes.map Prod.fst, evidence.template)) :
+    LambdaRootCopyFacts evidence := by
+  exact ⟨head, parameters, resultExpr, body, originalNames, templateShape,
+    lambdaForm, notMacro, notHole, noLambdaCandidates, parameterNamesMatch,
+    parametersDistinct,
+    copyShapeAtAllFuels_of_counterNeutral (macroNames rules) evidence.origin
+      evidence.holes body bodySafe,
+    parsed⟩
 
 /-- A CStep whose selected expansion is a lambda template with a neutral
     body induces the checked ranked block replacement. The lambda-copy facts
@@ -2112,7 +3071,7 @@ theorem CStep.frontier_block_of_lambda_root_conditions
     facts'.parameters facts'.resultExpr facts'.lambdaBody facts'.templateShape facts'.lambdaForm
     facts'.notMacro facts'.notHole facts'.noLambdaCandidates facts'.originalNames
     facts'.parameterNamesMatch facts'.parametersDistinct facts'.bodyShapeAll
-    facts'.generatedNamesAvoid beforeRows' afterRows' split' facts'.parsed
+    generatedAvoid beforeRows' afterRows' split' facts'.parsed
 
 /-- Turn a syntax-preserving copy certificate into the concrete ranked block
     annotation for a `CStep`. The caller supplies the structural copier and
@@ -2553,6 +3512,28 @@ structure MatchDefaultRootCopyFacts {rules : List (Nat × Tree)}
   parsed : MacroTermination.parameters evidence.rule =
     some (evidence.holes.map Prod.fst, evidence.template)
 
+def MatchDefaultRootCopyFacts.of_counterNeutralChildren
+    {rules : List (Nat × Tree)} {copyFuel fresh final : Nat}
+    {input output : Tree}
+    (evidence : RootExpansionEvidence rules (copyFuel + 1) fresh input output final)
+    (head : Atom) (scrutinee body : Tree)
+    (templateShape : evidence.template =
+      .list [.atom head, scrutinee, .list [.list [], body]])
+    (matchForm : head.name = "match")
+    (notMacro : (macroNames rules).contains head.name = false)
+    (notHole : (lookup head.name evidence.holes).isNone = true)
+    (scrutineeSafe : CounterNeutralTree (macroNames rules) scrutinee)
+    (bodySafe : CounterNeutralTree (macroNames rules) body)
+    (parsed : MacroTermination.parameters evidence.rule =
+      some (evidence.holes.map Prod.fst, evidence.template)) :
+    MatchDefaultRootCopyFacts evidence := by
+  exact ⟨head, scrutinee, body, templateShape, matchForm, notMacro, notHole,
+    copyShapeAtAllFuels_of_counterNeutral (macroNames rules) evidence.origin
+      evidence.holes scrutinee scrutineeSafe,
+    copyShapeAtAllFuels_of_counterNeutral (macroNames rules) evidence.origin
+      evidence.holes body bodySafe,
+    parsed⟩
+
 /-- A one-row default match at the selected template root yields a checked
     rank block when both its scrutinee and body use the ordinary copier. -/
 theorem CStep.frontier_block_of_match_default_root_conditions
@@ -2586,6 +3567,40 @@ theorem CStep.frontier_block_of_match_default_root_conditions
     rw [rootFacts.templateShape]
     exact copiedShape
   exact ⟨copiedShape', rootFacts.parsed⟩
+
+theorem copyRankRelevantAtAllFuels_of_copyShapeAtAllFuels
+    (macros : List String) (copyOrigin : Nat) (holes : Holes) (tree : Tree)
+    (copyShapes : CopyShapeAtAllFuels macros copyOrigin holes tree) :
+    CopyRankRelevantAtAllFuels macros copyOrigin holes tree := by
+  intro rules generatedAvoid fuel renames fresh copied final binderForm noHoles accepted
+  have shape := copyShapes fuel renames fresh copied final accepted
+  constructor
+  · intro outputHead outputEq
+    exact shape.source_atom_of_atom_output outputEq
+  · have noRenamedMacroCandidates : ∀ (sourceHead replacement : Atom),
+        lookup sourceHead.name renames = some replacement → ∀ arity,
+        targetsOfSignature replacement.name arity 0 rules = [] := by
+      intro sourceHead replacement found arity
+      exact RenameValuesHaveBinderForm.noMacroCandidates generatedAvoid
+        binderForm sourceHead replacement found arity
+    obtain ⟨sourceTargets, sourceAccepted, subbag⟩ :=
+      shape.calls_subbag_of_noHoles noHoles noRenamedMacroCandidates
+        (2 * treeNodeCount copied) (callsFrontier rules copied)
+        (callsFrontier_spec rules copied)
+    have sourceFrontierEq := callsFrontier_eq_of_success rules tree
+      (2 * treeNodeCount copied) sourceTargets sourceAccepted
+    rw [← sourceFrontierEq] at subbag
+    exact subbag
+
+theorem copyRankRelevantForRules_of_copyShapeAtAllFuels
+    (macros : List String) (copyOrigin : Nat) (holes : Holes)
+    (rules : List (Nat × Tree)) (tree : Tree)
+    (copyShapes : CopyShapeAtAllFuels macros copyOrigin holes tree) :
+    CopyRankRelevantForRules macros copyOrigin holes rules tree := by
+  intro generatedAvoid fuel renames fresh copied final binderForm noHoles accepted
+  exact (copyRankRelevantAtAllFuels_of_copyShapeAtAllFuels macros copyOrigin holes tree
+    copyShapes) generatedAvoid fuel renames fresh copied final binderForm noHoles accepted
+
 
 inductive CounterNeutralBindings (macros : List String) : List Tree → Prop where
   | nil : CounterNeutralBindings macros []
@@ -2629,6 +3644,21 @@ inductive BindingRowsWithCopyShapes (macros : List String) (copyOrigin : Nat)
       BindingRowsWithCopyShapes macros copyOrigin holes
         (.list [.list [.atom name, annotation], value] :: tail)
 
+/-- Neutral binding values provide the recursive shape certificates required
+    by the let-root route. The binding names and annotations are copied by the
+    dedicated binder operation; only each value needs this child invariant. -/
+theorem CounterNeutralBindings.toBindingRowsWithCopyShapes
+    {macros : List String} {copyOrigin : Nat} {holes : Holes}
+    {bindings : List Tree} (safe : CounterNeutralBindings macros bindings) :
+    BindingRowsWithCopyShapes macros copyOrigin holes bindings := by
+  induction safe with
+  | nil => exact .nil
+  | @cons name annotation value tail valueSafe tailSafe tailShapes =>
+      refine .cons name annotation value tail ?_ tailShapes
+      intro fuel renames fresh copied final accepted
+      exact (copyWithMacros_counterNeutralTree_copies_any_fuel macros value valueSafe
+        fuel copyOrigin fresh holes renames copied final accepted).toShapePreserving
+
 inductive BindingRowsWithRankRelevantCopies (macros : List String) (copyOrigin : Nat)
     (holes : Holes) : List Tree → Prop where
   | nil : BindingRowsWithRankRelevantCopies macros copyOrigin holes []
@@ -2637,6 +3667,26 @@ inductive BindingRowsWithRankRelevantCopies (macros : List String) (copyOrigin :
       BindingRowsWithRankRelevantCopies macros copyOrigin holes tail →
       BindingRowsWithRankRelevantCopies macros copyOrigin holes
         (.list [.list [.atom name, annotation], value] :: tail)
+
+inductive BindingRowsWithRankRelevantForRules (macros : List String) (copyOrigin : Nat)
+    (holes : Holes) (rules : List (Nat × Tree)) : List Tree → Prop where
+  | nil : BindingRowsWithRankRelevantForRules macros copyOrigin holes rules []
+  | cons (name : Atom) (annotation value : Tree) (tail : List Tree) :
+      CopyRankRelevantForRules macros copyOrigin holes rules value →
+      BindingRowsWithRankRelevantForRules macros copyOrigin holes rules tail →
+      BindingRowsWithRankRelevantForRules macros copyOrigin holes rules
+        (.list [.list [.atom name, annotation], value] :: tail)
+
+theorem CounterNeutralBindings.toBindingRowsWithRankRelevantCopies
+    {macros : List String} {copyOrigin : Nat} {holes : Holes} {bindings : List Tree}
+    (safe : CounterNeutralBindings macros bindings) :
+    BindingRowsWithRankRelevantCopies macros copyOrigin holes bindings := by
+  induction safe with
+  | nil => exact .nil
+  | @cons name annotation value tail valueSafe tailSafe tailRows =>
+      refine .cons name annotation value tail ?_ tailRows
+      exact copyRankRelevantAtAllFuels_of_copyShapeAtAllFuels macros copyOrigin holes value
+        (copyShapeAtAllFuels_of_counterNeutral macros copyOrigin holes value valueSafe)
 
 theorem BindingRowsWithCopyShapes.toBindingRowsShape
     {macros : List String} {copyOrigin : Nat} {holes : Holes} {rows : List Tree}
@@ -2976,6 +4026,94 @@ theorem copyBindingsWithMacros_rankRelevant_subbag (macros : List String)
                 exact noHoles atom (.inList (List.mem_cons_of_mem _ member) nested)
           have ⟨tailSubbag, tailLength, tailShape⟩ := ih holes outside names' afterValue tail copiedTail
             finalNames' final tailSafe outsideForm localNamesForm tailNoHoles tailAccepted
+          constructor
+          · rw [copiedEq, copiedNameEq]
+            simpa [callsFrontierMany] using ListSubbag.append rowSubbag tailSubbag
+          · constructor
+            · simp [copiedEq, tailLength]
+            · rw [copiedEq, copiedNameEq]
+              exact .cons generated annotation copiedValue copiedTail tailShape
+
+theorem copyBindingsWithMacros_rankRelevantForRules_subbag
+    (macros : List String) (copyOrigin : Nat) (rules : List (Nat × Tree))
+    (generatedAvoid : GeneratedBinderNamesAvoidRules rules) :
+    ∀ fuel (holes : Holes) (outside names : Renames) (fresh : Nat)
+      (source copied : List Tree) (finalNames : Renames) (final : Nat),
+      BindingRowsWithRankRelevantForRules macros copyOrigin holes rules source →
+      RenameValuesHaveBinderForm outside →
+      RenameValuesHaveBinderForm names →
+      NoHoleOccurrence (holes.map Prod.fst) (.list source) →
+      copyBindingsWithMacros macros fuel copyOrigin holes outside names fresh source =
+        some (copied, finalNames, final) →
+      ListSubbag (callsFrontierMany rules copied) (callsFrontierMany rules source) ∧
+        copied.length = source.length ∧ BindingRowsShape copied := by
+  intro fuel
+  induction fuel with
+  | zero =>
+      intro holes outside names fresh source copied finalNames final _ _ _ _ accepted
+      simp [copyBindingsWithMacros, operations] at accepted
+  | succ fuel ih =>
+      intro holes outside names fresh source copied finalNames final safe outsideForm
+        namesForm noHoles accepted
+      cases safe with
+      | nil =>
+          have tupleEq : ([], names, fresh) = (copied, finalNames, final) := by
+            apply Option.some.inj
+            simpa [copyBindingsWithMacros, operations] using accepted
+          have copiedEq : copied = [] := (congrArg Prod.fst tupleEq).symm
+          subst copied
+          exact ⟨.nil _, rfl, .nil⟩
+      | @cons sourceName annotation value tail valueRank tailSafe =>
+          have accepted' : copyBindingsWithMacros macros (fuel + 1) copyOrigin holes
+              outside names fresh
+              (.list [.list [.atom sourceName, annotation], value] :: tail) =
+              some (copied, finalNames, final) := by
+            simpa [copyBindingsWithMacros] using accepted
+          obtain ⟨copiedName, names', next, copiedValue, afterValue, copiedTail,
+              finalNames', binderAccepted, valueAccepted, tailAccepted, copiedEq,
+              _finalNamesEq⟩ :=
+            MacroTermination.copyBindingsWithMacros_cons_parts macros fuel copyOrigin holes
+              outside names finalNames fresh final (.atom sourceName) annotation value tail
+              copied accepted'
+          obtain ⟨generated, copiedNameEq, _generatedName, _generatedToken,
+              namesEq, _finalCounterEq⟩ :=
+            binder_success_generated_atom holes names fresh sourceName copiedName names'
+              next binderAccepted
+          have generatedLookup : lookup sourceName.name names' = some generated := by
+            rw [namesEq]
+            simp [lookup]
+          have localNamesForm := binder_success_preserves_binderForm
+            holes names fresh sourceName copiedName names' next namesForm binderAccepted
+          have bindingNoHoles :
+              NoHoleOccurrence (holes.map Prod.fst)
+                (.list [.list [.atom sourceName, annotation], value]) := by
+            intro atom occurs
+            exact noHoles atom (.inList (by simp) occurs)
+          have valueNoHoles : NoHoleOccurrence (holes.map Prod.fst) value := by
+            intro atom occurs
+            exact bindingNoHoles atom (.inList (by simp) occurs)
+          obtain ⟨_atomRoot, valueSubbag⟩ := valueRank generatedAvoid fuel outside next
+            copiedValue afterValue outsideForm valueNoHoles
+            (by simpa [copyWithMacros] using valueAccepted)
+          have noGeneratedCandidates : targetsOfSignature generated.name 1 0 rules = [] := by
+            obtain ⟨counter, generatedName, _token⟩ :=
+              (binder_success_preserves_binderForm holes names fresh sourceName copiedName
+                names' next namesForm binderAccepted) sourceName.name generated generatedLookup
+            rw [generatedName]
+            change ∀ (counter arity : Nat),
+              targetsOfSignature ("#%nlisp" ++ toString counter) arity 0 rules = []
+              at generatedAvoid
+            exact generatedAvoid counter 1
+          have rowSubbag := callsFrontier_binding_entry_subbag (rules := rules)
+            sourceName generated annotation value copiedValue noGeneratedCandidates valueSubbag
+          have tailNoHoles : NoHoleOccurrence (holes.map Prod.fst) (.list tail) := by
+            intro atom occurs
+            cases occurs with
+            | inList member nested =>
+                exact noHoles atom (.inList (List.mem_cons_of_mem _ member) nested)
+          have ⟨tailSubbag, tailLength, tailShape⟩ := ih holes outside names' afterValue
+            tail copiedTail finalNames' final tailSafe outsideForm localNamesForm
+            tailNoHoles tailAccepted
           constructor
           · rw [copiedEq, copiedNameEq]
             simpa [callsFrontierMany] using ListSubbag.append rowSubbag tailSubbag
@@ -3459,6 +4597,494 @@ theorem copyShapeAtAllFuels_of_macroCall
         macros fuel copyOrigin fresh holes renames head arguments copied final known
         headNotHole argumentsShape (by simpa using accepted)
 
+theorem copyShapeAtAllFuels_of_emptyMatch
+    (macros : List String) (copyOrigin : Nat) (holes : Holes)
+    (head : Atom) (scrutinee : Tree)
+    (matchForm : head.name = "match")
+    (notMacro : macros.contains head.name = false)
+    (notHole : (lookup head.name holes).isNone = true)
+    (scrutineeShape : CopyShapeAtAllFuels macros copyOrigin holes scrutinee) :
+    CopyShapeAtAllFuels macros copyOrigin holes (.list [.atom head, scrutinee]) := by
+  intro fuel renames fresh copied final accepted
+  cases fuel with
+  | zero => simp [copyWithMacros, operations, matchForm, notMacro, notHole] at accepted
+  | succ fuel =>
+      have accepted' :
+          (operations macros (fuel + 1)).copy copyOrigin holes renames fresh
+            (.list [.atom head, scrutinee]) = some (copied, final) := by
+        simpa [copyWithMacros] using accepted
+      rw [copyWithMacros_empty_match_uses_copyMany macros fuel copyOrigin holes
+        renames fresh head scrutinee matchForm notMacro notHole] at accepted'
+      cases listResult : (operations macros fuel).copyMany copyOrigin holes
+          renames fresh [.atom head, scrutinee] with
+      | none => simp [listResult] at accepted'
+      | some result =>
+          rcases result with ⟨items, copiedFinal⟩
+          have outputEq : (.list items, copiedFinal) = (copied, final) := by
+            simpa [listResult] using accepted'
+          have itemsAccepted : copyManyWithMacros macros fuel copyOrigin holes
+              renames fresh [.atom head, scrutinee] = some (items, copiedFinal) := by
+            change (operations macros fuel).copyMany copyOrigin holes renames fresh
+              [.atom head, scrutinee] = some (items, copiedFinal)
+            exact listResult
+          have itemsShape : CopyShapesAtAllFuels macros copyOrigin holes
+              [.atom head, scrutinee] := by
+            exact .cons (.atom head) [scrutinee]
+              (copyShapeAtAllFuels_atom macros copyOrigin holes head)
+              (.cons scrutinee [] scrutineeShape .nil)
+          have copies := copyManyWithMacros_shapePreserving_of_copyShapes
+            macros copyOrigin fuel holes renames fresh [.atom head, scrutinee]
+            items copiedFinal itemsShape itemsAccepted
+          have copiedEq : copied = .list items := (congrArg Prod.fst outputEq).symm
+          subst copied
+          exact .list copies
+
+theorem copyShapeAtAllFuels_of_defaultMatchCases
+    (macros : List String) (copyOrigin : Nat) (holes : Holes)
+    (head : Atom) (scrutineeItems : List Tree)
+    (firstCase secondCase : Tree) (tail : List Tree)
+    (matchForm : head.name = "match")
+    (notMacro : macros.contains head.name = false)
+    (notHole : (lookup head.name holes).isNone = true)
+    (scrutineeShape : CopyShapeAtAllFuels macros copyOrigin holes
+      (.list scrutineeItems))
+    (casesSafe : CounterNeutralDefaultCases macros (firstCase :: secondCase :: tail)) :
+    CopyShapeAtAllFuels macros copyOrigin holes
+      (.list (.atom head :: .list scrutineeItems :: firstCase :: secondCase :: tail)) := by
+  intro fuel renames fresh copied final accepted
+  cases fuel with
+  | zero => simp [copyWithMacros, operations] at accepted
+  | succ fuel =>
+      exact copyWithMacros_match_default_cases_shapePreserving macros fuel copyOrigin
+        fresh final holes renames head scrutineeItems firstCase secondCase tail copied
+        matchForm notMacro notHole scrutineeShape casesSafe.toDefaultRowsWithCopyShapes
+        (by simpa using accepted)
+
+/-- Recursive dispatcher safety for trees built from ordinary recursive-copy
+    lists and literal macro calls. This extends counter-neutral syntax to
+    nested macro calls while keeping the head and child-copy obligations
+    explicit. Dedicated binder and match forms are handled by their own
+    syntax-directed certificates. -/
+inductive OrdinaryOrMacroCopySafeTree (macros : List String) (holes : Holes) :
+    Tree → Prop where
+  | atom (value : Atom) : OrdinaryOrMacroCopySafeTree macros holes (.atom value)
+  | emptyMatch (head : Atom) (scrutinee : Tree)
+      (matchForm : head.name = "match")
+      (notMacro : macros.contains head.name = false)
+      (notHole : (lookup head.name holes).isNone = true)
+      (scrutineeSafe : OrdinaryOrMacroCopySafeTree macros holes scrutinee) :
+      OrdinaryOrMacroCopySafeTree macros holes (.list [.atom head, scrutinee])
+  | defaultMatchCases (head : Atom) (scrutineeItems : List Tree)
+      (firstCase secondCase : Tree) (tail : List Tree)
+      (matchForm : head.name = "match")
+      (notMacro : macros.contains head.name = false)
+      (notHole : (lookup head.name holes).isNone = true)
+      (scrutineeSafe : OrdinaryOrMacroCopySafeTree macros holes (.list scrutineeItems))
+      (casesSafe : CounterNeutralDefaultCases macros (firstCase :: secondCase :: tail)) :
+      OrdinaryOrMacroCopySafeTree macros holes
+        (.list (.atom head :: .list scrutineeItems :: firstCase :: secondCase :: tail))
+  | defaultMatch (head : Atom) (scrutinee body : Tree)
+      (matchForm : head.name = "match")
+      (notMacro : macros.contains head.name = false)
+      (notHole : (lookup head.name holes).isNone = true)
+      (scrutineeSafe : OrdinaryOrMacroCopySafeTree macros holes scrutinee)
+      (bodySafe : OrdinaryOrMacroCopySafeTree macros holes body) :
+      OrdinaryOrMacroCopySafeTree macros holes
+        (.list [.atom head, scrutinee, .list [.list [], body]])
+  | zeroParameterLambda (head : Atom) (result body : Tree)
+      (lambdaForm : head.name = "lambda")
+      (notMacro : macros.contains head.name = false)
+      (notHole : (lookup head.name holes).isNone = true)
+      (bodySafe : OrdinaryOrMacroCopySafeTree macros holes body) :
+      OrdinaryOrMacroCopySafeTree macros holes
+        (.list [.atom head, .list [], result, body])
+  | emptyLet (head : Atom) (body : Tree)
+      (letForm : head.name = "let")
+      (notMacro : macros.contains head.name = false)
+      (notHole : (lookup head.name holes).isNone = true)
+      (bodySafe : OrdinaryOrMacroCopySafeTree macros holes body) :
+      OrdinaryOrMacroCopySafeTree macros holes (.list [.atom head, .list [], body])
+  | ordinaryList (items : List Tree)
+      (headSafe : counterNeutralListHead macros items = true)
+      (children : ∀ child, child ∈ items → OrdinaryOrMacroCopySafeTree macros holes child) :
+      OrdinaryOrMacroCopySafeTree macros holes (.list items)
+  | macroCall (head : Atom) (arguments : List Tree)
+      (known : macros.contains head.name = true)
+      (headNotHole : lookup head.name holes = none)
+      (children : ∀ child, child ∈ arguments → OrdinaryOrMacroCopySafeTree macros holes child) :
+      OrdinaryOrMacroCopySafeTree macros holes (.list (.atom head :: arguments))
+
+theorem copyShapesAtAllFuels_of_forall
+    {macros : List String} {copyOrigin : Nat} {holes : Holes}
+    (trees : List Tree)
+    (safe : ∀ tree, tree ∈ trees → CopyShapeAtAllFuels macros copyOrigin holes tree) :
+    CopyShapesAtAllFuels macros copyOrigin holes trees := by
+  induction trees with
+  | nil => exact .nil
+  | cons head tail ih =>
+      exact .cons head tail (safe head (by simp)) (ih (by
+        intro tree member
+        exact safe tree (List.mem_cons_of_mem head member)))
+
+theorem OrdinaryOrMacroCopySafeTree.toCopyShapesAtAllFuels
+    {macros : List String} {copyOrigin : Nat} {holes : Holes}
+    {tree : Tree} (safe : OrdinaryOrMacroCopySafeTree macros holes tree) :
+    CopyShapeAtAllFuels macros copyOrigin holes tree := by
+  induction safe with
+  | atom value => exact copyShapeAtAllFuels_atom macros copyOrigin holes value
+  | emptyMatch head scrutinee matchForm notMacro notHole scrutineeSafe scrutineeSafeIH =>
+      exact copyShapeAtAllFuels_of_emptyMatch macros copyOrigin holes head scrutinee
+        matchForm notMacro notHole scrutineeSafeIH
+  | defaultMatchCases head scrutineeItems firstCase secondCase tail matchForm notMacro notHole
+      scrutineeSafe casesSafe scrutineeSafeIH =>
+      exact copyShapeAtAllFuels_of_defaultMatchCases macros copyOrigin holes head
+        scrutineeItems firstCase secondCase tail matchForm notMacro notHole
+        scrutineeSafeIH casesSafe
+  | defaultMatch head scrutinee body matchForm notMacro notHole scrutineeSafe bodySafe
+      scrutineeSafeIH bodySafeIH =>
+      exact copyShapeAtAllFuels_of_defaultMatch macros copyOrigin holes head scrutinee body
+        matchForm notMacro notHole scrutineeSafeIH bodySafeIH
+  | zeroParameterLambda head result body lambdaForm notMacro notHole bodySafe bodySafeIH =>
+      exact copyShapeAtAllFuels_of_zeroParameterLambda macros copyOrigin holes head result
+        body lambdaForm notMacro notHole bodySafeIH
+  | emptyLet head body letForm notMacro notHole bodySafe bodySafeIH =>
+      exact copyShapeAtAllFuels_of_emptyLet macros copyOrigin holes head body letForm
+        notMacro notHole bodySafeIH
+  | ordinaryList items headSafe children childrenIH =>
+      exact copyShapeAtAllFuels_of_ordinaryList macros copyOrigin holes items
+        headSafe (copyShapesAtAllFuels_of_forall items childrenIH)
+  | macroCall head arguments known headNotHole children childrenIH =>
+      exact copyShapeAtAllFuels_of_macroCall macros copyOrigin holes head arguments
+        known headNotHole (copyShapesAtAllFuels_of_forall arguments childrenIH)
+
+inductive CaseRowsWithRankRelevantForRules (macros : List String) (copyOrigin : Nat)
+    (holes : Holes) (rules : List (Nat × Tree)) : List Tree → Prop where
+  | nil : CaseRowsWithRankRelevantForRules macros copyOrigin holes rules []
+  | default (body : Tree) (tail : List Tree) :
+      CopyRankRelevantForRules macros copyOrigin holes rules body →
+      CaseRowsWithRankRelevantForRules macros copyOrigin holes rules tail →
+      CaseRowsWithRankRelevantForRules macros copyOrigin holes rules
+        (.list [.list [], body] :: tail)
+  | pattern (constructor : Tree) (parameters : List Tree) (body : Tree)
+      (originalNames : List String) (tail : List Tree) :
+      patternNames parameters = some originalNames →
+      Lexical.distinctNames originalNames = true →
+      CopyRankRelevantForRules macros copyOrigin holes rules body →
+      CaseRowsWithRankRelevantForRules macros copyOrigin holes rules tail →
+      CaseRowsWithRankRelevantForRules macros copyOrigin holes rules
+        (.list [.list (constructor :: parameters), body] :: tail)
+
+
+mutual
+/- Recursive safety for ordinary syntax containing parameterized lambda
+   bodies, lets, and case-row bodies. -/
+inductive OrdinaryOrLambdaRankSafeTree (rules : List (Nat × Tree)) (holes : Holes) :
+    Tree → Prop where
+  | positional {tree : Tree} :
+      OrdinaryOrMacroCopySafeTree (macroNames rules) holes tree →
+      OrdinaryOrLambdaRankSafeTree rules holes tree
+  | lambda (head : Atom) (parameters : List Tree) (result body : Tree)
+      (originalNames : List String)
+      (templateForm : head.name = "lambda")
+      (notMacro : (macroNames rules).contains head.name = false)
+      (notHole : lookup head.name holes = none)
+      (noLambdaCandidates : targetsOfSignature head.name 3 0 rules = [])
+      (parameterNamesMatch : parameterNames parameters = some originalNames)
+      (parametersDistinct : Lexical.distinctNames originalNames = true)
+      (bodySafe : OrdinaryOrLambdaRankSafeTree rules holes body) :
+      OrdinaryOrLambdaRankSafeTree rules holes
+        (.list [.atom head, .list parameters, result, body])
+  | letRoot (head : Atom) (bindings : List Tree) (body : Tree)
+      (originalNames : List String)
+      (letForm : head.name = "let")
+      (notMacro : (macroNames rules).contains head.name = false)
+      (notHole : lookup head.name holes = none)
+      (noLetCandidates : targetsOfSignature head.name 2 0 rules = [])
+      (bindingNamesMatch : bindingNames bindings = some originalNames)
+      (bindingsDistinct : Lexical.distinctNames originalNames = true)
+      (bindingsRank : ∀ copyOrigin, BindingRowsWithRankRelevantForRules
+        (macroNames rules) copyOrigin holes rules bindings)
+      (bodySafe : OrdinaryOrLambdaRankSafeTree rules holes body) :
+      OrdinaryOrLambdaRankSafeTree rules holes
+        (.list [.atom head, .list bindings, body])
+  | matchRows (head : Atom) (scrutinee firstCase secondCase : Tree) (tail : List Tree)
+      (matchForm : head.name = "match")
+      (notMacro : (macroNames rules).contains head.name = false)
+      (notHole : lookup head.name holes = none)
+      (scrutineeSafe : OrdinaryOrLambdaRankSafeTree rules holes scrutinee)
+      (casesSafe : OrdinaryOrLambdaRankSafeCaseRows rules holes
+        (firstCase :: secondCase :: tail)) :
+      OrdinaryOrLambdaRankSafeTree rules holes
+        (.list (.atom head :: scrutinee :: firstCase :: secondCase :: tail))
+  | matchSingleRow (head : Atom) (scrutinee caseRow : Tree)
+      (matchForm : head.name = "match")
+      (notMacro : (macroNames rules).contains head.name = false)
+      (notHole : lookup head.name holes = none)
+      (scrutineeSafe : OrdinaryOrLambdaRankSafeTree rules holes scrutinee)
+      (caseSafe : OrdinaryOrLambdaRankSafeCaseRows rules holes [caseRow]) :
+      OrdinaryOrLambdaRankSafeTree rules holes
+        (.list [.atom head, scrutinee, caseRow])
+  | macroCall (head : Atom) (arguments : List Tree)
+      (knownMacro : (macroNames rules).contains head.name = true)
+      (headNotHole : lookup head.name holes = none)
+      (children : ∀ argument, argument ∈ arguments →
+        OrdinaryOrLambdaRankSafeTree rules holes argument) :
+      OrdinaryOrLambdaRankSafeTree rules holes
+        (.list (.atom head :: arguments))
+  | ordinaryListRank (items : List Tree)
+      (headSafe : counterNeutralListHead (macroNames rules) items = true)
+      (children : ∀ child, child ∈ items →
+        OrdinaryOrLambdaRankSafeTree rules holes child) :
+      OrdinaryOrLambdaRankSafeTree rules holes (.list items)
+  | fallbackListRank (items : List Tree)
+      (usesCopyMany : CopyListUsesCopyMany (macroNames rules) holes items)
+      (rootCandidatesSubbag : ∀ copyOrigin, CopyRootCandidatesSubbagForRules
+        (macroNames rules) copyOrigin holes rules items)
+      (children : ∀ child, child ∈ items →
+        OrdinaryOrLambdaRankSafeTree rules holes child) :
+      OrdinaryOrLambdaRankSafeTree rules holes (.list items)
+
+inductive OrdinaryOrLambdaRankSafeCaseRows (rules : List (Nat × Tree)) (holes : Holes) :
+    List Tree → Prop where
+  | nil : OrdinaryOrLambdaRankSafeCaseRows rules holes []
+  | default (body : Tree) (tail : List Tree)
+      (bodySafe : OrdinaryOrLambdaRankSafeTree rules holes body)
+      (tailSafe : OrdinaryOrLambdaRankSafeCaseRows rules holes tail) :
+      OrdinaryOrLambdaRankSafeCaseRows rules holes (.list [.list [], body] :: tail)
+  | pattern (constructor : Tree) (parameters : List Tree) (body : Tree)
+      (originalNames : List String) (tail : List Tree)
+      (namesMatch : patternNames parameters = some originalNames)
+      (namesDistinct : Lexical.distinctNames originalNames = true)
+      (bodySafe : OrdinaryOrLambdaRankSafeTree rules holes body)
+      (tailSafe : OrdinaryOrLambdaRankSafeCaseRows rules holes tail) :
+      OrdinaryOrLambdaRankSafeCaseRows rules holes
+        (.list [.list (constructor :: parameters), body] :: tail)
+end
+
+/-- A successful case scan supplies row syntax and binder parsing; supplying
+    rank-safe bodies then upgrades that syntactic evidence to the recursive
+    match-row safety family. -/
+theorem caseRows_toOrdinaryOrLambdaRankSafeCaseRows
+    {rules : List (Nat × Tree)} {holes : Holes} {rows : List Tree}
+    (shape : CaseRows rows)
+    (bodySafe : ∀ (pattern : List Tree) (body : Tree),
+      .list [.list pattern, body] ∈ rows →
+        OrdinaryOrLambdaRankSafeTree rules holes body) :
+    OrdinaryOrLambdaRankSafeCaseRows rules holes rows := by
+  induction shape with
+  | nil => exact .nil
+  | default body tail tailShape tailIH =>
+      exact .default body tail (bodySafe [] body (by simp))
+        (tailIH (by
+          intro pattern nextBody member
+          exact bodySafe pattern nextBody (List.mem_cons_of_mem _ member)))
+  | pattern constructor parameters body tail names namesMatch namesDistinct
+      tailShape tailIH =>
+      exact .pattern constructor parameters body names tail namesMatch namesDistinct
+        (bodySafe (constructor :: parameters) body (by simp))
+        (tailIH (by
+          intro pattern nextBody member
+          exact bodySafe pattern nextBody (List.mem_cons_of_mem _ member)))
+
+/-- Decompose a successful one-row `match` copy when the scrutinee is an
+    atom. List scrutinees use the existing default-match decomposition. -/
+private theorem rootOptionBind_some {α β : Type} {source : Option α}
+    {f : α → Option β} {result : β}
+    (accepted : source.bind f = some result) :
+    ∃ value, source = some value ∧ f value = some result := by
+  cases source with
+  | none => simp at accepted
+  | some value => exact ⟨value, rfl, accepted⟩
+
+theorem copyWithMacros_match_tree_single_row_parts
+    (macros : List String) (fuel origin fresh final : Nat) (holes : Holes)
+    (renames : Renames) (matchHead : Atom) (scrutinee caseRow copied : Tree)
+    (matchForm : matchHead.name = "match")
+    (notMacro : macros.contains matchHead.name = false)
+    (notHole : (lookup matchHead.name holes).isNone = true)
+    (accepted : copyWithMacros macros (fuel + 1) origin holes renames fresh
+      (.list [.atom matchHead, scrutinee, caseRow]) = some (copied, final)) :
+    ∃ copiedScrutinee afterScrutinee copiedCases,
+      (operations macros fuel).copy origin holes renames fresh scrutinee =
+        some (copiedScrutinee, afterScrutinee) ∧
+      (operations macros fuel).copyCases origin holes renames afterScrutinee [caseRow] =
+        some (copiedCases, final) ∧
+      copied = .list (.atom matchHead :: copiedScrutinee :: copiedCases) := by
+  cases scrutinee with
+  | list items =>
+      exact MacroTermination.copyWithMacros_match_default_parts macros fuel origin fresh final
+        holes renames matchHead items caseRow copied matchForm notMacro notHole accepted
+  | atom value =>
+      have notMacro' : macros.contains "match" = false := by
+        simpa [matchForm] using notMacro
+      have notHole' : (lookup "match" holes).isNone = true := by
+        simpa [matchForm] using notHole
+      have isMatch : named (.atom matchHead) "match" = true := by
+        change (matchHead.name == "match") = true
+        rw [matchForm]
+        decide
+      have notLet : named (.atom matchHead) "let" = false := by
+        change (matchHead.name == "let") = false
+        rw [matchForm]
+        decide
+      have notLambda : named (.atom matchHead) "lambda" = false := by
+        change (matchHead.name == "lambda") = false
+        rw [matchForm]
+        decide
+      have raw : (do
+          let (copiedScrutinee, afterScrutinee) ←
+            (operations macros fuel).copy origin holes renames fresh (.atom value)
+          let (copiedCases, afterCases) ←
+            (operations macros fuel).copyCases origin holes renames afterScrutinee [caseRow]
+          pure (Tree.list (Tree.atom matchHead :: copiedScrutinee :: copiedCases), afterCases)) =
+            some (copied, final) := by
+        simpa [copyWithMacros, operations, matchForm, notMacro', notHole', isMatch,
+          notLet, notLambda] using accepted
+      obtain ⟨scrutineePair, scrutineeAccepted, casesResult⟩ := rootOptionBind_some raw
+      rcases scrutineePair with ⟨copiedScrutinee, afterScrutinee⟩
+      obtain ⟨casesPair, casesAccepted, outputAccepted⟩ := rootOptionBind_some casesResult
+      rcases casesPair with ⟨copiedCases, afterCases⟩
+      have outputEq : (Tree.list (Tree.atom matchHead :: copiedScrutinee :: copiedCases),
+          afterCases) = (copied, final) := by
+        simpa using outputAccepted
+      rcases Prod.mk.inj outputEq with ⟨copiedEq, finalEq⟩
+      subst finalEq
+      exact ⟨copiedScrutinee, afterScrutinee, copiedCases, scrutineeAccepted,
+        casesAccepted, copiedEq.symm⟩
+
+/-- Successful copying of a nonempty match row list implies that every row
+    has the default or pattern syntax accepted by the case copier. -/
+theorem RootExpansionEvidence.match_case_rows_valid_of_copied
+    {rules : List (Nat × Tree)} {copyFuel fresh final : Nat}
+    {input output : Tree}
+    (graph : CheckedMacroGraph rules)
+    (evidence : RootExpansionEvidence rules (copyFuel + 1) fresh input output final)
+    (head : Atom) (scrutinee firstCase : Tree) (tail : List Tree)
+    (templateShape : evidence.template =
+      .list (.atom head :: scrutinee :: firstCase :: tail))
+    (matchForm : head.name = "match")
+    (notMacro : (macroNames rules).contains head.name = false)
+    (notHole : lookup head.name evidence.holes = none) :
+    CaseRows (firstCase :: tail) := by
+  have accepted := evidence.copied
+  rw [templateShape] at accepted
+  cases tail with
+  | nil =>
+      obtain ⟨_copiedScrutinee, afterScrutinee, copiedCases,
+          _scrutineeAccepted, casesAccepted, _shape⟩ :=
+        copyWithMacros_match_tree_single_row_parts (macroNames rules) copyFuel
+          evidence.origin fresh final evidence.holes [] head scrutinee firstCase output
+          matchForm notMacro (by simp [notHole]) accepted
+      exact MacroTermination.copyCasesWithMacros_success_caseRows
+        (macroNames rules) copyFuel evidence.origin evidence.holes [] afterScrutinee
+        [firstCase] copiedCases final (by
+          simpa [copyCasesWithMacros] using casesAccepted)
+  | cons second rest =>
+      obtain ⟨_copiedScrutinee, afterScrutinee, copiedCases,
+          _scrutineeAccepted, casesAccepted, _shape⟩ :=
+        MacroTermination.copyWithMacros_match_tree_cases_parts (macroNames rules)
+          copyFuel evidence.origin fresh final evidence.holes [] head scrutinee
+          firstCase second rest output matchForm notMacro (by simp [notHole]) accepted
+      exact MacroTermination.copyCasesWithMacros_success_caseRows
+        (macroNames rules) copyFuel evidence.origin evidence.holes [] afterScrutinee
+        (firstCase :: second :: rest) copiedCases final (by
+          simpa [copyCasesWithMacros] using casesAccepted)
+
+theorem OrdinaryOrLambdaRankSafeTree.caseRowBody
+    {rules : List (Nat × Tree)} {holes : Holes} {pattern : List Tree} {body : Tree}
+    (safe : OrdinaryOrLambdaRankSafeTree rules holes (.list [.list pattern, body])) :
+    OrdinaryOrLambdaRankSafeTree rules holes body := by
+  cases safe with
+  | positional inner =>
+      cases inner with
+      | ordinaryList items _ children => exact .positional (children body (by simp))
+  | ordinaryListRank items _ children => exact children body (by simp)
+  | fallbackListRank items _ _ children => exact children body (by simp)
+
+def MatchDefaultRootCopyFacts.of_ordinaryOrMacroChildren
+    {rules : List (Nat × Tree)} {copyFuel fresh final : Nat}
+    {input output : Tree}
+    (evidence : RootExpansionEvidence rules (copyFuel + 1) fresh input output final)
+    (head : Atom) (scrutinee body : Tree)
+    (templateShape : evidence.template =
+      .list [.atom head, scrutinee, .list [.list [], body]])
+    (matchForm : head.name = "match")
+    (notMacro : (macroNames rules).contains head.name = false)
+    (notHole : (lookup head.name evidence.holes).isNone = true)
+    (scrutineeSafe : OrdinaryOrMacroCopySafeTree (macroNames rules) evidence.holes
+      scrutinee)
+    (bodySafe : OrdinaryOrMacroCopySafeTree (macroNames rules) evidence.holes body)
+    (parsed : MacroTermination.parameters evidence.rule =
+      some (evidence.holes.map Prod.fst, evidence.template)) :
+    MatchDefaultRootCopyFacts evidence := by
+  exact ⟨head, scrutinee, body, templateShape, matchForm, notMacro, notHole,
+    scrutineeSafe.toCopyShapesAtAllFuels (copyOrigin := evidence.origin),
+    bodySafe.toCopyShapesAtAllFuels (copyOrigin := evidence.origin), parsed⟩
+
+inductive OrdinaryOrMacroBindingRowsSafe (macros : List String) (holes : Holes) :
+    List Tree → Prop where
+  | nil : OrdinaryOrMacroBindingRowsSafe macros holes []
+  | cons (name : Atom) (annotation value : Tree) (tail : List Tree)
+      (valueSafe : OrdinaryOrMacroCopySafeTree macros holes value)
+      (tailSafe : OrdinaryOrMacroBindingRowsSafe macros holes tail) :
+      OrdinaryOrMacroBindingRowsSafe macros holes
+        (.list [.list [.atom name, annotation], value] :: tail)
+
+theorem OrdinaryOrMacroBindingRowsSafe.toBindingRowsWithCopyShapes
+    {macros : List String} {copyOrigin : Nat} {holes : Holes}
+    {bindings : List Tree} (safe : OrdinaryOrMacroBindingRowsSafe macros holes bindings) :
+    BindingRowsWithCopyShapes macros copyOrigin holes bindings := by
+  induction safe with
+  | nil => exact .nil
+  | @cons name annotation value tail valueSafe tailSafe tailIH =>
+      exact .cons name annotation value tail valueSafe.toCopyShapesAtAllFuels tailIH
+
+inductive OrdinaryOrMacroDefaultRowsSafe (macros : List String) (holes : Holes) :
+    List Tree → Prop where
+  | nil : OrdinaryOrMacroDefaultRowsSafe macros holes []
+  | cons (body : Tree) (tail : List Tree)
+      (bodySafe : OrdinaryOrMacroCopySafeTree macros holes body)
+      (tailSafe : OrdinaryOrMacroDefaultRowsSafe macros holes tail) :
+      OrdinaryOrMacroDefaultRowsSafe macros holes
+        (.list [.list [], body] :: tail)
+
+theorem OrdinaryOrMacroDefaultRowsSafe.toDefaultRowsWithCopyShapes
+    {macros : List String} {copyOrigin : Nat} {holes : Holes}
+    {rows : List Tree} (safe : OrdinaryOrMacroDefaultRowsSafe macros holes rows) :
+    DefaultRowsWithCopyShapes macros copyOrigin holes rows := by
+  induction safe with
+  | nil => exact .nil
+  | @cons body tail bodySafe tailSafe tailIH =>
+      exact .cons body tail bodySafe.toCopyShapesAtAllFuels tailIH
+
+/-- Assemble lambda root facts when the body belongs to the recursive
+    ordinary-or-macro grammar. Binder parsing, distinctness, and head
+    dispatch conditions remain explicit; the recursive body shape follows
+    from the syntax induction above. -/
+def LambdaRootCopyFacts.of_ordinaryOrMacroBody
+    {rules : List (Nat × Tree)} {copyFuel fresh final : Nat}
+    {input output : Tree}
+    (evidence : RootExpansionEvidence rules (copyFuel + 1) fresh input output final)
+    (head : Atom) (parameters : List Tree) (resultExpr body : Tree)
+    (originalNames : List String)
+    (templateShape : evidence.template =
+      .list [.atom head, .list parameters, resultExpr, body])
+    (lambdaForm : head.name = "lambda")
+    (notMacro : (macroNames rules).contains head.name = false)
+    (notHole : (lookup head.name evidence.holes).isNone = true)
+    (noLambdaCandidates : targetsOfSignature head.name 3 0 rules = [])
+    (parameterNamesMatch : parameterNames parameters = some originalNames)
+    (parametersDistinct : Lexical.distinctNames originalNames = true)
+    (bodySafe : OrdinaryOrMacroCopySafeTree (macroNames rules) evidence.holes body)
+    (generatedNamesAvoid : GeneratedBinderNamesAvoidRules rules)
+    (parsed : MacroTermination.parameters evidence.rule =
+      some (evidence.holes.map Prod.fst, evidence.template)) :
+    LambdaRootCopyFacts evidence := by
+  exact ⟨head, parameters, resultExpr, body, originalNames, templateShape,
+    lambdaForm, notMacro, notHole, noLambdaCandidates, parameterNamesMatch,
+    parametersDistinct, bodySafe.toCopyShapesAtAllFuels (copyOrigin := evidence.origin),
+    parsed⟩
+
 structure MacroCallRootShapeCopyFacts {rules : List (Nat × Tree)}
     {copyFuel fresh final : Nat} {input output : Tree}
     (evidence : RootExpansionEvidence rules (copyFuel + 1) fresh input output final) where
@@ -3471,6 +5097,21 @@ structure MacroCallRootShapeCopyFacts {rules : List (Nat × Tree)}
     evidence.holes arguments
   parsed : MacroTermination.parameters evidence.rule =
     some (evidence.holes.map Prod.fst, evidence.template)
+
+def MacroCallRootShapeCopyFacts.of_counterNeutralArguments
+    {rules : List (Nat × Tree)} {copyFuel fresh final : Nat}
+    {input output : Tree}
+    (evidence : RootExpansionEvidence rules (copyFuel + 1) fresh input output final)
+    (head : Atom) (arguments : List Tree)
+    (templateShape : evidence.template = .list (.atom head :: arguments))
+    (knownMacro : (macroNames rules).contains head.name = true)
+    (headNotHole : lookup head.name evidence.holes = none)
+    (argumentsSafe : CounterNeutralTrees (macroNames rules) arguments)
+    (parsed : MacroTermination.parameters evidence.rule =
+      some (evidence.holes.map Prod.fst, evidence.template)) :
+    MacroCallRootShapeCopyFacts evidence := by
+  exact ⟨head, arguments, templateShape, knownMacro, headNotHole,
+    CounterNeutralTrees.toCopyShapesAtAllFuels argumentsSafe, parsed⟩
 
 /-- The macro-root rank block can use arbitrary per-argument copy-shape
     proofs, so nested call expressions are admitted without assuming the
@@ -3723,6 +5364,35 @@ inductive CaseRowsWithCopyShapes (macros : List String) (copyOrigin : Nat)
       CaseRowsWithCopyShapes macros copyOrigin holes
         (.list [.list (constructor :: parameters), body] :: tail)
 
+inductive OrdinaryOrMacroCaseRowsSafe (macros : List String) (holes : Holes) :
+    List Tree → Prop where
+  | nil : OrdinaryOrMacroCaseRowsSafe macros holes []
+  | default (body : Tree) (tail : List Tree)
+      (bodySafe : OrdinaryOrMacroCopySafeTree macros holes body)
+      (tailSafe : OrdinaryOrMacroCaseRowsSafe macros holes tail) :
+      OrdinaryOrMacroCaseRowsSafe macros holes (.list [.list [], body] :: tail)
+  | pattern (constructor : Tree) (parameters : List Tree) (body : Tree)
+      (originalNames : List String) (tail : List Tree)
+      (namesMatch : patternNames parameters = some originalNames)
+      (namesDistinct : Lexical.distinctNames originalNames = true)
+      (bodySafe : OrdinaryOrMacroCopySafeTree macros holes body)
+      (tailSafe : OrdinaryOrMacroCaseRowsSafe macros holes tail) :
+      OrdinaryOrMacroCaseRowsSafe macros holes
+        (.list [.list (constructor :: parameters), body] :: tail)
+
+theorem OrdinaryOrMacroCaseRowsSafe.toCaseRowsWithCopyShapes
+    {macros : List String} {copyOrigin : Nat} {holes : Holes}
+    {rows : List Tree} (safe : OrdinaryOrMacroCaseRowsSafe macros holes rows) :
+    CaseRowsWithCopyShapes macros copyOrigin holes rows := by
+  induction safe with
+  | nil => exact .nil
+  | @default body tail bodySafe tailSafe tailIH =>
+      exact .default body tail bodySafe.toCopyShapesAtAllFuels tailIH
+  | @pattern constructor parameters body originalNames tail namesMatch namesDistinct
+      bodySafe tailSafe tailIH =>
+      exact .pattern constructor parameters body originalNames tail namesMatch namesDistinct
+        bodySafe.toCopyShapesAtAllFuels tailIH
+
 /-- Case rows whose bodies carry only the rank relevant copy facts. This
     permits binder and special form output in bodies while preserving the
     structural pattern information needed by `copyCasesWithMacros`. -/
@@ -3742,6 +5412,38 @@ inductive CaseRowsWithRankRelevantCopies (macros : List String) (copyOrigin : Na
       CaseRowsWithRankRelevantCopies macros copyOrigin holes tail →
       CaseRowsWithRankRelevantCopies macros copyOrigin holes
         (.list [.list (constructor :: parameters), body] :: tail)
+
+theorem CaseRowsWithRankRelevantCopies.toCaseRowsWithRankRelevantForRules
+    {macros : List String} {copyOrigin : Nat} {holes : Holes}
+    {rules : List (Nat × Tree)} {source : List Tree}
+    (safe : CaseRowsWithRankRelevantCopies macros copyOrigin holes source) :
+    CaseRowsWithRankRelevantForRules macros copyOrigin holes rules source := by
+  induction safe with
+  | nil => exact .nil
+  | @default body tail bodyRank tailSafe tailIH =>
+      exact .default body tail (copyRankRelevantForRules_of_atAllFuels bodyRank) tailIH
+  | @pattern constructor parameters body originalNames tail namesMatch namesDistinct
+      bodyRank tailSafe tailIH =>
+      exact .pattern constructor parameters body originalNames tail namesMatch namesDistinct
+        (copyRankRelevantForRules_of_atAllFuels bodyRank) tailIH
+
+theorem CounterNeutralCaseRows.toCaseRowsWithRankRelevantCopies
+    {macros : List String} {copyOrigin : Nat} {holes : Holes} {source : List Tree}
+    (safe : CounterNeutralCaseRows macros source) :
+    CaseRowsWithRankRelevantCopies macros copyOrigin holes source := by
+  induction safe with
+  | nil => exact .nil
+  | @default body tail bodySafe tailSafe tailRows =>
+      refine .default body tail ?_ tailRows
+      exact copyRankRelevantAtAllFuels_of_copyShapeAtAllFuels macros copyOrigin holes body
+        (copyShapeAtAllFuels_of_counterNeutral macros copyOrigin holes body bodySafe)
+
+  | @pattern constructor parameters body originalNames tail namesMatch namesDistinct
+      bodySafe tailSafe tailRows =>
+      refine .pattern constructor parameters body originalNames tail namesMatch namesDistinct
+        ?_ tailRows
+      exact copyRankRelevantAtAllFuels_of_copyShapeAtAllFuels macros copyOrigin holes body
+        (copyShapeAtAllFuels_of_counterNeutral macros copyOrigin holes body bodySafe)
 
 theorem CounterNeutralCaseRows.toCaseRowsWithCopyShapes
     {macros : List String} {copyOrigin : Nat} {holes : Holes} {source : List Tree}
@@ -3997,6 +5699,105 @@ theorem copyCasesWithMacros_rankRelevant_caseRows_frontier_subbag
           · simpa [callsFrontierMany] using ListSubbag.append rowSubbag tailFacts.1
           · simp [tailFacts.2]
 
+theorem copyCasesWithMacros_rankRelevantForRules_caseRows_frontier_subbag
+    (macros : List String) (rules : List (Nat × Tree))
+    (copyOrigin : Nat) (fuel : Nat) (holes : Holes) (renames : Renames)
+    (fresh : Nat) (source copied : List Tree) (final : Nat)
+    (safe : CaseRowsWithRankRelevantForRules macros copyOrigin holes rules source)
+    (noHoles : NoHoleOccurrence (holes.map Prod.fst) (.list source))
+    (generatedNamesAvoid : GeneratedBinderNamesAvoidRules rules)
+    (renamesBinderForm : RenameValuesHaveBinderForm renames)
+    (accepted : copyCasesWithMacros macros fuel copyOrigin holes renames fresh source =
+      some (copied, final)) :
+    ListSubbag (callsFrontierMany rules copied) (callsFrontierMany rules source) ∧
+      copied.length = source.length := by
+  induction fuel generalizing holes renames fresh source copied final with
+  | zero => simp [copyCasesWithMacros, operations] at accepted
+  | succ fuel ih =>
+      cases safe with
+      | nil =>
+          simp [copyCasesWithMacros, operations] at accepted
+          obtain ⟨copiedEq, _finalEq⟩ := accepted
+          subst copied
+          exact ⟨.nil [], rfl⟩
+      | @default body tail bodyRank tailSafe =>
+          obtain ⟨copiedBody, afterBody, copiedTail, bodyAccepted, tailAccepted,
+              copiedCasesEq⟩ :=
+            MacroTermination.copyCasesWithMacros_default_parts macros fuel copyOrigin fresh
+              final holes renames body tail copied accepted
+          have bodyNoHoles : NoHoleOccurrence (holes.map Prod.fst) body := by
+            intro atom occurs holeMember
+            exact noHoles atom
+              (.inList (List.mem_cons_self _ _)
+                (.inList (List.mem_cons_of_mem _ (List.mem_cons_self _ _)) occurs))
+              holeMember
+          have bodyFacts := bodyRank generatedNamesAvoid fuel renames fresh
+            copiedBody afterBody renamesBinderForm bodyNoHoles
+            (by simpa [copyWithMacros] using bodyAccepted)
+          have emptyPatternFrontier : callsFrontier rules (.list []) = [] := by
+            apply callsFrontier_eq_of_success rules (.list []) 2 []
+            simp [calls, callOperations]
+          have rowSubbag : ListSubbag
+              (callsFrontier rules (.list [.list [], copiedBody]))
+              (callsFrontier rules (.list [.list [], body])) := by
+            rw [callsFrontier_list_eq_rootCandidates_append_frontierMany,
+              callsFrontier_list_eq_rootCandidates_append_frontierMany]
+            simpa [callsRootCandidates, callsFrontierMany, emptyPatternFrontier]
+              using bodyFacts.2
+          have tailNoHoles : NoHoleOccurrence (holes.map Prod.fst) (.list tail) := by
+            intro atom occurs holeMember
+            cases occurs with
+            | inList member nested =>
+                exact noHoles atom (.inList (List.mem_cons_of_mem _ member) nested)
+                  holeMember
+          have tailFacts := ih holes renames afterBody tail copiedTail final tailSafe
+            tailNoHoles renamesBinderForm
+            (by simpa [copyCasesWithMacros] using tailAccepted)
+          rw [copiedCasesEq]
+          refine ⟨?_, ?_⟩
+          · simpa [callsFrontierMany] using ListSubbag.append rowSubbag tailFacts.1
+          · simp [tailFacts.2]
+      | @pattern constructor parameters body originalNames tail namesMatch namesDistinct
+          bodyRank tailSafe =>
+          obtain ⟨copiedParameters, localNames, afterPattern, copiedBody, afterBody,
+              copiedTail, patternAccepted, bodyAccepted, tailAccepted, copiedCasesEq⟩ :=
+            MacroTermination.copyCasesWithMacros_pattern_parts macros fuel copyOrigin fresh
+              final holes renames constructor parameters body tail copied originalNames
+              namesMatch namesDistinct accepted
+          have patternCopies := copyPatternWithMacros_shapePreserving macros copyOrigin
+            fuel holes renames fresh parameters copiedParameters localNames afterPattern
+            (by simpa [copyPatternWithMacros] using patternAccepted)
+          have patternShape := patternCopies.output_atoms_and_length
+          have localNamesBinderForm := copyPatternWithMacros_success_preserves_binderForm
+            macros fuel holes renames fresh parameters copiedParameters localNames afterPattern
+            renamesBinderForm (by simpa [copyPatternWithMacros] using patternAccepted)
+          have bodyNoHoles : NoHoleOccurrence (holes.map Prod.fst) body := by
+            intro atom occurs holeMember
+            exact noHoles atom
+              (.inList (List.mem_cons_self _ _)
+                (.inList (List.mem_cons_of_mem _ (List.mem_cons_self _ _)) occurs))
+              holeMember
+          have bodyFacts := bodyRank generatedNamesAvoid fuel localNames
+            afterPattern copiedBody afterBody localNamesBinderForm bodyNoHoles
+            (by simpa [copyWithMacros] using bodyAccepted)
+          have rowSubbag := callsFrontier_pattern_case_row_subbag rules constructor
+            parameters copiedParameters body copiedBody
+            (patternNames_sound_atoms parameters originalNames namesMatch)
+            patternShape.1 patternShape.2 bodyFacts.2
+          have tailNoHoles : NoHoleOccurrence (holes.map Prod.fst) (.list tail) := by
+            intro atom occurs holeMember
+            cases occurs with
+            | inList member nested =>
+                exact noHoles atom
+                  (.inList (List.mem_cons_of_mem _ member) nested) holeMember
+          have tailFacts := ih holes renames afterBody tail copiedTail final tailSafe
+            tailNoHoles renamesBinderForm
+            (by simpa [copyCasesWithMacros] using tailAccepted)
+          rw [copiedCasesEq]
+          refine ⟨?_, ?_⟩
+          · simpa [callsFrontierMany] using ListSubbag.append rowSubbag tailFacts.1
+          · simp [tailFacts.2]
+
 theorem RootExpansionEvidence.match_case_rows_output_frontier_subbag_at_split
     {rules : List (Nat × Tree)} (graph : CheckedMacroGraph rules)
     {copyFuel fresh final : Nat} {rootInput rootOutput : Tree}
@@ -4220,6 +6021,112 @@ theorem RootExpansionEvidence.match_case_rows_output_frontier_subbag_at_split_ra
   rw [childrenEq]
   exact outputWithLiteralSuffix
 
+
+theorem RootExpansionEvidence.match_case_rows_output_frontier_subbag_at_split_rankRelevantForRules
+    {rules : List (Nat × Tree)} (graph : CheckedMacroGraph rules)
+    {copyFuel fresh final : Nat} {rootInput rootOutput : Tree}
+    (evidence : RootExpansionEvidence rules (copyFuel + 1) fresh
+      rootInput rootOutput final)
+    (head : Atom) (scrutinee : Tree) (firstCase secondCase : Tree) (tail : List Tree)
+    (templateShape : evidence.template =
+      .list (.atom head :: scrutinee :: firstCase :: secondCase :: tail))
+    (matchForm : head.name = "match")
+    (notMacro : (macroNames rules).contains head.name = false)
+    (notHole : (lookup head.name evidence.holes).isNone = true)
+    (scrutineeRank : CopyRankRelevantForRules (macroNames rules) evidence.origin
+      evidence.holes rules scrutinee)
+    (casesSafe : CaseRowsWithRankRelevantForRules (macroNames rules) evidence.origin
+      evidence.holes rules (firstCase :: secondCase :: tail))
+    (generatedNamesAvoid : GeneratedBinderNamesAvoidRules rules)
+    (beforeRows afterRows : List (Nat × Tree))
+    (split : rules = beforeRows ++ (evidence.origin, evidence.rule) :: afterRows)
+    (parsed : parameters evidence.rule =
+      some (evidence.holes.map Prod.fst, evidence.template)) :
+    ListSubbag (callsFrontier rules rootOutput)
+      (staticChildren graph.edges beforeRows.length) := by
+  obtain ⟨dependencies, dependencyCheck, childrenEq⟩ :=
+    graph.rule_staticChildren_at_split beforeRows afterRows evidence.origin
+      evidence.rule (evidence.holes.map Prod.fst) evidence.template split parsed
+  have noTemplateHoles : NoHoleOccurrence (evidence.holes.map Prod.fst)
+      evidence.template := by
+    intro atom occurs holeMember
+    exact graph.no_template_hole_occurrence evidence.origin evidence.rule
+      (evidence.holes.map Prod.fst) evidence.template evidence.member parsed
+      atom occurs holeMember
+  have scrutineeNoHoles : NoHoleOccurrence (evidence.holes.map Prod.fst) scrutinee := by
+    intro atom occurs holeMember
+    apply noTemplateHoles atom (by
+      rw [templateShape]
+      exact .inList (by simp) occurs) holeMember
+  have casesNoHoles : NoHoleOccurrence (evidence.holes.map Prod.fst)
+      (.list (firstCase :: secondCase :: tail)) := by
+    intro atom occurs holeMember
+    cases occurs with
+    | inList member nested =>
+        exact noTemplateHoles atom (by
+          rw [templateShape]
+          exact .inList
+            (List.mem_cons_of_mem _ (List.mem_cons_of_mem _ member)) nested) holeMember
+  obtain ⟨copiedScrutinee, afterScrutinee, copiedCases,
+      scrutineeAccepted, casesAccepted, outputShape⟩ :=
+    MacroTermination.copyWithMacros_match_tree_cases_parts (macroNames rules) copyFuel
+      evidence.origin fresh final evidence.holes [] head scrutinee firstCase secondCase tail
+      rootOutput matchForm notMacro notHole (by simpa [templateShape] using evidence.copied)
+  have emptyBinderForm : RenameValuesHaveBinderForm [] := by
+    intro key replacement found
+    simp [lookup] at found
+  have scrutineeFacts := scrutineeRank generatedNamesAvoid copyFuel [] fresh
+    copiedScrutinee afterScrutinee emptyBinderForm scrutineeNoHoles
+    (by simpa [copyWithMacros] using scrutineeAccepted)
+  obtain ⟨casesSubbag, casesLength⟩ :=
+    copyCasesWithMacros_rankRelevantForRules_caseRows_frontier_subbag
+      (macroNames rules) rules evidence.origin copyFuel evidence.holes [] afterScrutinee
+      (firstCase :: secondCase :: tail) copiedCases final casesSafe casesNoHoles
+      generatedNamesAvoid emptyBinderForm
+      (by simpa [copyCasesWithMacros] using casesAccepted)
+  have headFrontier : callsFrontier rules (.atom head) = [] := by
+    apply callsFrontier_eq_of_success rules (.atom head) 1 []
+    simp [calls, callOperations]
+  have rootCandidatesEq :
+      callsRootCandidates rules [] (.atom head :: copiedScrutinee :: copiedCases) =
+        callsRootCandidates rules [] (.atom head :: scrutinee :: firstCase :: secondCase :: tail) := by
+    simp [callsRootCandidates, casesLength]
+  have sourceFrontier : callsFrontier rules evidence.template =
+      callsRootCandidates rules [] (.atom head :: scrutinee :: firstCase :: secondCase :: tail) ++
+        callsFrontier rules scrutinee ++
+          callsFrontierMany rules (firstCase :: secondCase :: tail) := by
+    rw [templateShape, callsFrontier_list_eq_rootCandidates_append_frontierMany]
+    simp [callsFrontierMany, headFrontier, List.append_assoc]
+  have outputFrontier : callsFrontier rules rootOutput =
+      callsRootCandidates rules [] (.atom head :: copiedScrutinee :: copiedCases) ++
+        callsFrontier rules copiedScrutinee ++ callsFrontierMany rules copiedCases := by
+    rw [outputShape, callsFrontier_list_eq_rootCandidates_append_frontierMany]
+    simp [callsFrontierMany, headFrontier, List.append_assoc]
+  have outputSubbagTemplate : ListSubbag (callsFrontier rules rootOutput)
+      (callsFrontier rules evidence.template) := by
+    rw [outputFrontier, sourceFrontier, rootCandidatesEq]
+    simpa [List.append_assoc] using ListSubbag.append
+      (ListSubbag.refl (callsRootCandidates rules []
+        (.atom head :: scrutinee :: firstCase :: secondCase :: tail)))
+      (ListSubbag.append scrutineeFacts.2 casesSubbag)
+  have templateCallsNoHoles := (calls_ignore_absent_holes graph.graphFuel).1 rules
+    (evidence.holes.map Prod.fst) evidence.template noTemplateHoles
+  have templateAccepted : calls graph.graphFuel rules [] evidence.template =
+      some dependencies := by
+    calc
+      calls graph.graphFuel rules [] evidence.template =
+          calls graph.graphFuel rules (evidence.holes.map Prod.fst) evidence.template :=
+        templateCallsNoHoles.symm
+      _ = some dependencies := dependencyCheck
+  have templateFrontierEq := callsFrontier_eq_of_success rules evidence.template
+    graph.graphFuel dependencies templateAccepted
+  rw [templateFrontierEq] at outputSubbagTemplate
+  have outputWithLiteralSuffix : ListSubbag (callsFrontier rules rootOutput)
+      (dependencies ++ rootLiteralAtomTargets rules (evidence.holes.map Prod.fst)
+        evidence.template) := ListSubbag.append_suffix outputSubbagTemplate
+  rw [childrenEq]
+  exact outputWithLiteralSuffix
+
 structure MatchDefaultCasesRootCopyFacts {rules : List (Nat × Tree)}
     {copyFuel fresh final : Nat} {input output : Tree}
     (evidence : RootExpansionEvidence rules (copyFuel + 1) fresh input output final) where
@@ -4239,6 +6146,51 @@ structure MatchDefaultCasesRootCopyFacts {rules : List (Nat × Tree)}
     (firstCase :: secondCase :: tail)
   parsed : parameters evidence.rule =
     some (evidence.holes.map Prod.fst, evidence.template)
+
+def MatchDefaultCasesRootCopyFacts.of_counterNeutralRows
+    {rules : List (Nat × Tree)} {copyFuel fresh final : Nat}
+    {input output : Tree}
+    (evidence : RootExpansionEvidence rules (copyFuel + 1) fresh input output final)
+    (head : Atom) (scrutineeItems : List Tree)
+    (firstCase secondCase : Tree) (tail : List Tree)
+    (templateShape : evidence.template =
+      .list (.atom head :: .list scrutineeItems :: firstCase :: secondCase :: tail))
+    (matchForm : head.name = "match")
+    (notMacro : (macroNames rules).contains head.name = false)
+    (notHole : (lookup head.name evidence.holes).isNone = true)
+    (scrutineeShapeAll : CopyShapeAtAllFuels (macroNames rules) evidence.origin
+      evidence.holes (.list scrutineeItems))
+    (casesSafe : CounterNeutralDefaultCases (macroNames rules)
+      (firstCase :: secondCase :: tail))
+    (parsed : parameters evidence.rule =
+      some (evidence.holes.map Prod.fst, evidence.template)) :
+    MatchDefaultCasesRootCopyFacts evidence := by
+  exact ⟨head, scrutineeItems, firstCase, secondCase, tail, templateShape,
+    matchForm, notMacro, notHole, scrutineeShapeAll,
+    casesSafe.toDefaultRowsWithCopyShapes, parsed⟩
+
+def MatchDefaultCasesRootCopyFacts.of_ordinaryOrMacroChildren
+    {rules : List (Nat × Tree)} {copyFuel fresh final : Nat}
+    {input output : Tree}
+    (evidence : RootExpansionEvidence rules (copyFuel + 1) fresh input output final)
+    (head : Atom) (scrutineeItems : List Tree)
+    (firstCase secondCase : Tree) (tail : List Tree)
+    (templateShape : evidence.template =
+      .list (.atom head :: .list scrutineeItems :: firstCase :: secondCase :: tail))
+    (matchForm : head.name = "match")
+    (notMacro : (macroNames rules).contains head.name = false)
+    (notHole : (lookup head.name evidence.holes).isNone = true)
+    (scrutineeSafe : OrdinaryOrMacroCopySafeTree (macroNames rules) evidence.holes
+      (.list scrutineeItems))
+    (casesSafe : OrdinaryOrMacroDefaultRowsSafe (macroNames rules) evidence.holes
+      (firstCase :: secondCase :: tail))
+    (parsed : MacroTermination.parameters evidence.rule =
+      some (evidence.holes.map Prod.fst, evidence.template)) :
+    MatchDefaultCasesRootCopyFacts evidence := by
+  exact ⟨head, scrutineeItems, firstCase, secondCase, tail, templateShape,
+    matchForm, notMacro, notHole,
+    scrutineeSafe.toCopyShapesAtAllFuels (copyOrigin := evidence.origin),
+    casesSafe.toDefaultRowsWithCopyShapes, parsed⟩
 
 theorem CStep.frontier_block_of_match_default_cases_root_conditions
     {rules : List (Nat × Tree)} {source target : ExpansionState}
@@ -4316,6 +6268,77 @@ structure MatchCaseRowsRootCopyFacts {rules : List (Nat × Tree)}
   parsed : parameters evidence.rule =
     some (evidence.holes.map Prod.fst, evidence.template)
 
+def MatchCaseRowsRootCopyFacts.of_counterNeutralRows
+    {rules : List (Nat × Tree)} {copyFuel fresh final : Nat}
+    {input output : Tree}
+    (evidence : RootExpansionEvidence rules (copyFuel + 1) fresh input output final)
+    (head : Atom) (scrutinee firstCase secondCase : Tree) (tail : List Tree)
+    (templateShape : evidence.template =
+      .list (.atom head :: scrutinee :: firstCase :: secondCase :: tail))
+    (matchForm : head.name = "match")
+    (notMacro : (macroNames rules).contains head.name = false)
+    (notHole : (lookup head.name evidence.holes).isNone = true)
+    (scrutineeShapeAll : CopyShapeAtAllFuels (macroNames rules) evidence.origin
+      evidence.holes scrutinee)
+    (casesSafe : CounterNeutralCaseRows (macroNames rules)
+      (firstCase :: secondCase :: tail))
+    (generatedNamesAvoid : GeneratedBinderNamesAvoidRules rules)
+    (parsed : parameters evidence.rule =
+      some (evidence.holes.map Prod.fst, evidence.template)) :
+    MatchCaseRowsRootCopyFacts evidence := by
+  exact ⟨head, scrutinee, firstCase, secondCase, tail, templateShape, matchForm,
+    notMacro, notHole, scrutineeShapeAll,
+    casesSafe.toCaseRowsWithCopyShapes, generatedNamesAvoid, parsed⟩
+
+/-- Assemble the match-row root certificate from neutral child syntax. This
+    derives both recursive shape obligations (scrutinee and case bodies) by
+    induction, leaving only the root dispatch, parsed-rule, and generated-name
+    premises explicit. -/
+def MatchCaseRowsRootCopyFacts.of_counterNeutralChildren
+    {rules : List (Nat × Tree)} {copyFuel fresh final : Nat}
+    {input output : Tree}
+    (evidence : RootExpansionEvidence rules (copyFuel + 1) fresh input output final)
+    (head : Atom) (scrutinee firstCase secondCase : Tree) (tail : List Tree)
+    (templateShape : evidence.template =
+      .list (.atom head :: scrutinee :: firstCase :: secondCase :: tail))
+    (matchForm : head.name = "match")
+    (notMacro : (macroNames rules).contains head.name = false)
+    (notHole : (lookup head.name evidence.holes).isNone = true)
+    (scrutineeSafe : CounterNeutralTree (macroNames rules) scrutinee)
+    (casesSafe : CounterNeutralCaseRows (macroNames rules)
+      (firstCase :: secondCase :: tail))
+    (generatedNamesAvoid : GeneratedBinderNamesAvoidRules rules)
+    (parsed : parameters evidence.rule =
+      some (evidence.holes.map Prod.fst, evidence.template)) :
+    MatchCaseRowsRootCopyFacts evidence := by
+  refine ⟨head, scrutinee, firstCase, secondCase, tail, templateShape, matchForm,
+    notMacro, notHole, ?_, casesSafe.toCaseRowsWithCopyShapes, generatedNamesAvoid,
+    parsed⟩
+  exact copyShapeAtAllFuels_of_counterNeutral (macroNames rules) evidence.origin
+    evidence.holes scrutinee scrutineeSafe
+
+def MatchCaseRowsRootCopyFacts.of_ordinaryOrMacroChildren
+    {rules : List (Nat × Tree)} {copyFuel fresh final : Nat}
+    {input output : Tree}
+    (evidence : RootExpansionEvidence rules (copyFuel + 1) fresh input output final)
+    (head : Atom) (scrutinee firstCase secondCase : Tree) (tail : List Tree)
+    (templateShape : evidence.template =
+      .list (.atom head :: scrutinee :: firstCase :: secondCase :: tail))
+    (matchForm : head.name = "match")
+    (notMacro : (macroNames rules).contains head.name = false)
+    (notHole : (lookup head.name evidence.holes).isNone = true)
+    (scrutineeSafe : OrdinaryOrMacroCopySafeTree (macroNames rules) evidence.holes
+      scrutinee)
+    (casesSafe : OrdinaryOrMacroCaseRowsSafe (macroNames rules) evidence.holes
+      (firstCase :: secondCase :: tail))
+    (generatedNamesAvoid : GeneratedBinderNamesAvoidRules rules)
+    (parsed : parameters evidence.rule =
+      some (evidence.holes.map Prod.fst, evidence.template)) :
+    MatchCaseRowsRootCopyFacts evidence := by
+  exact ⟨head, scrutinee, firstCase, secondCase, tail, templateShape, matchForm,
+    notMacro, notHole, scrutineeSafe.toCopyShapesAtAllFuels (copyOrigin := evidence.origin),
+    casesSafe.toCaseRowsWithCopyShapes, generatedNamesAvoid, parsed⟩
+
 structure MatchCaseRowsRootRankRelevantFacts {rules : List (Nat × Tree)}
     {copyFuel fresh final : Nat} {input output : Tree}
     (evidence : RootExpansionEvidence rules (copyFuel + 1) fresh input output final) where
@@ -4337,6 +6360,31 @@ structure MatchCaseRowsRootRankRelevantFacts {rules : List (Nat × Tree)}
   parsed : parameters evidence.rule =
     some (evidence.holes.map Prod.fst, evidence.template)
 
+
+def MatchCaseRowsRootRankRelevantFacts.of_counterNeutralChildren
+    {rules : List (Nat × Tree)} {copyFuel fresh final : Nat}
+    {input output : Tree}
+    (evidence : RootExpansionEvidence rules (copyFuel + 1) fresh input output final)
+    (head : Atom) (scrutinee firstCase secondCase : Tree) (tail : List Tree)
+    (templateShape : evidence.template =
+      .list (.atom head :: scrutinee :: firstCase :: secondCase :: tail))
+    (matchForm : head.name = "match")
+    (notMacro : (macroNames rules).contains head.name = false)
+    (notHole : (lookup head.name evidence.holes).isNone = true)
+    (scrutineeSafe : CounterNeutralTree (macroNames rules) scrutinee)
+    (casesSafe : CounterNeutralCaseRows (macroNames rules)
+      (firstCase :: secondCase :: tail))
+    (generatedNamesAvoid : GeneratedBinderNamesAvoidRules rules)
+    (parsed : parameters evidence.rule =
+      some (evidence.holes.map Prod.fst, evidence.template)) :
+    MatchCaseRowsRootRankRelevantFacts evidence := by
+  refine ⟨head, scrutinee, firstCase, secondCase, tail, templateShape, matchForm,
+    notMacro, notHole, ?_, casesSafe.toCaseRowsWithRankRelevantCopies,
+    generatedNamesAvoid, parsed⟩
+  exact copyRankRelevantAtAllFuels_of_copyShapeAtAllFuels (macroNames rules)
+    evidence.origin evidence.holes scrutinee
+    (copyShapeAtAllFuels_of_counterNeutral (macroNames rules) evidence.origin
+      evidence.holes scrutinee scrutineeSafe)
 /-- The rank-relevant match-row proof also supplies the common atom-root and
     frontier obligations expected by the arbitrary-CStep block interface. -/
 theorem MatchCaseRowsRootRankRelevantFacts.toRootCopyReductionFacts
@@ -4366,6 +6414,76 @@ theorem MatchCaseRowsRootRankRelevantFacts.toRootCopyReductionFacts
     cases impossible
   · exact evidence.match_case_rows_output_frontier_subbag_at_split_rankRelevant graph
       facts.head facts.scrutinee facts.firstCase facts.secondCase facts.tail
+      facts.templateShape facts.matchForm facts.notMacro facts.notHole
+      facts.scrutineeRank facts.casesSafe facts.generatedNamesAvoid
+      beforeRows afterRows split facts.parsed
+
+/-- Match-row rank facts specialized to the checked rule table. Unlike the
+    all-fuels variant above, these facts can be built from the compositional
+    `CopyRankRelevantForRules` invariant used by recursive syntax proofs. -/
+structure MatchCaseRowsRootRankRelevantForRulesFacts {rules : List (Nat × Tree)}
+    {copyFuel fresh final : Nat} {input output : Tree}
+    (evidence : RootExpansionEvidence rules (copyFuel + 1) fresh input output final) where
+  head : Atom
+  scrutinee : Tree
+  firstCase : Tree
+  secondCase : Tree
+  tail : List Tree
+  templateShape : evidence.template =
+    .list (.atom head :: scrutinee :: firstCase :: secondCase :: tail)
+  matchForm : head.name = "match"
+  notMacro : (macroNames rules).contains head.name = false
+  notHole : (lookup head.name evidence.holes).isNone = true
+  scrutineeRank : CopyRankRelevantForRules (macroNames rules) evidence.origin
+    evidence.holes rules scrutinee
+  casesSafe : CaseRowsWithRankRelevantForRules (macroNames rules) evidence.origin
+    evidence.holes rules (firstCase :: secondCase :: tail)
+  generatedNamesAvoid : GeneratedBinderNamesAvoidRules rules
+  parsed : parameters evidence.rule =
+    some (evidence.holes.map Prod.fst, evidence.template)
+
+def MatchCaseRowsRootRankRelevantFacts.toRankRelevantForRulesFacts
+    {rules : List (Nat × Tree)} {copyFuel fresh final : Nat}
+    {rootInput rootOutput : Tree}
+    {evidence : RootExpansionEvidence rules (copyFuel + 1) fresh
+      rootInput rootOutput final}
+    (facts : MatchCaseRowsRootRankRelevantFacts evidence) :
+    MatchCaseRowsRootRankRelevantForRulesFacts evidence :=
+  ⟨facts.head, facts.scrutinee, facts.firstCase, facts.secondCase, facts.tail,
+    facts.templateShape, facts.matchForm, facts.notMacro, facts.notHole,
+    copyRankRelevantForRules_of_atAllFuels facts.scrutineeRank,
+    facts.casesSafe.toCaseRowsWithRankRelevantForRules,
+    facts.generatedNamesAvoid, facts.parsed⟩
+
+/-- Convert the fixed-table match-row facts into the common root reduction
+    obligations used to derive a ranked frontier block. -/
+theorem MatchCaseRowsRootRankRelevantForRulesFacts.toRootCopyReductionFacts
+    {rules : List (Nat × Tree)} (graph : CheckedMacroGraph rules)
+    {copyFuel fresh final : Nat} {rootInput rootOutput : Tree}
+    {evidence : RootExpansionEvidence rules (copyFuel + 1) fresh
+      rootInput rootOutput final}
+    (facts : MatchCaseRowsRootRankRelevantForRulesFacts evidence)
+    (beforeRows afterRows : List (Nat × Tree))
+    (split : rules = beforeRows ++ (evidence.origin, evidence.rule) :: afterRows) :
+    (∀ outputHead, rootOutput = .atom outputHead →
+      ∃ templateHead, evidence.template = .atom templateHead) ∧
+    ListSubbag (callsFrontier rules rootOutput)
+      (staticChildren graph.edges beforeRows.length) := by
+  have selectedCopied := evidence.copied
+  rw [facts.templateShape] at selectedCopied
+  obtain ⟨copiedScrutinee, _afterScrutinee, copiedCases,
+      _scrutineeAccepted, _casesAccepted, outputShape⟩ :=
+    MacroTermination.copyWithMacros_match_tree_cases_parts (macroNames rules) copyFuel
+      evidence.origin fresh final evidence.holes [] facts.head facts.scrutinee
+      facts.firstCase facts.secondCase facts.tail rootOutput facts.matchForm
+      facts.notMacro facts.notHole selectedCopied
+  constructor
+  · intro outputHead outputEq
+    have impossible : .list (.atom facts.head :: copiedScrutinee :: copiedCases) =
+        Tree.atom outputHead := outputShape.symm.trans outputEq
+    cases impossible
+  · exact evidence.match_case_rows_output_frontier_subbag_at_split_rankRelevantForRules
+      graph facts.head facts.scrutinee facts.firstCase facts.secondCase facts.tail
       facts.templateShape facts.matchForm facts.notMacro facts.notHole
       facts.scrutineeRank facts.casesSafe facts.generatedNamesAvoid
       beforeRows afterRows split facts.parsed
@@ -4565,6 +6683,46 @@ structure MatchSingleCaseRootCopyFacts {rules : List (Nat × Tree)}
   generatedNamesAvoid : GeneratedBinderNamesAvoidRules rules
   parsed : parameters evidence.rule =
     some (evidence.holes.map Prod.fst, evidence.template)
+
+def MatchSingleCaseRootCopyFacts.of_counterNeutralChildren
+    {rules : List (Nat × Tree)} {copyFuel fresh final : Nat}
+    {input output : Tree}
+    (evidence : RootExpansionEvidence rules (copyFuel + 1) fresh input output final)
+    (head : Atom) (scrutinee caseRow : Tree)
+    (templateShape : evidence.template = .list [.atom head, scrutinee, caseRow])
+    (matchForm : head.name = "match")
+    (notMacro : (macroNames rules).contains head.name = false)
+    (notHole : (lookup head.name evidence.holes).isNone = true)
+    (scrutineeSafe : CounterNeutralTree (macroNames rules) scrutinee)
+    (caseSafe : CounterNeutralCaseRows (macroNames rules) [caseRow])
+    (generatedNamesAvoid : GeneratedBinderNamesAvoidRules rules)
+    (parsed : parameters evidence.rule =
+      some (evidence.holes.map Prod.fst, evidence.template)) :
+    MatchSingleCaseRootCopyFacts evidence := by
+  exact ⟨head, scrutinee, caseRow, templateShape, matchForm, notMacro, notHole,
+    copyShapeAtAllFuels_of_counterNeutral (macroNames rules) evidence.origin
+      evidence.holes scrutinee scrutineeSafe,
+    caseSafe.toCaseRowsWithCopyShapes, generatedNamesAvoid, parsed⟩
+
+def MatchSingleCaseRootCopyFacts.of_ordinaryOrMacroChildren
+    {rules : List (Nat × Tree)} {copyFuel fresh final : Nat}
+    {input output : Tree}
+    (evidence : RootExpansionEvidence rules (copyFuel + 1) fresh input output final)
+    (head : Atom) (scrutinee caseRow : Tree)
+    (templateShape : evidence.template = .list [.atom head, scrutinee, caseRow])
+    (matchForm : head.name = "match")
+    (notMacro : (macroNames rules).contains head.name = false)
+    (notHole : (lookup head.name evidence.holes).isNone = true)
+    (scrutineeSafe : OrdinaryOrMacroCopySafeTree (macroNames rules) evidence.holes
+      scrutinee)
+    (caseSafe : OrdinaryOrMacroCaseRowsSafe (macroNames rules) evidence.holes [caseRow])
+    (generatedNamesAvoid : GeneratedBinderNamesAvoidRules rules)
+    (parsed : MacroTermination.parameters evidence.rule =
+      some (evidence.holes.map Prod.fst, evidence.template)) :
+    MatchSingleCaseRootCopyFacts evidence := by
+  exact ⟨head, scrutinee, caseRow, templateShape, matchForm, notMacro, notHole,
+    scrutineeSafe.toCopyShapesAtAllFuels (copyOrigin := evidence.origin),
+    caseSafe.toCaseRowsWithCopyShapes, generatedNamesAvoid, parsed⟩
 
 theorem RootExpansionEvidence.match_single_case_output_frontier_subbag_at_split
     {rules : List (Nat × Tree)} (graph : CheckedMacroGraph rules)
@@ -5004,6 +7162,56 @@ structure LetRootCopyFacts {rules : List (Nat × Tree)}
   parsed : parameters evidence.rule =
     some (evidence.holes.map Prod.fst, evidence.template)
 
+def LetRootCopyFacts.of_counterNeutralChildren
+    {rules : List (Nat × Tree)} {copyFuel fresh final : Nat}
+    {input output : Tree}
+    (evidence : RootExpansionEvidence rules (copyFuel + 1) fresh input output final)
+    (head : Atom) (bindings : List Tree) (body : Tree) (originalNames : List String)
+    (templateShape : evidence.template = .list [.atom head, .list bindings, body])
+    (letForm : head.name = "let")
+    (notMacro : (macroNames rules).contains head.name = false)
+    (notHole : lookup head.name evidence.holes = none)
+    (noLetCandidates : targetsOfSignature head.name 2 0 rules = [])
+    (bindingNamesMatch : bindingNames bindings = some originalNames)
+    (bindingsDistinct : Lexical.distinctNames originalNames = true)
+    (bindingsSafe : CounterNeutralBindings (macroNames rules) bindings)
+    (bodySafe : CounterNeutralTree (macroNames rules) body)
+    (generatedNamesAvoid : GeneratedBinderNamesAvoidRules rules)
+    (parsed : parameters evidence.rule =
+      some (evidence.holes.map Prod.fst, evidence.template)) :
+    LetRootCopyFacts evidence := by
+  exact ⟨head, bindings, body, originalNames, templateShape, letForm, notMacro,
+    notHole, noLetCandidates, bindingNamesMatch, bindingsDistinct,
+    bindingsSafe.toBindingRowsWithCopyShapes,
+    copyShapeAtAllFuels_of_counterNeutral (macroNames rules) evidence.origin
+      evidence.holes body bodySafe,
+    generatedNamesAvoid, parsed⟩
+
+def LetRootCopyFacts.of_ordinaryOrMacroChildren
+    {rules : List (Nat × Tree)} {copyFuel fresh final : Nat}
+    {input output : Tree}
+    (evidence : RootExpansionEvidence rules (copyFuel + 1) fresh input output final)
+    (head : Atom) (bindings : List Tree) (body : Tree) (originalNames : List String)
+    (templateShape : evidence.template = .list [.atom head, .list bindings, body])
+    (letForm : head.name = "let")
+    (notMacro : (macroNames rules).contains head.name = false)
+    (notHole : lookup head.name evidence.holes = none)
+    (noLetCandidates : targetsOfSignature head.name 2 0 rules = [])
+    (bindingNamesMatch : bindingNames bindings = some originalNames)
+    (bindingsDistinct : Lexical.distinctNames originalNames = true)
+    (bindingsSafe : OrdinaryOrMacroBindingRowsSafe (macroNames rules)
+      evidence.holes bindings)
+    (bodySafe : OrdinaryOrMacroCopySafeTree (macroNames rules) evidence.holes body)
+    (generatedNamesAvoid : GeneratedBinderNamesAvoidRules rules)
+    (parsed : parameters evidence.rule =
+      some (evidence.holes.map Prod.fst, evidence.template)) :
+    LetRootCopyFacts evidence := by
+  exact ⟨head, bindings, body, originalNames, templateShape, letForm, notMacro,
+    notHole, noLetCandidates, bindingNamesMatch, bindingsDistinct,
+    bindingsSafe.toBindingRowsWithCopyShapes,
+    bodySafe.toCopyShapesAtAllFuels (copyOrigin := evidence.origin),
+    generatedNamesAvoid, parsed⟩
+
 structure LetRootRankRelevantFacts {rules : List (Nat × Tree)}
     {copyFuel fresh final : Nat} {input output : Tree}
     (evidence : RootExpansionEvidence rules (copyFuel + 1) fresh input output final) where
@@ -5024,6 +7232,32 @@ structure LetRootRankRelevantFacts {rules : List (Nat × Tree)}
     evidence.holes body
   parsed : parameters evidence.rule =
     some (evidence.holes.map Prod.fst, evidence.template)
+
+def LetRootRankRelevantFacts.of_counterNeutralChildren
+    {rules : List (Nat × Tree)} {copyFuel fresh final : Nat}
+    {input output : Tree}
+    (evidence : RootExpansionEvidence rules (copyFuel + 1) fresh input output final)
+    (head : Atom) (bindings : List Tree) (body : Tree) (originalNames : List String)
+    (templateShape : evidence.template = .list [.atom head, .list bindings, body])
+    (letForm : head.name = "let")
+    (notMacro : (macroNames rules).contains head.name = false)
+    (notHole : lookup head.name evidence.holes = none)
+    (noLetCandidates : targetsOfSignature head.name 2 0 rules = [])
+    (bindingNamesMatch : bindingNames bindings = some originalNames)
+    (bindingsDistinct : Lexical.distinctNames originalNames = true)
+    (bindingsSafe : CounterNeutralBindings (macroNames rules) bindings)
+    (bodySafe : CounterNeutralTree (macroNames rules) body)
+    (parsed : parameters evidence.rule =
+      some (evidence.holes.map Prod.fst, evidence.template)) :
+    LetRootRankRelevantFacts evidence := by
+  exact ⟨head, bindings, body, originalNames, templateShape, letForm, notMacro,
+    notHole, noLetCandidates, bindingNamesMatch, bindingsDistinct,
+    bindingsSafe.toBindingRowsWithRankRelevantCopies,
+    copyRankRelevantAtAllFuels_of_copyShapeAtAllFuels (macroNames rules)
+      evidence.origin evidence.holes body
+      (copyShapeAtAllFuels_of_counterNeutral (macroNames rules) evidence.origin
+        evidence.holes body bodySafe),
+    parsed⟩
 
 /-- Convert the let-specific copy proof to the common root-reduction
     interface consumed by the arbitrary-CStep block theorem. -/
@@ -5147,6 +7381,546 @@ theorem copyWithMacros_let_rankRelevant_of_components
         cases impossible
       · rw [outputFrontier, sourceFrontier]
         exact ListSubbag.append bindingsSubbag bodySubbag
+
+/-- The let rank proof composes rule-specialized child certificates. This is
+    the recursive form needed when a let initializer or body contains a
+    parameterized lambda whose dispatch facts refer to this checked rule table. -/
+theorem copyWithMacros_let_rankRelevantForRules_of_components
+    (macros : List String) (copyOrigin : Nat) (rules : List (Nat × Tree))
+    (generatedAvoid : GeneratedBinderNamesAvoidRules rules) (holes : Holes)
+    (head : Atom) (bindings : List Tree) (body : Tree)
+    (originalNames : List String)
+    (letForm : head.name = "let")
+    (notMacro : macros.contains head.name = false)
+    (notHole : lookup head.name holes = none)
+    (noLetCandidates : targetsOfSignature head.name 2 0 rules = [])
+    (bindingNamesMatch : bindingNames bindings = some originalNames)
+    (bindingsDistinct : Lexical.distinctNames originalNames = true)
+    (bindingsRank : BindingRowsWithRankRelevantForRules macros copyOrigin holes rules bindings)
+    (bodyRank : CopyRankRelevantForRules macros copyOrigin holes rules body) :
+    CopyRankRelevantForRules macros copyOrigin holes rules
+      (.list [.atom head, .list bindings, body]) := by
+  intro generatedAvoid fuel renames fresh copied final binderForm noHoles accepted
+  cases fuel with
+  | zero => simp [copyWithMacros, operations] at accepted
+  | succ fuel =>
+      obtain ⟨copiedBindings, localNames, middle, copiedBody,
+          bindingsAccepted, bodyAccepted, outputShape⟩ :=
+        copyWithMacros_let_decomposition macros fuel copyOrigin holes renames fresh final
+          head bindings body copied originalNames letForm notMacro notHole
+          bindingNamesMatch bindingsDistinct accepted
+      have bindingsNoHoles : NoHoleOccurrence (holes.map Prod.fst) (.list bindings) := by
+        intro atom occurs
+        exact noHoles atom (.inList (by simp) occurs)
+      have bodyNoHoles : NoHoleOccurrence (holes.map Prod.fst) body := by
+        intro atom occurs
+        exact noHoles atom (.inList (by simp) occurs)
+      obtain ⟨bindingsSubbag, _bindingsLength, copiedBindingsShape⟩ :=
+        copyBindingsWithMacros_rankRelevantForRules_subbag macros copyOrigin rules generatedAvoid
+          fuel holes renames renames fresh bindings copiedBindings localNames middle
+          bindingsRank binderForm binderForm bindingsNoHoles
+          (by simpa [copyBindingsWithMacros] using bindingsAccepted)
+      have localNamesBinderForm := copyBindings_success_preserves_binderForm
+        macros fuel copyOrigin holes renames renames fresh bindings copiedBindings
+        localNames middle binderForm bindingsAccepted
+      obtain ⟨_bodyAtomRoot, bodySubbag⟩ := bodyRank generatedAvoid fuel
+        localNames middle copiedBody final localNamesBinderForm bodyNoHoles
+        (by simpa [copyWithMacros] using bodyAccepted)
+      have headFrontier : callsFrontier rules (.atom head) = [] := by
+        apply callsFrontier_eq_of_success rules (.atom head) 1 []
+        simp [calls, callOperations]
+      have noLetLiteral : targetsOfSignature "let" 2 0 rules = [] := by
+        simpa [letForm] using noLetCandidates
+      have sourceBindingsFrontier : callsFrontier rules (.list bindings) =
+          callsFrontierMany rules bindings := by
+        rw [callsFrontier_list_eq_rootCandidates_append_frontierMany]
+        have rootEmpty : callsRootCandidates rules [] bindings = [] := by
+          cases bindingsRank <;> rfl
+        rw [rootEmpty]
+        simp
+      have copiedBindingsFrontier : callsFrontier rules (.list copiedBindings) =
+          callsFrontierMany rules copiedBindings := by
+        rw [callsFrontier_list_eq_rootCandidates_append_frontierMany]
+        have rootEmpty : callsRootCandidates rules [] copiedBindings = [] := by
+          cases copiedBindingsShape <;> rfl
+        rw [rootEmpty]
+        simp
+      have sourceFrontier :
+          callsFrontier rules (.list [.atom head, .list bindings, body]) =
+            callsFrontierMany rules bindings ++ callsFrontier rules body := by
+        rw [callsFrontier_list_eq_rootCandidates_append_frontierMany]
+        simp [callsRootCandidates, noLetLiteral, letForm,
+          callsFrontierMany, headFrontier, sourceBindingsFrontier]
+      have outputFrontier : callsFrontier rules copied =
+          callsFrontierMany rules copiedBindings ++ callsFrontier rules copiedBody := by
+        rw [outputShape, callsFrontier_list_eq_rootCandidates_append_frontierMany]
+        simp [callsRootCandidates, noLetLiteral, letForm,
+          callsFrontierMany, headFrontier, copiedBindingsFrontier]
+      constructor
+      · intro outputHead outputEq
+        have impossible := outputShape.symm.trans outputEq
+        cases impossible
+      · rw [outputFrontier, sourceFrontier]
+        exact ListSubbag.append bindingsSubbag bodySubbag
+
+theorem copyWithMacros_match_rankRelevantForRules_of_components
+    (macros : List String) (copyOrigin : Nat) (rules : List (Nat × Tree))
+    (holes : Holes)
+    (head : Atom) (scrutinee firstCase secondCase : Tree) (tail : List Tree)
+    (matchForm : head.name = "match")
+    (notMacro : macros.contains head.name = false)
+    (notHole : lookup head.name holes = none)
+    (scrutineeRank : CopyRankRelevantForRules macros copyOrigin holes rules scrutinee)
+    (casesSafe : CaseRowsWithRankRelevantForRules
+      macros copyOrigin holes rules (firstCase :: secondCase :: tail)) :
+    CopyRankRelevantForRules macros copyOrigin holes rules
+      (.list (.atom head :: scrutinee :: firstCase :: secondCase :: tail)) := by
+  intro generatedAvoid' fuel renames fresh copied final renamesBinderForm noHoles accepted
+  cases fuel with
+  | zero => simp [copyWithMacros, operations] at accepted
+  | succ fuel =>
+      obtain ⟨copiedScrutinee, afterScrutinee, copiedCases,
+          scrutineeAccepted, casesAccepted, outputShape⟩ :=
+        MacroTermination.copyWithMacros_match_tree_cases_parts macros fuel copyOrigin
+          fresh final holes renames head scrutinee firstCase secondCase tail copied
+          matchForm notMacro (by simpa [notHole]) accepted
+      have scrutineeNoHoles : NoHoleOccurrence (holes.map Prod.fst) scrutinee := by
+        intro atom occurs holeMember
+        exact noHoles atom (.inList (by simp) occurs) holeMember
+      have casesNoHoles : NoHoleOccurrence (holes.map Prod.fst)
+          (.list (firstCase :: secondCase :: tail)) := by
+        intro atom occurs holeMember
+        cases occurs with
+        | inList member nested =>
+            exact noHoles atom
+              (.inList (List.mem_cons_of_mem _ (List.mem_cons_of_mem _ member)) nested)
+              holeMember
+      have scrutineeFacts := scrutineeRank generatedAvoid' fuel renames fresh
+        copiedScrutinee afterScrutinee renamesBinderForm scrutineeNoHoles
+        (by simpa [copyWithMacros] using scrutineeAccepted)
+      obtain ⟨casesSubbag, casesLength⟩ :=
+        copyCasesWithMacros_rankRelevantForRules_caseRows_frontier_subbag
+          macros rules copyOrigin fuel holes renames afterScrutinee
+          (firstCase :: secondCase :: tail) copiedCases final casesSafe
+          casesNoHoles generatedAvoid' renamesBinderForm
+          (by simpa [copyCasesWithMacros] using casesAccepted)
+      have headFrontier : callsFrontier rules (.atom head) = [] := by
+        apply callsFrontier_eq_of_success rules (.atom head) 1 []
+        simp [calls, callOperations]
+      have rootCandidatesEq :
+          callsRootCandidates rules [] (.atom head :: copiedScrutinee :: copiedCases) =
+            callsRootCandidates rules []
+              (.atom head :: scrutinee :: firstCase :: secondCase :: tail) := by
+        simp [callsRootCandidates, casesLength]
+      have sourceFrontier :
+          callsFrontier rules (.list
+            (.atom head :: scrutinee :: firstCase :: secondCase :: tail)) =
+          callsRootCandidates rules []
+              (.atom head :: scrutinee :: firstCase :: secondCase :: tail) ++
+            callsFrontier rules scrutinee ++
+              callsFrontierMany rules (firstCase :: secondCase :: tail) := by
+        rw [callsFrontier_list_eq_rootCandidates_append_frontierMany]
+        simp [callsFrontierMany, headFrontier, List.append_assoc]
+      have outputFrontier : callsFrontier rules copied =
+          callsRootCandidates rules [] (.atom head :: copiedScrutinee :: copiedCases) ++
+            callsFrontier rules copiedScrutinee ++ callsFrontierMany rules copiedCases := by
+        rw [outputShape, callsFrontier_list_eq_rootCandidates_append_frontierMany]
+        simp [callsFrontierMany, headFrontier, List.append_assoc]
+      refine ⟨?_, ?_⟩
+      · intro outputHead outputEq
+        have impossible := outputShape.symm.trans outputEq
+        cases impossible
+      · rw [outputFrontier, sourceFrontier, rootCandidatesEq]
+        simpa [List.append_assoc] using ListSubbag.append
+          (ListSubbag.refl (callsRootCandidates rules []
+            (.atom head :: scrutinee :: firstCase :: secondCase :: tail)))
+          (ListSubbag.append scrutineeFacts.2 casesSubbag)
+
+/-- A one-row match uses the same rank argument as a multi-row match, with
+    the copier's single-case decomposition. -/
+theorem copyWithMacros_match_single_rankRelevantForRules_of_components
+    (macros : List String) (copyOrigin : Nat) (rules : List (Nat × Tree))
+    (holes : Holes) (head : Atom) (scrutinee caseRow : Tree)
+    (matchForm : head.name = "match")
+    (notMacro : macros.contains head.name = false)
+    (notHole : lookup head.name holes = none)
+    (scrutineeRank : CopyRankRelevantForRules macros copyOrigin holes rules scrutinee)
+    (caseSafe : CaseRowsWithRankRelevantForRules macros copyOrigin holes rules [caseRow]) :
+    CopyRankRelevantForRules macros copyOrigin holes rules
+      (.list [.atom head, scrutinee, caseRow]) := by
+  intro generatedAvoid fuel renames fresh copied final binderForm noHoles accepted
+  cases fuel with
+  | zero => simp [copyWithMacros, operations] at accepted
+  | succ fuel =>
+      obtain ⟨copiedScrutinee, afterScrutinee, copiedCases,
+          scrutineeAccepted, casesAccepted, outputShape⟩ :=
+        MacroTermination.copyWithMacros_match_tree_default_parts macros fuel copyOrigin
+          fresh final holes renames head scrutinee caseRow copied matchForm notMacro
+          (by simpa [notHole]) accepted
+      have scrutineeNoHoles : NoHoleOccurrence (holes.map Prod.fst) scrutinee := by
+        intro atom occurs
+        exact noHoles atom (.inList (by simp) occurs)
+      have casesNoHoles : NoHoleOccurrence (holes.map Prod.fst) (.list [caseRow]) := by
+        intro atom occurs
+        cases occurs with
+        | inList member nested =>
+            exact noHoles atom (.inList (by simp [member]) nested)
+      have scrutineeFacts := scrutineeRank generatedAvoid fuel renames fresh
+        copiedScrutinee afterScrutinee binderForm scrutineeNoHoles
+        (by simpa [copyWithMacros] using scrutineeAccepted)
+      obtain ⟨casesSubbag, casesLength⟩ :=
+        copyCasesWithMacros_rankRelevantForRules_caseRows_frontier_subbag
+          macros rules copyOrigin fuel holes renames afterScrutinee [caseRow] copiedCases
+          final caseSafe casesNoHoles generatedAvoid binderForm
+          (by simpa [copyCasesWithMacros] using casesAccepted)
+      have headFrontier : callsFrontier rules (.atom head) = [] := by
+        apply callsFrontier_eq_of_success rules (.atom head) 1 []
+        simp [calls, callOperations]
+      have rootCandidatesEq :
+          callsRootCandidates rules [] (.atom head :: copiedScrutinee :: copiedCases) =
+            callsRootCandidates rules [] (.atom head :: scrutinee :: [caseRow]) := by
+        simp [callsRootCandidates, casesLength]
+      have sourceFrontier : callsFrontier rules (.list [.atom head, scrutinee, caseRow]) =
+          callsRootCandidates rules [] (.atom head :: scrutinee :: [caseRow]) ++
+            callsFrontier rules scrutinee ++ callsFrontierMany rules [caseRow] := by
+        rw [callsFrontier_list_eq_rootCandidates_append_frontierMany]
+        simp [callsFrontierMany, headFrontier, List.append_assoc]
+      have outputFrontier : callsFrontier rules copied =
+          callsRootCandidates rules [] (.atom head :: copiedScrutinee :: copiedCases) ++
+            callsFrontier rules copiedScrutinee ++ callsFrontierMany rules copiedCases := by
+        rw [outputShape, callsFrontier_list_eq_rootCandidates_append_frontierMany]
+        simp [callsFrontierMany, headFrontier, List.append_assoc]
+      refine ⟨?_, ?_⟩
+      · intro outputHead outputEq
+        have impossible := outputShape.symm.trans outputEq
+        cases impossible
+      · rw [outputFrontier, sourceFrontier, rootCandidatesEq]
+        simpa [List.append_assoc] using ListSubbag.append
+          (ListSubbag.refl (callsRootCandidates rules []
+            (.atom head :: scrutinee :: [caseRow])))
+          (ListSubbag.append scrutineeFacts.2 casesSubbag)
+
+theorem copyWithMacros_macroCall_rankRelevantForRules_of_components
+    (macros : List String) (copyOrigin : Nat) (rules : List (Nat × Tree))
+    (holes : Holes) (head : Atom) (arguments : List Tree)
+    (knownMacro : macros.contains head.name = true)
+    (headNotHole : lookup head.name holes = none)
+    (childrenRank : ∀ argument, argument ∈ arguments →
+      CopyRankRelevantForRules macros copyOrigin holes rules argument) :
+    CopyRankRelevantForRules macros copyOrigin holes rules
+      (.list (.atom head :: arguments)) := by
+  intro generatedAvoid fuel renames fresh copied final renamesBinderForm noHoles accepted
+  cases fuel with
+  | zero => simp [copyWithMacros, operations, knownMacro, headNotHole] at accepted
+  | succ fuel =>
+      obtain ⟨copiedArguments, argumentsAccepted, outputShape⟩ :=
+        copyWithMacros_root_macro_call_parts macros fuel copyOrigin holes renames fresh final
+          head arguments copied knownMacro (by simp [headNotHole]) accepted
+      have argumentsNoHoles : NoHoleOccurrence (holes.map Prod.fst) (.list arguments) := by
+        intro atom occurs holeMember
+        cases occurs with
+        | inList member nested =>
+            exact noHoles atom (.inList (List.mem_cons_of_mem _ member) nested) holeMember
+      have argumentsRankFacts := copyManyWithMacros_rankRelevantForRules_of_pointwise
+        macros copyOrigin holes rules arguments childrenRank
+      have argumentsSubbag := argumentsRankFacts generatedAvoid fuel renames fresh
+        copiedArguments final renamesBinderForm argumentsNoHoles
+        (by simpa [copyManyWithMacros] using argumentsAccepted)
+      have argumentsLength := copyManyWithMacros_preserves_length macros fuel copyOrigin
+        holes renames fresh arguments copiedArguments final argumentsAccepted
+      have headNotHoleKeys : head.name ∉ holes.map Prod.fst := by
+        intro member
+        have found := lookup_isSome_of_mem_keys head.name holes member
+        simp [headNotHole] at found
+      have headFrontier : callsFrontier rules (.atom head) = [] := by
+        apply callsFrontier_eq_of_success rules (.atom head) 1 []
+        simp [calls, callOperations, headNotHoleKeys]
+      have copiedHeadFrontier :
+          callsFrontier rules (.atom {head with origin := some copyOrigin}) = [] := by
+        apply callsFrontier_eq_of_success rules
+          (.atom {head with origin := some copyOrigin}) 1 []
+        simp [calls, callOperations, headNotHoleKeys]
+      have rootCandidatesEq :
+          callsRootCandidates rules []
+              (.atom {head with origin := some copyOrigin} :: copiedArguments) =
+            callsRootCandidates rules [] (.atom head :: arguments) := by
+        simp [callsRootCandidates, headNotHoleKeys, argumentsLength]
+      have sourceFrontier :
+          callsFrontier rules (.list (.atom head :: arguments)) =
+            callsRootCandidates rules [] (.atom head :: arguments) ++
+              callsFrontierMany rules arguments := by
+        rw [callsFrontier_list_eq_rootCandidates_append_frontierMany]
+        simp [callsFrontierMany, headFrontier]
+      have outputFrontier : callsFrontier rules copied =
+          callsRootCandidates rules []
+              (.atom {head with origin := some copyOrigin} :: copiedArguments) ++
+            callsFrontierMany rules copiedArguments := by
+        rw [outputShape, callsFrontier_list_eq_rootCandidates_append_frontierMany]
+        simp [callsFrontierMany, copiedHeadFrontier]
+      refine ⟨?_, ?_⟩
+      · intro outputHead outputEq
+        have impossible := outputShape.symm.trans outputEq
+        cases impossible
+      · rw [outputFrontier, sourceFrontier, rootCandidatesEq]
+        exact ListSubbag.append (ListSubbag.refl
+          (callsRootCandidates rules [] (.atom head :: arguments))) argumentsSubbag
+
+mutual
+theorem OrdinaryOrLambdaRankSafeTree.toCopyRankRelevantForRules
+    {rules : List (Nat × Tree)} (copyOrigin : Nat) {holes : Holes} {tree : Tree}
+    (safe : OrdinaryOrLambdaRankSafeTree rules holes tree) :
+    CopyRankRelevantForRules (macroNames rules) copyOrigin holes rules tree := by
+  exact OrdinaryOrLambdaRankSafeTree.rec
+    (motive_1 := fun tree _safe =>
+      CopyRankRelevantForRules (macroNames rules) copyOrigin holes rules tree)
+    (motive_2 := fun rows _safe =>
+      CaseRowsWithRankRelevantForRules (macroNames rules) copyOrigin holes rules rows)
+    (by
+      intro tree shapeSafe generatedAvoid fuel renames fresh copied final binderForm noHoles accepted
+      exact (copyRankRelevantForRules_of_copyShapeAtAllFuels (macroNames rules) copyOrigin
+        holes rules (tree := tree)
+        (shapeSafe.toCopyShapesAtAllFuels (copyOrigin := copyOrigin)))
+        generatedAvoid fuel renames fresh copied final binderForm noHoles accepted)
+    (by
+      intro head parameters result body originalNames templateForm notMacro notHole
+        noLambdaCandidates parameterNamesMatch parametersDistinct bodySafe bodyRank generatedAvoid
+      exact copyWithMacros_lambda_rankRelevant_of_components (macroNames rules) copyOrigin rules
+        generatedAvoid holes head parameters result body originalNames templateForm notMacro
+        notHole noLambdaCandidates parameterNamesMatch parametersDistinct bodyRank)
+    (by
+      intro head bindings body originalNames letForm notMacro notHole noLetCandidates
+        bindingNamesMatch bindingsDistinct bindingsRank bodySafe bodyRank generatedAvoid
+      exact (copyWithMacros_let_rankRelevantForRules_of_components (macroNames rules)
+        copyOrigin rules generatedAvoid holes head bindings body originalNames letForm notMacro
+        notHole noLetCandidates bindingNamesMatch bindingsDistinct (bindingsRank copyOrigin)
+        bodyRank) generatedAvoid)
+    (by
+      intro head scrutinee firstCase secondCase tail matchForm notMacro notHole
+        scrutineeSafe casesSafe scrutineeRank casesRank generatedAvoid
+      exact (copyWithMacros_match_rankRelevantForRules_of_components (macroNames rules)
+        copyOrigin rules holes head scrutinee firstCase secondCase tail
+        matchForm notMacro notHole scrutineeRank casesRank) generatedAvoid)
+    (by
+      intro head scrutinee caseRow matchForm notMacro notHole scrutineeSafe caseSafe
+        scrutineeRank casesRank generatedAvoid
+      exact (copyWithMacros_match_single_rankRelevantForRules_of_components
+        (macroNames rules) copyOrigin rules holes head scrutinee caseRow matchForm
+        notMacro notHole scrutineeRank casesRank) generatedAvoid)
+    (by
+      intro head arguments knownMacro headNotHole children childrenIH generatedAvoid
+      exact (copyWithMacros_macroCall_rankRelevantForRules_of_components
+        (macroNames rules) copyOrigin rules holes head arguments knownMacro headNotHole
+        childrenIH) generatedAvoid)
+    (by
+      intro items headSafe children childrenIH generatedAvoid fuel renames fresh copied final
+        binderForm noHoles accepted
+      have rootCandidatesSubbag : CopyRootCandidatesSubbagForRules
+          (macroNames rules) copyOrigin holes rules items :=
+        rootCandidates_subbag_of_rankSafeChildren (macroNames rules) copyOrigin holes rules
+          items headSafe childrenIH (fun name notMacro arity =>
+            targetsOfSignature_eq_nil_of_not_mem_macroNames rules name arity 0
+              (by simpa [macroNames] using notMacro))
+      exact copyWithMacros_ordinaryList_rankRelevant_of_components (macroNames rules)
+        copyOrigin holes rules items headSafe rootCandidatesSubbag childrenIH generatedAvoid fuel
+        renames fresh copied final binderForm noHoles accepted)
+    (by
+      intro items usesCopyMany rootCandidatesSubbag children childrenIH generatedAvoid
+      exact copyWithMacros_fallbackList_rankRelevant_of_components
+        (macroNames rules) copyOrigin holes rules items usesCopyMany
+        (rootCandidatesSubbag copyOrigin)
+        childrenIH generatedAvoid)
+    (by exact (show CaseRowsWithRankRelevantForRules
+      (macroNames rules) copyOrigin holes rules [] from .nil))
+    (by
+      intro body tail bodySafe tailSafe bodyRank tailRank
+      exact .default body tail bodyRank tailRank)
+    (by
+      intro constructor parameters body originalNames tail namesMatch namesDistinct
+        bodySafe tailSafe bodyRank tailRank
+      exact .pattern constructor parameters body originalNames tail namesMatch namesDistinct
+        bodyRank tailRank)
+    safe
+
+theorem OrdinaryOrLambdaRankSafeCaseRows.toCaseRowsWithRankRelevantForRules
+    {rules : List (Nat × Tree)} (copyOrigin : Nat) {holes : Holes}
+    {rows : List Tree} (safe : OrdinaryOrLambdaRankSafeCaseRows rules holes rows) :
+    CaseRowsWithRankRelevantForRules (macroNames rules) copyOrigin holes rules rows := by
+  exact OrdinaryOrLambdaRankSafeCaseRows.rec
+    (motive_1 := fun tree _safe =>
+      CopyRankRelevantForRules (macroNames rules) copyOrigin holes rules tree)
+    (motive_2 := fun rows _safe =>
+      CaseRowsWithRankRelevantForRules (macroNames rules) copyOrigin holes rules rows)
+    (by
+      intro tree shapeSafe generatedAvoid fuel renames fresh copied final binderForm noHoles accepted
+      exact (copyRankRelevantForRules_of_copyShapeAtAllFuels (macroNames rules) copyOrigin
+        holes rules (tree := tree)
+        (shapeSafe.toCopyShapesAtAllFuels (copyOrigin := copyOrigin)))
+        generatedAvoid fuel renames fresh copied final binderForm noHoles accepted)
+    (by
+      intro head parameters result body originalNames templateForm notMacro notHole
+        noLambdaCandidates parameterNamesMatch parametersDistinct bodySafe bodyRank generatedAvoid
+      exact copyWithMacros_lambda_rankRelevant_of_components (macroNames rules) copyOrigin rules
+        generatedAvoid holes head parameters result body originalNames templateForm notMacro
+        notHole noLambdaCandidates parameterNamesMatch parametersDistinct bodyRank)
+    (by
+      intro head bindings body originalNames letForm notMacro notHole noLetCandidates
+        bindingNamesMatch bindingsDistinct bindingsRank bodySafe bodyRank generatedAvoid
+      exact (copyWithMacros_let_rankRelevantForRules_of_components (macroNames rules)
+        copyOrigin rules generatedAvoid holes head bindings body originalNames letForm notMacro
+        notHole noLetCandidates bindingNamesMatch bindingsDistinct (bindingsRank copyOrigin)
+        bodyRank) generatedAvoid)
+    (by
+      intro head scrutinee firstCase secondCase tail matchForm notMacro notHole
+        scrutineeSafe casesSafe scrutineeRank casesRank generatedAvoid
+      exact (copyWithMacros_match_rankRelevantForRules_of_components (macroNames rules)
+        copyOrigin rules holes head scrutinee firstCase secondCase tail
+        matchForm notMacro notHole scrutineeRank casesRank) generatedAvoid)
+    (by
+      intro head scrutinee caseRow matchForm notMacro notHole scrutineeSafe caseSafe
+        scrutineeRank casesRank generatedAvoid
+      exact (copyWithMacros_match_single_rankRelevantForRules_of_components
+        (macroNames rules) copyOrigin rules holes head scrutinee caseRow matchForm
+        notMacro notHole scrutineeRank casesRank) generatedAvoid)
+    (by
+      intro head arguments knownMacro headNotHole children childrenIH generatedAvoid
+      exact (copyWithMacros_macroCall_rankRelevantForRules_of_components
+        (macroNames rules) copyOrigin rules holes head arguments knownMacro headNotHole
+        childrenIH) generatedAvoid)
+    (by
+      intro items headSafe children childrenIH generatedAvoid fuel renames fresh copied final
+        binderForm noHoles accepted
+      have rootCandidatesSubbag : CopyRootCandidatesSubbagForRules
+          (macroNames rules) copyOrigin holes rules items :=
+        rootCandidates_subbag_of_rankSafeChildren (macroNames rules) copyOrigin holes rules
+          items headSafe childrenIH (fun name notMacro arity =>
+            targetsOfSignature_eq_nil_of_not_mem_macroNames rules name arity 0
+              (by simpa [macroNames] using notMacro))
+      exact copyWithMacros_ordinaryList_rankRelevant_of_components (macroNames rules)
+        copyOrigin holes rules items headSafe rootCandidatesSubbag childrenIH generatedAvoid fuel
+        renames fresh copied final binderForm noHoles accepted)
+    (by
+      intro items usesCopyMany rootCandidatesSubbag children childrenIH generatedAvoid
+      exact copyWithMacros_fallbackList_rankRelevant_of_components
+        (macroNames rules) copyOrigin holes rules items usesCopyMany
+        (rootCandidatesSubbag copyOrigin)
+        childrenIH generatedAvoid)
+    (by exact (show CaseRowsWithRankRelevantForRules
+      (macroNames rules) copyOrigin holes rules [] from .nil))
+    (by
+      intro body tail bodySafe tailSafe bodyRank tailRank
+      exact .default body tail bodyRank tailRank)
+    (by
+      intro constructor parameters body originalNames tail namesMatch namesDistinct
+        bodySafe tailSafe bodyRank tailRank
+      exact .pattern constructor parameters body originalNames tail namesMatch namesDistinct
+        bodyRank tailRank)
+    safe
+end
+
+theorem OrdinaryOrLambdaRankSafeTree.fallbackList
+    {rules : List (Nat × Tree)} {holes : Holes} (items : List Tree)
+    (dispatchSafe : CopyManyFallbackConditions (macroNames rules) holes items)
+    (children : ∀ child, child ∈ items → OrdinaryOrLambdaRankSafeTree rules holes child) :
+    OrdinaryOrLambdaRankSafeTree rules holes (.list items) := by
+  have usesCopyMany := copyListUsesCopyMany_of_dispatchSafe
+    (macroNames rules) holes items dispatchSafe
+  have macroDispatchFalse : CopyRootMacroDispatchFalse (macroNames rules) holes items := by
+    simpa [CopyManyFallbackConditions, CopyRootMacroDispatchFalse] using dispatchSafe.1
+  have rootCandidatesSubbag : ∀ copyOrigin,
+      CopyRootCandidatesSubbagForRules (macroNames rules) copyOrigin holes rules items := by
+    intro copyOrigin
+    exact rootCandidates_subbag_of_copyManyChildren (macroNames rules) copyOrigin holes
+      rules items usesCopyMany macroDispatchFalse
+      (fun child member => (children child member).toCopyRankRelevantForRules copyOrigin)
+      (fun name notMacro arity =>
+        targetsOfSignature_eq_nil_of_not_mem_macroNames rules name arity 0 (by
+          simpa [macroNames] using notMacro))
+  exact .fallbackListRank items usesCopyMany rootCandidatesSubbag children
+
+theorem OrdinaryOrLambdaRankSafeTree.bindingRowsRankRelevantForRules
+    {rules : List (Nat × Tree)} {holes : Holes} {bindings : List Tree}
+    (safe : ∀ row, row ∈ bindings →
+      ∃ (name : Atom) (annotation value : Tree),
+        row = .list [.list [.atom name, annotation], value] ∧
+          OrdinaryOrLambdaRankSafeTree rules holes value) :
+    ∀ copyOrigin,
+      BindingRowsWithRankRelevantForRules (macroNames rules) copyOrigin holes rules bindings := by
+  intro copyOrigin
+  induction bindings with
+  | nil => exact .nil
+  | cons row tail ih =>
+      obtain ⟨name, annotation, value, rowShape, valueSafe⟩ := safe row (by simp)
+      subst row
+      refine .cons name annotation value tail
+        (valueSafe.toCopyRankRelevantForRules copyOrigin) ?_
+      apply ih
+      intro nextRow member
+      exact safe nextRow (List.mem_cons_of_mem _ member)
+
+private theorem bindingRows_member_atom_name_of_parser {rows : List Tree}
+    (shape : BindingRows rows) {names : List String}
+    (parsed : bindingNames rows = some names) {row : Tree} (member : row ∈ rows) :
+    ∃ name : Atom, ∃ annotation value : Tree,
+      row = .list [.list [.atom name, annotation], value] := by
+  induction shape generalizing names row with
+  | nil => simp at member
+  | @cons nameTree annotation value tail tailShape ih =>
+      cases nameTree with
+      | atom name =>
+          cases tailParsed : bindingNames tail with
+          | none => simp [bindingNames, tailParsed] at parsed
+          | some tailNames =>
+              simp only [List.mem_cons] at member
+              rcases member with same | inTail
+              · subst row
+                exact ⟨name, annotation, value, rfl⟩
+              · exact ih tailParsed inTail
+      | list fields => simp [bindingNames] at parsed
+
+private theorem OrdinaryOrLambdaRankSafeTree.bindingRowValueSafe
+    {rules : List (Nat × Tree)} {holes : Holes}
+    (name : Atom) (annotation value : Tree)
+    (safe : OrdinaryOrLambdaRankSafeTree rules holes
+      (.list [.list [.atom name, annotation], value])) :
+    OrdinaryOrLambdaRankSafeTree rules holes value := by
+  cases safe with
+  | positional copySafe =>
+      cases copySafe with
+      | ordinaryList items headSafe children =>
+          exact .positional (children value (by simp))
+  | ordinaryListRank items headSafe children => exact children value (by simp)
+  | fallbackListRank items usesCopyMany candidates children => exact children value (by simp)
+
+/-- A rank-safe tree of parsed let rows provides rank safety for every
+    initializer, and therefore for the full rank-relevant binding package. -/
+theorem OrdinaryOrLambdaRankSafeTree.bindingValuesSafe
+    {rules : List (Nat × Tree)} {holes : Holes} {bindings : List Tree}
+    (safe : OrdinaryOrLambdaRankSafeTree rules holes (.list bindings))
+    {names : List String} (parsed : bindingNames bindings = some names) :
+    ∀ row, row ∈ bindings →
+      ∃ (name : Atom) (annotation value : Tree),
+        row = .list [.list [.atom name, annotation], value] ∧
+          OrdinaryOrLambdaRankSafeTree rules holes value := by
+  have rowsShape : BindingRows bindings := bindingNames_success_rows bindings names parsed
+  intro row member
+  obtain ⟨name, annotation, value, rowShape⟩ :=
+    bindingRows_member_atom_name_of_parser rowsShape parsed member
+  have rowSafe : OrdinaryOrLambdaRankSafeTree rules holes row := by
+    cases safe with
+    | positional copySafe =>
+        cases copySafe with
+        | ordinaryList items headSafe children => exact .positional (children row member)
+        | _ => simp [bindingNames] at parsed
+    | ordinaryListRank items headSafe children => exact children row member
+    | fallbackListRank items usesCopyMany candidates children => exact children row member
+    | _ => simp [bindingNames] at parsed
+  have valueSafe : OrdinaryOrLambdaRankSafeTree rules holes value := by
+    have rowSafe' : OrdinaryOrLambdaRankSafeTree rules holes
+        (.list [.list [.atom name, annotation], value]) := by
+      rw [← rowShape]
+      exact rowSafe
+    exact OrdinaryOrLambdaRankSafeTree.bindingRowValueSafe name annotation value rowSafe'
+  exact ⟨name, annotation, value, rowShape, valueSafe⟩
 
 /-- The concrete let-root obligations packaged for a checked expansion yield
     the reusable rank-relevant certificate for that selected template. -/
@@ -5539,6 +8313,255 @@ theorem RootExpansionEvidence.template_no_formal_holes
     (evidence.holes.map Prod.fst) evidence.template evidence.member
     evidence.parameters_from_match atom occurs holeMember
 
+/-- A checked template's literal list head cannot be substituted from the
+    captured arguments. -/
+theorem RootExpansionEvidence.template_literal_head_notHole
+    {rules : List (Nat × Tree)} (graph : CheckedMacroGraph rules)
+    {fuel fresh final : Nat} {input output : Tree}
+    (evidence : RootExpansionEvidence rules fuel fresh input output final)
+    {head : Atom} {tail : List Tree}
+    (templateShape : evidence.template = .list (.atom head :: tail)) :
+    lookup head.name evidence.holes = none := by
+  have noHoles := evidence.template_no_formal_holes graph
+  rw [templateShape] at noHoles
+  cases found : lookup head.name evidence.holes with
+  | none => rfl
+  | some argument =>
+      have member : head.name ∈ evidence.holes.map Prod.fst :=
+        lookup_some_implies_mem_keys head.name evidence.holes argument found
+      have absent := noHoles head (.inList (by simp) (.here head))
+      exact False.elim (absent member)
+
+/-- Under the checked-graph no-hole invariant, a list that missed the outer
+    literal-macro gate cannot have a macro name as its literal head. This
+    turns the dispatch boolean into the `notMacro` premise used by the
+    lambda, let, and match proof routes. -/
+theorem RootExpansionEvidence.notMacro_of_dispatchGateFalse
+    {rules : List (Nat × Tree)} (graph : CheckedMacroGraph rules)
+    {fuel fresh final : Nat} {input output : Tree}
+    (evidence : RootExpansionEvidence rules fuel fresh input output final)
+    {head : Atom} {tail : List Tree}
+    (templateShape : evidence.template = .list (.atom head :: tail))
+    (gateFalse :
+      ((macroNames rules).contains head.name &&
+        (lookup head.name evidence.holes).isNone) = false) :
+    (macroNames rules).contains head.name = false := by
+  have notHole := evidence.template_literal_head_notHole graph templateShape
+  simpa [notHole] using gateFalse
+
+/-- If a checked expansion actually copied a literal lambda template, the
+    lambda dispatch could only have succeeded after its parameter list parsed
+    and its names passed the distinctness check. -/
+theorem RootExpansionEvidence.lambda_parameters_valid_of_copied
+    {rules : List (Nat × Tree)} {copyFuel fresh final : Nat}
+    {input output : Tree}
+    (evidence : RootExpansionEvidence rules (copyFuel + 1) fresh input output final)
+    (head : Atom) (parameters : List Tree) (result body : Tree)
+    (templateShape : evidence.template =
+      .list [.atom head, .list parameters, result, body])
+    (lambdaForm : head.name = "lambda")
+    (notMacro : (macroNames rules).contains head.name = false)
+    (notHole : lookup head.name evidence.holes = none) :
+    ∃ originalNames, parameterNames parameters = some originalNames ∧
+      Lexical.distinctNames originalNames = true := by
+  have notMacro' : (macroNames rules).contains "lambda" = false := by
+    simpa [lambdaForm] using notMacro
+  have notHole' : lookup "lambda" evidence.holes = none := by
+    simpa [lambdaForm] using notHole
+  have accepted := evidence.copied
+  rw [templateShape] at accepted
+  cases copyFuel with
+  | zero =>
+      simp [copyWithMacros, operations, named, lambdaForm, notMacro', notHole'] at accepted
+  | succ fuel =>
+      cases parsed : parameterNames parameters with
+      | none =>
+          simp [copyWithMacros, operations, named, lambdaForm, notMacro', notHole', parsed]
+            at accepted
+      | some originalNames =>
+          cases distinct : Lexical.distinctNames originalNames with
+          | false =>
+              simp [copyWithMacros, operations, named, lambdaForm, notMacro', notHole',
+                parsed, distinct] at accepted
+          | true => exact ⟨originalNames, by simpa [parsed], distinct⟩
+
+/-- The analogous successful-copy fact for let bindings. -/
+theorem RootExpansionEvidence.let_bindings_valid_of_copied
+    {rules : List (Nat × Tree)} {copyFuel fresh final : Nat}
+    {input output : Tree}
+    (evidence : RootExpansionEvidence rules (copyFuel + 1) fresh input output final)
+    (head : Atom) (bindings : List Tree) (body : Tree)
+    (templateShape : evidence.template = .list [.atom head, .list bindings, body])
+    (letForm : head.name = "let")
+    (notMacro : (macroNames rules).contains head.name = false)
+    (notHole : lookup head.name evidence.holes = none) :
+    ∃ originalNames, bindingNames bindings = some originalNames ∧
+      Lexical.distinctNames originalNames = true := by
+  have notMacro' : (macroNames rules).contains "let" = false := by
+    simpa [letForm] using notMacro
+  have notHole' : lookup "let" evidence.holes = none := by
+    simpa [letForm] using notHole
+  have accepted := evidence.copied
+  rw [templateShape] at accepted
+  cases copyFuel with
+  | zero =>
+      simp [copyWithMacros, operations, named, letForm, notMacro', notHole'] at accepted
+  | succ fuel =>
+      cases parsed : bindingNames bindings with
+      | none =>
+          simp [copyWithMacros, operations, named, letForm, notMacro', notHole', parsed]
+            at accepted
+      | some originalNames =>
+          cases distinct : Lexical.distinctNames originalNames with
+          | false =>
+              simp [copyWithMacros, operations, named, letForm, notMacro', notHole',
+                parsed, distinct] at accepted
+          | true => exact ⟨originalNames, by simpa [parsed], distinct⟩
+
+def MatchDefaultRootCopyFacts.of_ordinaryOrMacroChildren_of_checkedHead
+    {rules : List (Nat × Tree)} {copyFuel fresh final : Nat}
+    {input output : Tree}
+    (graph : CheckedMacroGraph rules)
+    (evidence : RootExpansionEvidence rules (copyFuel + 1) fresh input output final)
+    (head : Atom) (scrutinee body : Tree)
+    (templateShape : evidence.template =
+      .list [.atom head, scrutinee, .list [.list [], body]])
+    (matchForm : head.name = "match")
+    (notMacro : (macroNames rules).contains head.name = false)
+    (scrutineeSafe : OrdinaryOrMacroCopySafeTree (macroNames rules) evidence.holes scrutinee)
+    (bodySafe : OrdinaryOrMacroCopySafeTree (macroNames rules) evidence.holes body)
+    (parsed : MacroTermination.parameters evidence.rule =
+      some (evidence.holes.map Prod.fst, evidence.template)) :
+    MatchDefaultRootCopyFacts evidence := by
+  have notHole := evidence.template_literal_head_notHole graph templateShape
+  exact MatchDefaultRootCopyFacts.of_ordinaryOrMacroChildren evidence head scrutinee body
+    templateShape matchForm notMacro (by simpa [Option.isNone, notHole])
+    scrutineeSafe bodySafe parsed
+
+def MatchDefaultCasesRootCopyFacts.of_ordinaryOrMacroChildren_of_checkedHead
+    {rules : List (Nat × Tree)} {copyFuel fresh final : Nat}
+    {input output : Tree}
+    (graph : CheckedMacroGraph rules)
+    (evidence : RootExpansionEvidence rules (copyFuel + 1) fresh input output final)
+    (head : Atom) (scrutineeItems : List Tree)
+    (firstCase secondCase : Tree) (tail : List Tree)
+    (templateShape : evidence.template =
+      .list (.atom head :: .list scrutineeItems :: firstCase :: secondCase :: tail))
+    (matchForm : head.name = "match")
+    (notMacro : (macroNames rules).contains head.name = false)
+    (scrutineeSafe : OrdinaryOrMacroCopySafeTree (macroNames rules) evidence.holes
+      (.list scrutineeItems))
+    (casesSafe : OrdinaryOrMacroDefaultRowsSafe (macroNames rules) evidence.holes
+      (firstCase :: secondCase :: tail))
+    (parsed : MacroTermination.parameters evidence.rule =
+      some (evidence.holes.map Prod.fst, evidence.template)) :
+    MatchDefaultCasesRootCopyFacts evidence := by
+  have notHole := evidence.template_literal_head_notHole graph templateShape
+  exact MatchDefaultCasesRootCopyFacts.of_ordinaryOrMacroChildren evidence head
+    scrutineeItems firstCase secondCase tail templateShape matchForm notMacro
+    (by simpa [Option.isNone, notHole]) scrutineeSafe casesSafe parsed
+
+def LetRootCopyFacts.of_ordinaryOrMacroChildren_of_checkedHead
+    {rules : List (Nat × Tree)} {copyFuel fresh final : Nat}
+    {input output : Tree}
+    (graph : CheckedMacroGraph rules)
+    (evidence : RootExpansionEvidence rules (copyFuel + 1) fresh input output final)
+    (head : Atom) (bindings : List Tree) (body : Tree) (originalNames : List String)
+    (templateShape : evidence.template = .list [.atom head, .list bindings, body])
+    (letForm : head.name = "let")
+    (notMacro : (macroNames rules).contains head.name = false)
+    (noLetCandidates : targetsOfSignature head.name 2 0 rules = [])
+    (bindingNamesMatch : bindingNames bindings = some originalNames)
+    (bindingsDistinct : Lexical.distinctNames originalNames = true)
+    (bindingsSafe : OrdinaryOrMacroBindingRowsSafe (macroNames rules) evidence.holes bindings)
+    (bodySafe : OrdinaryOrMacroCopySafeTree (macroNames rules) evidence.holes body)
+    (generatedNamesAvoid : GeneratedBinderNamesAvoidRules rules)
+    (parsed : parameters evidence.rule =
+      some (evidence.holes.map Prod.fst, evidence.template)) :
+    LetRootCopyFacts evidence := by
+  have notHole := evidence.template_literal_head_notHole graph templateShape
+  exact LetRootCopyFacts.of_ordinaryOrMacroChildren evidence head bindings body originalNames
+    templateShape letForm notMacro notHole noLetCandidates bindingNamesMatch bindingsDistinct
+    bindingsSafe bodySafe generatedNamesAvoid parsed
+
+/-- A checked template cannot use a formal parameter name as its literal
+    list head. This convenience builder derives the lambda head's hole
+    exclusion from the checked expansion evidence instead of asking the
+    caller to restate it. -/
+def LambdaRootCopyFacts.of_ordinaryOrMacroBody_of_checkedHead
+    {rules : List (Nat × Tree)} {copyFuel fresh final : Nat}
+    {input output : Tree}
+    (graph : CheckedMacroGraph rules)
+    (evidence : RootExpansionEvidence rules (copyFuel + 1) fresh input output final)
+    (head : Atom) (parameters : List Tree) (resultExpr body : Tree)
+    (originalNames : List String)
+    (templateShape : evidence.template =
+      .list [.atom head, .list parameters, resultExpr, body])
+    (lambdaForm : head.name = "lambda")
+    (notMacro : (macroNames rules).contains head.name = false)
+    (noLambdaCandidates : targetsOfSignature head.name 3 0 rules = [])
+    (parameterNamesMatch : parameterNames parameters = some originalNames)
+    (parametersDistinct : Lexical.distinctNames originalNames = true)
+    (bodySafe : OrdinaryOrMacroCopySafeTree (macroNames rules) evidence.holes body)
+    (generatedNamesAvoid : GeneratedBinderNamesAvoidRules rules)
+    (parsed : MacroTermination.parameters evidence.rule =
+      some (evidence.holes.map Prod.fst, evidence.template)) :
+    LambdaRootCopyFacts evidence := by
+  have noHole := evidence.template_literal_head_notHole graph templateShape
+  exact LambdaRootCopyFacts.of_ordinaryOrMacroBody evidence head parameters resultExpr body
+    originalNames templateShape lambdaForm notMacro (by simpa [Option.isNone, noHole])
+    noLambdaCandidates parameterNamesMatch parametersDistinct bodySafe generatedNamesAvoid parsed
+
+def LambdaRootRankRelevantFacts.of_ordinaryOrMacroBody_of_checkedHead
+    {rules : List (Nat × Tree)} {copyFuel fresh final : Nat}
+    {input output : Tree}
+    (graph : CheckedMacroGraph rules)
+    (evidence : RootExpansionEvidence rules (copyFuel + 1) fresh input output final)
+    (head : Atom) (parameters : List Tree) (resultExpr body : Tree)
+    (originalNames : List String)
+    (templateShape : evidence.template =
+      .list [.atom head, .list parameters, resultExpr, body])
+    (lambdaForm : head.name = "lambda")
+    (notMacro : (macroNames rules).contains head.name = false)
+    (noLambdaCandidates : targetsOfSignature head.name 3 0 rules = [])
+    (parameterNamesMatch : parameterNames parameters = some originalNames)
+    (parametersDistinct : Lexical.distinctNames originalNames = true)
+    (bodySafe : OrdinaryOrMacroCopySafeTree (macroNames rules) evidence.holes body)
+    (parsed : MacroTermination.parameters evidence.rule =
+      some (evidence.holes.map Prod.fst, evidence.template)) :
+    LambdaRootRankRelevantFacts evidence := by
+  have noHole := evidence.template_literal_head_notHole graph templateShape
+  exact ⟨head, parameters, resultExpr, body, originalNames, templateShape, lambdaForm,
+    notMacro, (by simpa [Option.isNone, noHole]), noLambdaCandidates, parameterNamesMatch,
+    parametersDistinct,
+    copyRankRelevantForRules_of_copyShapeAtAllFuels (macroNames rules) evidence.origin
+      evidence.holes rules body
+      (bodySafe.toCopyShapesAtAllFuels (copyOrigin := evidence.origin)),
+    parsed⟩
+
+def LambdaRootRankRelevantFacts.of_ordinaryOrLambdaRankSafeBody_of_checkedHead
+    {rules : List (Nat × Tree)} {copyFuel fresh final : Nat}
+    {input output : Tree}
+    (graph : CheckedMacroGraph rules)
+    (evidence : RootExpansionEvidence rules (copyFuel + 1) fresh input output final)
+    (head : Atom) (parameters : List Tree) (resultExpr body : Tree)
+    (originalNames : List String)
+    (templateShape : evidence.template =
+      .list [.atom head, .list parameters, resultExpr, body])
+    (lambdaForm : head.name = "lambda")
+    (notMacro : (macroNames rules).contains head.name = false)
+    (noLambdaCandidates : targetsOfSignature head.name 3 0 rules = [])
+    (parameterNamesMatch : parameterNames parameters = some originalNames)
+    (parametersDistinct : Lexical.distinctNames originalNames = true)
+    (bodySafe : OrdinaryOrLambdaRankSafeTree rules evidence.holes body)
+    (parsed : MacroTermination.parameters evidence.rule =
+      some (evidence.holes.map Prod.fst, evidence.template)) :
+    LambdaRootRankRelevantFacts evidence := by
+  have noHole := evidence.template_literal_head_notHole graph templateShape
+  exact ⟨head, parameters, resultExpr, body, originalNames, templateShape, lambdaForm,
+    notMacro, (by simpa [Option.isNone, noHole]), noLambdaCandidates, parameterNamesMatch,
+    parametersDistinct, bodySafe.toCopyRankRelevantForRules evidence.origin, parsed⟩
+
 theorem CStep.frontier_block_of_root_copy_reduction_facts
     {rules : List (Nat × Tree)} {source target : ExpansionState}
     (step : CStep rules source target) (graph : CheckedMacroGraph rules)
@@ -5743,6 +8766,51 @@ theorem RootExpansionEvidence.root_copy_reduction_facts_of_rankRelevant
     rw [childrenEq]
     exact ListSubbag.append_suffix outputSubbagTemplate
 
+/-- The rank route specialized to the actual checked rule table. This lets
+    syntax-directed proofs use rule-specific dispatch facts without widening
+    them to unrelated rule tables. -/
+theorem RootExpansionEvidence.root_copy_reduction_facts_of_rankRelevantForRules
+    {rules : List (Nat × Tree)} (graph : CheckedMacroGraph rules)
+    (generatedAvoid : GeneratedBinderNamesAvoidRules rules)
+    {copyFuel fresh final : Nat} {rootInput rootOutput : Tree}
+    (evidence : RootExpansionEvidence rules (copyFuel + 1) fresh
+      rootInput rootOutput final)
+    (beforeRows afterRows : List (Nat × Tree))
+    (split : rules = beforeRows ++ (evidence.origin, evidence.rule) :: afterRows)
+    (rankRelevant : CopyRankRelevantForRules (macroNames rules)
+      evidence.origin evidence.holes rules evidence.template) :
+    (∀ outputHead, rootOutput = .atom outputHead →
+      ∃ templateHead, evidence.template = .atom templateHead) ∧
+    ListSubbag (callsFrontier rules rootOutput)
+      (staticChildren graph.edges beforeRows.length) := by
+  have noHoles : NoHoleOccurrence (evidence.holes.map Prod.fst)
+      evidence.template := evidence.template_no_formal_holes graph
+  have emptyBinderForm : RenameValuesHaveBinderForm [] := by
+    intro sourceHead replacement found
+    simp [lookup] at found
+  obtain ⟨rootShape, outputSubbagTemplate⟩ := rankRelevant generatedAvoid
+    (copyFuel + 1) [] fresh rootOutput final emptyBinderForm noHoles evidence.copied
+  constructor
+  · exact rootShape
+  · obtain ⟨dependencies, dependencyCheck, childrenEq⟩ :=
+      graph.rule_staticChildren_at_split beforeRows afterRows evidence.origin
+        evidence.rule (evidence.holes.map Prod.fst) evidence.template split
+        evidence.parameters_from_match
+    have templateCallsNoHoles := (calls_ignore_absent_holes graph.graphFuel).1 rules
+      (evidence.holes.map Prod.fst) evidence.template noHoles
+    have templateAccepted : calls graph.graphFuel rules [] evidence.template =
+        some dependencies := by
+      calc
+        calls graph.graphFuel rules [] evidence.template =
+            calls graph.graphFuel rules (evidence.holes.map Prod.fst)
+              evidence.template := templateCallsNoHoles.symm
+        _ = some dependencies := dependencyCheck
+    have templateDependenciesEq := callsFrontier_eq_of_success rules
+      evidence.template graph.graphFuel dependencies templateAccepted
+    rw [templateDependenciesEq] at outputSubbagTemplate
+    rw [childrenEq]
+    exact ListSubbag.append_suffix outputSubbagTemplate
+
 /-- Supported proof routes for one selected expansion. Generic rank-relevant
     and positional certificates coexist with the direct let and match-row
     proofs, so a CStep does not need one uniform copy argument for every root. -/
@@ -5754,6 +8822,10 @@ inductive RootCopyBlockRoute {rules : List (Nat × Tree)}
       CopyRankRelevantAtAllFuels (macroNames rules) evidence.origin
         evidence.holes evidence.template →
       RootCopyBlockRoute evidence
+  | rankRelevantForRules :
+      CopyRankRelevantForRules (macroNames rules) evidence.origin
+        evidence.holes rules evidence.template →
+      RootCopyBlockRoute evidence
   | shapePreserving :
       ShapePreservingTreeCopy evidence.origin evidence.holes []
         evidence.template rootOutput →
@@ -5762,8 +8834,11 @@ inductive RootCopyBlockRoute {rules : List (Nat × Tree)}
   | letShape : LetRootCopyFacts evidence → RootCopyBlockRoute evidence
   | matchCaseRows : MatchCaseRowsRootRankRelevantFacts evidence →
       RootCopyBlockRoute evidence
+  | matchCaseRowsForRules : MatchCaseRowsRootRankRelevantForRulesFacts evidence →
+      RootCopyBlockRoute evidence
   | matchCaseRowsShape : MatchCaseRowsRootCopyFacts evidence → RootCopyBlockRoute evidence
   | lambda : LambdaRootCopyFacts evidence → RootCopyBlockRoute evidence
+  | lambdaRankRelevant : LambdaRootRankRelevantFacts evidence → RootCopyBlockRoute evidence
   | emptyMatch : EmptyMatchRootCopyFacts evidence → RootCopyBlockRoute evidence
   | macroCall : MacroCallRootCopyFacts evidence → RootCopyBlockRoute evidence
   | macroCallShape : MacroCallRootShapeCopyFacts evidence → RootCopyBlockRoute evidence
@@ -5771,6 +8846,773 @@ inductive RootCopyBlockRoute {rules : List (Nat × Tree)}
   | singleCaseMatch : MatchSingleCaseRootCopyFacts evidence → RootCopyBlockRoute evidence
   | defaultMatchCases : MatchDefaultCasesRootCopyFacts evidence →
       RootCopyBlockRoute evidence
+
+/-- The positional proof route includes ordinary copies and syntax-specific
+    copies whose copied output is known to preserve the template's positions. -/
+def RootPositionalCopyFacts {rules : List (Nat × Tree)}
+    {copyFuel fresh final : Nat} {rootInput rootOutput : Tree}
+    (evidence : RootExpansionEvidence rules (copyFuel + 1) fresh
+      rootInput rootOutput final) : Prop :=
+  ShapePreservingTreeCopy evidence.origin evidence.holes []
+      evidence.template rootOutput ∨
+    Nonempty (EmptyMatchRootCopyFacts evidence) ∨
+    Nonempty (MacroCallRootCopyFacts evidence) ∨
+    Nonempty (MacroCallRootShapeCopyFacts evidence) ∨
+    Nonempty (MatchDefaultRootCopyFacts evidence) ∨
+    Nonempty (MatchDefaultCasesRootCopyFacts evidence)
+
+/-- Binder copies need their dedicated freshness and scope facts; let may use
+    either the generic rank-relevant proof or its positional proof. -/
+def RootBinderCopyFacts {rules : List (Nat × Tree)}
+    {copyFuel fresh final : Nat} {rootInput rootOutput : Tree}
+    (evidence : RootExpansionEvidence rules (copyFuel + 1) fresh
+      rootInput rootOutput final) : Prop :=
+  Nonempty (LambdaRootRankRelevantFacts evidence) ∨
+    Nonempty (LambdaRootCopyFacts evidence) ∨
+    Nonempty (LetRootRankRelevantFacts evidence) ∨
+    Nonempty (LetRootCopyFacts evidence)
+
+/-- Pattern-row matches use the row-aware route, which tracks bound names
+    across each case body. -/
+def RootMatchRowsCopyFacts {rules : List (Nat × Tree)}
+    {copyFuel fresh final : Nat} {rootInput rootOutput : Tree}
+    (evidence : RootExpansionEvidence rules (copyFuel + 1) fresh
+      rootInput rootOutput final) : Prop :=
+  Nonempty (MatchCaseRowsRootRankRelevantFacts evidence) ∨
+    Nonempty (MatchCaseRowsRootRankRelevantForRulesFacts evidence) ∨
+    Nonempty (MatchCaseRowsRootCopyFacts evidence) ∨
+    Nonempty (MatchSingleCaseRootCopyFacts evidence)
+
+/-- Syntax-directed certificate with four proof families: generic rank,
+    positional copy, binder-aware copy, and match-row-aware copy. The fields
+    are the explicit local safety premises for the selected root. -/
+inductive RootCopyDispatchCertificate {rules : List (Nat × Tree)}
+    {copyFuel fresh final : Nat} {rootInput rootOutput : Tree}
+    (evidence : RootExpansionEvidence rules (copyFuel + 1) fresh
+      rootInput rootOutput final) : Prop where
+  | genericRank :
+      CopyRankRelevantForRules (macroNames rules) evidence.origin
+        evidence.holes rules evidence.template →
+      RootCopyDispatchCertificate evidence
+  | positional (facts : RootPositionalCopyFacts evidence) :
+      RootCopyDispatchCertificate evidence
+  | binderAware (facts : RootBinderCopyFacts evidence) :
+      RootCopyDispatchCertificate evidence
+  | matchRows (facts : RootMatchRowsCopyFacts evidence) :
+      RootCopyDispatchCertificate evidence
+
+/-- Trees whose recursive copier uses only ordinary list and literal macro
+    branches directly yield the positional dispatch certificate. This makes
+    the nested macro route usable without a per-argument callback. -/
+theorem RootCopyDispatchCertificate.of_ordinaryOrMacroSafe
+    {rules : List (Nat × Tree)} {copyFuel fresh final : Nat}
+    {rootInput rootOutput : Tree}
+    {evidence : RootExpansionEvidence rules (copyFuel + 1) fresh
+      rootInput rootOutput final}
+    (safe : OrdinaryOrMacroCopySafeTree (macroNames rules) evidence.holes
+      evidence.template) :
+    RootCopyDispatchCertificate evidence := by
+  apply RootCopyDispatchCertificate.positional
+  apply Or.inl
+  exact safe.toCopyShapesAtAllFuels (copyOrigin := evidence.origin)
+    (copyFuel + 1) [] fresh rootOutput final evidence.copied
+
+/-- A recursive ordinary-list proof with parameterized lambdas uses the same
+    generic-rank dispatch family, specialized to this checked rule table. -/
+theorem RootCopyDispatchCertificate.of_ordinaryOrLambdaRankSafe
+    {rules : List (Nat × Tree)} {copyFuel fresh final : Nat}
+    {rootInput rootOutput : Tree}
+    {evidence : RootExpansionEvidence rules (copyFuel + 1) fresh
+      rootInput rootOutput final}
+    (safe : OrdinaryOrLambdaRankSafeTree rules evidence.holes evidence.template) :
+    RootCopyDispatchCertificate evidence :=
+  .genericRank (safe.toCopyRankRelevantForRules evidence.origin)
+
+/-- A literal macro-call root uses the generic-rank route when each recursively
+    copied argument has a rank-safe certificate. -/
+def RootCopyDispatchCertificate.of_macroCallRecursiveChildren
+    {rules : List (Nat × Tree)} {copyFuel fresh final : Nat}
+    {rootInput rootOutput : Tree}
+    (evidence : RootExpansionEvidence rules (copyFuel + 1) fresh
+      rootInput rootOutput final)
+    (head : Atom) (arguments : List Tree)
+    (templateShape : evidence.template = .list (.atom head :: arguments))
+    (knownMacro : (macroNames rules).contains head.name = true)
+    (headNotHole : lookup head.name evidence.holes = none)
+    (children : ∀ argument, argument ∈ arguments →
+      OrdinaryOrLambdaRankSafeTree rules evidence.holes argument) :
+    RootCopyDispatchCertificate evidence := by
+  apply RootCopyDispatchCertificate.of_ordinaryOrLambdaRankSafe
+  rw [templateShape]
+  exact .macroCall head arguments knownMacro headNotHole children
+
+/-- Direct fallback-list route for a selected root. The syntax condition
+    verifies that the copier takes `copyMany`; recursive children provide the
+    rank evidence used by the generic-rank dispatch family. -/
+def RootCopyDispatchCertificate.of_fallbackList
+    {rules : List (Nat × Tree)} {copyFuel fresh final : Nat}
+    {rootInput rootOutput : Tree}
+    (evidence : RootExpansionEvidence rules (copyFuel + 1) fresh
+      rootInput rootOutput final)
+    (items : List Tree)
+    (templateShape : evidence.template = .list items)
+    (dispatchSafe : CopyManyFallbackConditions (macroNames rules) evidence.holes items)
+    (children : ∀ child, child ∈ items →
+      OrdinaryOrLambdaRankSafeTree rules evidence.holes child) :
+    RootCopyDispatchCertificate evidence := by
+  apply RootCopyDispatchCertificate.of_ordinaryOrLambdaRankSafe
+  rw [templateShape]
+  exact OrdinaryOrLambdaRankSafeTree.fallbackList items dispatchSafe children
+
+/-- Classify every literal `match` root by its row count. A zero-row match
+    falls through to the generic list copier; one or more rows use the
+    corresponding rank-safe match constructor. -/
+def RootCopyDispatchCertificate.of_matchRecursiveChildren
+    {rules : List (Nat × Tree)} {copyFuel fresh final : Nat}
+    {rootInput rootOutput : Tree}
+    (evidence : RootExpansionEvidence rules (copyFuel + 1) fresh
+      rootInput rootOutput final)
+    (head : Atom) (scrutinee : Tree) (rows : List Tree)
+    (templateShape : evidence.template = .list (.atom head :: scrutinee :: rows))
+    (matchForm : head.name = "match")
+    (notMacro : (macroNames rules).contains head.name = false)
+    (notHole : lookup head.name evidence.holes = none)
+    (scrutineeSafe : OrdinaryOrLambdaRankSafeTree rules evidence.holes scrutinee)
+    (rowsSafe : OrdinaryOrLambdaRankSafeCaseRows rules evidence.holes rows) :
+    RootCopyDispatchCertificate evidence := by
+  apply RootCopyDispatchCertificate.of_ordinaryOrLambdaRankSafe
+  rw [templateShape]
+  cases rows with
+  | nil =>
+      have dispatchSafe :
+          CopyManyFallbackConditions (macroNames rules) evidence.holes
+            [.atom head, scrutinee] := by
+        constructor
+        · simp [CopyManyFallbackConditions, notMacro]
+        · simp [CopyManyFallbackConditions]
+      exact OrdinaryOrLambdaRankSafeTree.fallbackList [.atom head, scrutinee]
+        dispatchSafe (by
+          intro child member
+          rcases List.mem_cons.mp member with headMember | tailMember
+          · cases headMember
+            exact .positional (.atom head)
+          · have childEq : child = scrutinee := by simpa using tailMember
+            subst child
+            exact scrutineeSafe)
+  | cons first tail =>
+      cases tail with
+      | nil =>
+          exact OrdinaryOrLambdaRankSafeTree.matchSingleRow head scrutinee first
+            matchForm notMacro notHole scrutineeSafe (by simpa using rowsSafe)
+      | cons second rest =>
+          exact .matchRows head scrutinee first second rest matchForm notMacro notHole
+            scrutineeSafe rowsSafe
+
+/-- On a checked match-shaped root, the exhaustive dispatch classification
+    selects either the literal-macro route or the built-in match-row route. -/
+def RootCopyDispatchCertificate.of_checkedMatchDispatchCase
+    {rules : List (Nat × Tree)} {copyFuel fresh final : Nat}
+    {rootInput rootOutput : Tree}
+    (graph : CheckedMacroGraph rules)
+    (evidence : RootExpansionEvidence rules (copyFuel + 1) fresh
+      rootInput rootOutput final)
+    (head : Atom) (scrutinee firstCase : Tree) (tail : List Tree)
+    (templateShape : evidence.template =
+      .list (.atom head :: scrutinee :: firstCase :: tail))
+    (matchForm : head.name = "match")
+    (dispatch : CopyListDispatchCase (macroNames rules) evidence.holes
+      (.atom head :: scrutinee :: firstCase :: tail))
+    (macroChildrenSafe : ∀ child, child ∈ (scrutinee :: firstCase :: tail) →
+      OrdinaryOrLambdaRankSafeTree rules evidence.holes child)
+    (scrutineeSafe : OrdinaryOrLambdaRankSafeTree rules evidence.holes scrutinee)
+    (rowsSafe : OrdinaryOrLambdaRankSafeCaseRows rules evidence.holes
+      (firstCase :: tail)) :
+    RootCopyDispatchCertificate evidence := by
+  cases dispatch with
+  | macroCall =>
+      rename_i macroGate
+      have headNotHole := evidence.template_literal_head_notHole graph templateShape
+      have knownMacro : (macroNames rules).contains head.name = true := by
+        simpa [headNotHole] using macroGate
+      exact RootCopyDispatchCertificate.of_macroCallRecursiveChildren evidence head
+        (scrutinee :: firstCase :: tail) templateShape knownMacro headNotHole
+        macroChildrenSafe
+  | lambdaForm =>
+      rename_i parameters body macroGateFalse namedLambda
+      have isLambda : head.name = "lambda" := by
+        simpa [named] using namedLambda
+      rw [matchForm] at isLambda
+      exact False.elim ((by decide : ("match" : String) ≠ "lambda") isLambda)
+  | letForm =>
+      rename_i bindings macroGateFalse namedLet
+      have isLet : head.name = "let" := by
+        simpa [named] using namedLet
+      rw [matchForm] at isLet
+      exact False.elim ((by decide : ("match" : String) ≠ "let") isLet)
+  | matchRoot =>
+      rename_i macroGateFalse namedMatch
+      have notMacro := evidence.notMacro_of_dispatchGateFalse graph templateShape
+        macroGateFalse
+      have notHole := evidence.template_literal_head_notHole graph templateShape
+      exact RootCopyDispatchCertificate.of_matchRecursiveChildren evidence head
+        scrutinee (firstCase :: tail) templateShape matchForm notMacro notHole
+        scrutineeSafe rowsSafe
+  | fallback =>
+      rename_i conditions
+      have matchFalse := CopyManyFallbackConditions.match_false_of_three_or_more
+        (macroNames rules) evidence.holes (.atom head) scrutinee firstCase tail conditions
+      have matchTrue : named (.atom head) "match" = true := by
+        simpa [named] using matchForm
+      simp [matchTrue] at matchFalse
+
+/-- A checked lambda-shaped root follows either the outer macro priority or
+    the binder-aware lambda route. Parameter parsing and distinctness remain
+    explicit premises until they are extracted from copy success. -/
+def RootCopyDispatchCertificate.of_checkedLambdaDispatchCase
+    {rules : List (Nat × Tree)} {copyFuel fresh final : Nat}
+    {rootInput rootOutput : Tree}
+    (graph : CheckedMacroGraph rules)
+    (evidence : RootExpansionEvidence rules (copyFuel + 1) fresh
+      rootInput rootOutput final)
+    (head : Atom) (parameters : List Tree) (resultExpr body : Tree)
+    (templateShape : evidence.template =
+      .list [.atom head, .list parameters, resultExpr, body])
+    (lambdaForm : head.name = "lambda")
+    (dispatch : CopyListDispatchCase (macroNames rules) evidence.holes
+      [.atom head, .list parameters, resultExpr, body])
+    (macroChildrenSafe : ∀ child,
+      child ∈ ([.list parameters, resultExpr, body] : List Tree) →
+        OrdinaryOrLambdaRankSafeTree rules evidence.holes child)
+    (bodySafe : OrdinaryOrLambdaRankSafeTree rules evidence.holes body) :
+    RootCopyDispatchCertificate evidence := by
+  cases dispatch with
+  | macroCall =>
+      rename_i macroGate
+      have headNotHole := evidence.template_literal_head_notHole graph templateShape
+      have knownMacro : (macroNames rules).contains head.name = true := by
+        simpa [headNotHole] using macroGate
+      exact RootCopyDispatchCertificate.of_macroCallRecursiveChildren evidence head
+        ([.list parameters, resultExpr, body] : List Tree) templateShape knownMacro
+        headNotHole macroChildrenSafe
+  | lambdaForm =>
+      rename_i macroGateFalse namedLambda
+      have notMacro := evidence.notMacro_of_dispatchGateFalse graph templateShape
+        macroGateFalse
+      have noLambdaCandidates : targetsOfSignature head.name 3 0 rules = [] :=
+        targetsOfSignature_eq_nil_of_not_mem_macroNames rules head.name 3 0 (by
+          exact (contains_eq_false_iff_not_mem head.name (macroNames rules)).mp notMacro)
+      have notHole := evidence.template_literal_head_notHole graph templateShape
+      obtain ⟨originalNames, parameterNamesMatch, parametersDistinct⟩ :=
+        evidence.lambda_parameters_valid_of_copied head parameters resultExpr body
+          templateShape lambdaForm notMacro notHole
+      exact .binderAware (Or.inl ⟨
+        LambdaRootRankRelevantFacts.of_ordinaryOrLambdaRankSafeBody_of_checkedHead
+          graph evidence head parameters resultExpr body originalNames templateShape
+          lambdaForm notMacro noLambdaCandidates parameterNamesMatch parametersDistinct
+          bodySafe evidence.parameters_from_match⟩)
+  | matchRoot =>
+      rename_i macroGateFalse namedMatch
+      have isMatch : head.name = "match" := by
+        simpa [named] using namedMatch
+      rw [lambdaForm] at isMatch
+      exact False.elim ((by decide : ("lambda" : String) ≠ "match") isMatch)
+  | fallback =>
+      rename_i conditions
+      have lambdaFalse : named (.atom head) "lambda" = false := by
+        simp [CopyManyFallbackConditions] at conditions
+        exact conditions.2.1
+      have lambdaTrue : named (.atom head) "lambda" = true := by
+        simpa [named] using lambdaForm
+      simp [lambdaTrue] at lambdaFalse
+
+/-- A checked let-shaped root follows the literal-macro priority or the
+    binder-aware let route.  The binding parser, binding-row safety, body
+    safety, and generated-name exclusion are kept as explicit premises. -/
+def RootCopyDispatchCertificate.of_checkedLetDispatchCase
+    {rules : List (Nat × Tree)} {copyFuel fresh final : Nat}
+    {rootInput rootOutput : Tree}
+    (graph : CheckedMacroGraph rules)
+    (evidence : RootExpansionEvidence rules (copyFuel + 1) fresh
+      rootInput rootOutput final)
+    (head : Atom) (bindings : List Tree) (body : Tree)
+    (templateShape : evidence.template = .list [.atom head, .list bindings, body])
+    (letForm : head.name = "let")
+    (bodySafe : OrdinaryOrLambdaRankSafeTree rules evidence.holes body)
+    (dispatch : CopyListDispatchCase (macroNames rules) evidence.holes
+      [.atom head, .list bindings, body])
+    (macroChildrenSafe : ∀ child,
+      child ∈ ([.list bindings, body] : List Tree) →
+        OrdinaryOrLambdaRankSafeTree rules evidence.holes child) :
+    RootCopyDispatchCertificate evidence := by
+  cases dispatch with
+  | macroCall =>
+      rename_i macroGate
+      have headNotHole := evidence.template_literal_head_notHole graph templateShape
+      have knownMacro : (macroNames rules).contains head.name = true := by
+        simpa [headNotHole] using macroGate
+      exact RootCopyDispatchCertificate.of_macroCallRecursiveChildren evidence head
+        ([.list bindings, body] : List Tree) templateShape knownMacro headNotHole
+        macroChildrenSafe
+  | letForm =>
+      rename_i macroGateFalse namedLet
+      have notMacro := evidence.notMacro_of_dispatchGateFalse graph templateShape
+        macroGateFalse
+      have noLetCandidates : targetsOfSignature head.name 2 0 rules = [] :=
+        targetsOfSignature_eq_nil_of_not_mem_macroNames rules head.name 2 0
+          ((contains_eq_false_iff_not_mem head.name (macroNames rules)).mp notMacro)
+      have notHole := evidence.template_literal_head_notHole graph templateShape
+      obtain ⟨originalNames, bindingNamesMatch, bindingsDistinct⟩ :=
+        evidence.let_bindings_valid_of_copied head bindings body templateShape
+          letForm notMacro notHole
+      have bindingsTreeSafe := macroChildrenSafe (.list bindings) (by simp)
+      have bindingValuesSafe := bindingsTreeSafe.bindingValuesSafe bindingNamesMatch
+      have bindingsRank := OrdinaryOrLambdaRankSafeTree.bindingRowsRankRelevantForRules
+        bindingValuesSafe
+      have safeTree : OrdinaryOrLambdaRankSafeTree rules evidence.holes
+          evidence.template := by
+        rw [templateShape]
+        exact .letRoot head bindings body originalNames letForm notMacro notHole
+          noLetCandidates bindingNamesMatch bindingsDistinct bindingsRank bodySafe
+      exact RootCopyDispatchCertificate.of_ordinaryOrLambdaRankSafe safeTree
+  | matchRoot =>
+      rename_i macroGateFalse namedMatch
+      have isMatch : head.name = "match" := by
+        simpa [named] using namedMatch
+      rw [letForm] at isMatch
+      exact False.elim ((by decide : ("let" : String) ≠ "match") isMatch)
+  | fallback =>
+      rename_i conditions
+      have letFalse : named (.atom head) "let" = false := by
+        simp [CopyManyFallbackConditions] at conditions
+        exact conditions.2.1
+      have letTrue : named (.atom head) "let" = true := by
+        simpa [named] using letForm
+      simp [letTrue] at letFalse
+
+/-- The exhaustive fallback classification follows the generic rank route.
+    The other four classifications are ruled out by the same priority
+    conditions recorded in `CopyManyFallbackConditions`. -/
+def RootCopyDispatchCertificate.of_checkedFallbackDispatchCase
+    {rules : List (Nat × Tree)} {copyFuel fresh final : Nat}
+    {rootInput rootOutput : Tree}
+    (evidence : RootExpansionEvidence rules (copyFuel + 1) fresh
+      rootInput rootOutput final)
+    (items : List Tree)
+    (templateShape : evidence.template = .list items)
+    (dispatch : CopyListDispatchCase (macroNames rules) evidence.holes items)
+    (fallbackConditions : CopyManyFallbackConditions (macroNames rules)
+      evidence.holes items)
+    (childrenSafe : ∀ child, child ∈ items →
+      OrdinaryOrLambdaRankSafeTree rules evidence.holes child) :
+    RootCopyDispatchCertificate evidence := by
+  cases dispatch with
+  | macroCall =>
+      rename_i head arguments macroGate
+      have impossible := fallbackConditions.1
+      simp [macroGate] at impossible
+  | lambdaForm =>
+      rename_i head parameters result body macroGateFalse namedLambda
+      have lambdaFalse : named (.atom head) "lambda" = false := by
+        simp [CopyManyFallbackConditions] at fallbackConditions
+        exact fallbackConditions.2.1
+      simp [lambdaFalse] at namedLambda
+  | letForm =>
+      rename_i head bindings body macroGateFalse namedLet
+      have letFalse : named (.atom head) "let" = false := by
+        simp [CopyManyFallbackConditions] at fallbackConditions
+        exact fallbackConditions.2.1
+      simp [letFalse] at namedLet
+  | matchRoot =>
+      rename_i head scrutinee firstCase tail macroGateFalse namedMatch
+      have matchFalse := CopyManyFallbackConditions.match_false_of_three_or_more
+        (macroNames rules) evidence.holes (.atom head) scrutinee firstCase tail
+        fallbackConditions
+      simp [matchFalse] at namedMatch
+  | fallback =>
+      exact RootCopyDispatchCertificate.of_fallbackList evidence items
+        templateShape fallbackConditions childrenSafe
+
+/-- Combine the exhaustive copier classification with its five route
+    constructors.  The syntax-specific premises supply only binder parsing,
+    row safety, and recursive-child safety; dispatch priority itself is
+    derived from the checked template and the classifier. -/
+def RootCopyDispatchCertificate.of_checkedListDispatchCase
+    {rules : List (Nat × Tree)} {copyFuel fresh final : Nat}
+    {rootInput rootOutput : Tree}
+    (graph : CheckedMacroGraph rules)
+    (evidence : RootExpansionEvidence rules (copyFuel + 1) fresh
+      rootInput rootOutput final)
+    (items : List Tree)
+    (templateShape : evidence.template = .list items)
+    (dispatch : CopyListDispatchCase (macroNames rules) evidence.holes items)
+    (childrenSafe : ∀ child, child ∈ items →
+      OrdinaryOrLambdaRankSafeTree rules evidence.holes child) :
+    RootCopyDispatchCertificate evidence := by
+  cases dispatch with
+  | macroCall =>
+      rename_i head arguments macroGate
+      have headNotHole := evidence.template_literal_head_notHole graph templateShape
+      have knownMacro : (macroNames rules).contains head.name = true := by
+        simpa [headNotHole] using macroGate
+      exact RootCopyDispatchCertificate.of_macroCallRecursiveChildren evidence head
+        arguments templateShape knownMacro headNotHole (by
+          intro child member
+          exact childrenSafe child (List.mem_cons_of_mem (.atom head) member))
+  | lambdaForm =>
+      rename_i head parameters result body macroGateFalse namedLambda
+      have shape : evidence.template =
+          .list [.atom head, .list parameters, result, body] := by
+        simpa using templateShape
+      have isLambda : head.name = "lambda" := by
+        simpa [named] using namedLambda
+      have bodySafe := childrenSafe body (by simp)
+      exact RootCopyDispatchCertificate.of_checkedLambdaDispatchCase graph evidence
+        head parameters result body shape isLambda
+        (.lambdaForm head parameters result body macroGateFalse namedLambda)
+        (by
+          intro child member
+          exact childrenSafe child (by
+            simpa [List.mem_cons, or_assoc] using Or.inr member))
+        bodySafe
+  | letForm =>
+      rename_i head bindings body macroGateFalse namedLet
+      have shape : evidence.template =
+          .list [.atom head, .list bindings, body] := by
+        simpa using templateShape
+      have isLet : head.name = "let" := by
+        simpa [named] using namedLet
+      have bodySafe := childrenSafe body (by simp)
+      exact RootCopyDispatchCertificate.of_checkedLetDispatchCase graph evidence
+        head bindings body shape isLet bodySafe
+        (.letForm head bindings body macroGateFalse namedLet)
+        (by
+          intro child member
+          exact childrenSafe child (by
+            simpa [List.mem_cons, or_assoc] using Or.inr member))
+  | matchRoot =>
+      rename_i head scrutinee firstCase tail macroGateFalse namedMatch
+      have shape : evidence.template =
+          .list (.atom head :: scrutinee :: firstCase :: tail) := by
+        simpa using templateShape
+      have isMatch : head.name = "match" := by
+        simpa [named] using namedMatch
+      have notMacro := evidence.notMacro_of_dispatchGateFalse graph shape macroGateFalse
+      have notHole := evidence.template_literal_head_notHole graph shape
+      have rowsSyntax := evidence.match_case_rows_valid_of_copied graph head scrutinee
+        firstCase tail shape isMatch notMacro notHole
+      have rowsSafe := caseRows_toOrdinaryOrLambdaRankSafeCaseRows rowsSyntax (by
+        intro pattern body rowMember
+        have rowInItems : .list [.list pattern, body] ∈
+            (.atom head :: scrutinee :: firstCase :: tail) :=
+          List.mem_cons_of_mem _ (List.mem_cons_of_mem _ rowMember)
+        exact (childrenSafe (.list [.list pattern, body]) rowInItems).caseRowBody)
+      have scrutineeSafe := childrenSafe scrutinee (by simp)
+      exact RootCopyDispatchCertificate.of_checkedMatchDispatchCase graph evidence
+        head scrutinee firstCase tail shape isMatch
+        (.matchRoot head scrutinee firstCase tail macroGateFalse namedMatch)
+        (by
+          intro child member
+          exact childrenSafe child (by
+            simpa [List.mem_cons, List.mem_cons, or_assoc] using Or.inr member))
+        scrutineeSafe rowsSafe
+  | fallback =>
+      rename_i conditions
+      exact RootCopyDispatchCertificate.of_checkedFallbackDispatchCase evidence
+        items templateShape (.fallback items conditions) conditions childrenSafe
+
+/-- Safety evidence required by the exhaustive root-template dispatcher.
+    Its fields describe recursive children and the binder or row invariants
+    used by the built-in syntax forms. -/
+structure CheckedRootSyntaxSafety {rules : List (Nat × Tree)}
+    {copyFuel fresh final : Nat} {rootInput rootOutput : Tree}
+    (evidence : RootExpansionEvidence rules (copyFuel + 1) fresh
+      rootInput rootOutput final) where
+  childrenSafe : ∀ child, child ∈ (match evidence.template with
+    | .atom _ => []
+    | .list items => items) →
+    OrdinaryOrLambdaRankSafeTree rules evidence.holes child
+
+/-- Program-level certificate for the recursive syntax invariant of every
+    rule template. It quantifies over actual argument environments with the
+    same formal names, so a runtime step does not need a separate root-safety
+    proof. -/
+structure RootSyntaxCheckedMacroProgram (rules : List (Nat × Tree))
+    extends CheckedMacroProgram rules where
+  ruleTemplatesSafe : ∀ (owner : Nat) (rule : Tree) (formalNames : List String)
+      (template : Tree),
+    (owner, rule) ∈ rules →
+    MacroTermination.parameters rule = some (formalNames, template) →
+    ∀ (holes : Holes), holes.map Prod.fst = formalNames →
+      OrdinaryOrLambdaRankSafeTree rules holes template
+
+theorem RootExpansionEvidence.rankSafe_of_rootSyntaxCheckedProgram
+    {rules : List (Nat × Tree)} (program : RootSyntaxCheckedMacroProgram rules)
+    {fuel fresh final : Nat} {input output : Tree}
+    (evidence : RootExpansionEvidence rules fuel fresh input output final) :
+    OrdinaryOrLambdaRankSafeTree rules evidence.holes evidence.template := by
+  exact program.ruleTemplatesSafe evidence.origin evidence.rule
+    (evidence.holes.map Prod.fst) evidence.template evidence.member
+    evidence.parameters_from_match evidence.holes rfl
+
+/-- Every selected template is either an atom, which takes the positional
+    route, or a list whose concrete copier branch is classified exhaustively
+    and connected to one of the four root-certificate families. -/
+def RootCopyDispatchCertificate.of_checkedRootSyntax
+    {rules : List (Nat × Tree)} {copyFuel fresh final : Nat}
+    {rootInput rootOutput : Tree}
+    (graph : CheckedMacroGraph rules)
+    (evidence : RootExpansionEvidence rules (copyFuel + 1) fresh
+      rootInput rootOutput final)
+    (template : Tree) (templateEq : evidence.template = template)
+    (childrenSafe : ∀ child, child ∈ (match template with
+      | .atom _ => []
+      | .list items => items) →
+      OrdinaryOrLambdaRankSafeTree rules evidence.holes child) :
+    RootCopyDispatchCertificate evidence := by
+  cases template with
+  | atom value =>
+      apply RootCopyDispatchCertificate.of_ordinaryOrMacroSafe
+      simpa [templateEq] using
+        (OrdinaryOrMacroCopySafeTree.atom (macros := macroNames rules)
+          (holes := evidence.holes) value)
+  | list items =>
+      apply RootCopyDispatchCertificate.of_checkedListDispatchCase graph evidence items
+        (by simpa using templateEq) (copyListDispatchCase_total (macroNames rules)
+          evidence.holes items)
+      · intro child member
+        exact childrenSafe child (by simpa using member)
+
+/-- Turn one of the four syntax-aware safety certificates into the common
+    root-copy route consumed by the arbitrary-step rank theorem. -/
+theorem RootCopyDispatchCertificate.toRootCopyBlockRoute
+    {rules : List (Nat × Tree)} {copyFuel fresh final : Nat}
+    {rootInput rootOutput : Tree}
+    {evidence : RootExpansionEvidence rules (copyFuel + 1) fresh
+      rootInput rootOutput final}
+    (certificate : RootCopyDispatchCertificate evidence) :
+    RootCopyBlockRoute evidence := by
+  cases certificate with
+  | genericRank facts => exact .rankRelevantForRules facts
+  | positional facts =>
+      rcases facts with shape | emptyMatch | macroCall | macroCallShape |
+        defaultMatch | defaultMatchCases
+      · exact .shapePreserving shape
+      · exact .emptyMatch (Classical.choice emptyMatch)
+      · exact .macroCall (Classical.choice macroCall)
+      · exact .macroCallShape (Classical.choice macroCallShape)
+      · exact .defaultMatch (Classical.choice defaultMatch)
+      · exact .defaultMatchCases (Classical.choice defaultMatchCases)
+  | binderAware facts =>
+      rcases facts with lambdaRank | lambda | letRank | letShape
+      · exact .lambdaRankRelevant (Classical.choice lambdaRank)
+      · exact .lambda (Classical.choice lambda)
+      · exact .letRoot (Classical.choice letRank)
+      · exact .letShape (Classical.choice letShape)
+  | matchRows facts =>
+      rcases facts with caseRowsRank | caseRowsForRules | caseRowsShape | singleCase
+      · exact .matchCaseRowsForRules
+          (Classical.choice caseRowsRank).toRankRelevantForRulesFacts
+      · exact .matchCaseRowsForRules (Classical.choice caseRowsForRules)
+      · exact .matchCaseRowsShape (Classical.choice caseRowsShape)
+      · exact .singleCaseMatch (Classical.choice singleCase)
+
+/-- Every concrete root-copy route belongs to one of the four dispatch
+    certificate families. This reverse direction makes the family
+    classification independent of which syntax-specific proof built the
+    route. -/
+theorem RootCopyDispatchCertificate.ofRootCopyBlockRoute
+    {rules : List (Nat × Tree)} {copyFuel fresh final : Nat}
+    {rootInput rootOutput : Tree}
+    {evidence : RootExpansionEvidence rules (copyFuel + 1) fresh
+      rootInput rootOutput final}
+    (route : RootCopyBlockRoute evidence) :
+    RootCopyDispatchCertificate evidence := by
+  cases route with
+  | rankRelevant facts =>
+      exact RootCopyDispatchCertificate.genericRank
+        (copyRankRelevantForRules_of_atAllFuels facts)
+  | rankRelevantForRules facts => exact .genericRank facts
+  | shapePreserving facts => exact .positional (Or.inl facts)
+  | letRoot facts => exact .binderAware (Or.inr (Or.inr (Or.inl ⟨facts⟩)))
+  | letShape facts => exact .binderAware (Or.inr (Or.inr (Or.inr ⟨facts⟩)))
+  | matchCaseRows facts => exact .matchRows (Or.inl ⟨facts⟩)
+  | matchCaseRowsForRules facts => exact .matchRows (Or.inr (Or.inl ⟨facts⟩))
+  | matchCaseRowsShape facts => exact .matchRows (Or.inr (Or.inr (Or.inl ⟨facts⟩)))
+  | lambda facts => exact .binderAware (Or.inr (Or.inl ⟨facts⟩))
+  | lambdaRankRelevant facts => exact .binderAware (Or.inl ⟨facts⟩)
+  | emptyMatch facts => exact .positional (Or.inr (Or.inl ⟨facts⟩))
+  | macroCall facts => exact .positional (Or.inr (Or.inr (Or.inl ⟨facts⟩)))
+  | macroCallShape facts =>
+      exact .positional (Or.inr (Or.inr (Or.inr (Or.inl ⟨facts⟩))))
+  | defaultMatch facts =>
+      exact .positional (Or.inr (Or.inr (Or.inr (Or.inr (Or.inl ⟨facts⟩)))))
+  | singleCaseMatch facts => exact .matchRows (Or.inr (Or.inr (Or.inr ⟨facts⟩)))
+  | defaultMatchCases facts =>
+      exact .positional (Or.inr (Or.inr (Or.inr (Or.inr (Or.inr ⟨facts⟩)))))
+
+def RootCopyDispatchCertificate.of_matchCaseRowsRankFacts
+    {rules : List (Nat × Tree)} {copyFuel fresh final : Nat}
+    {rootInput rootOutput : Tree}
+    {evidence : RootExpansionEvidence rules (copyFuel + 1) fresh
+      rootInput rootOutput final}
+    (facts : MatchCaseRowsRootRankRelevantFacts evidence) :
+    RootCopyDispatchCertificate evidence :=
+  .matchRows (Or.inr (Or.inl ⟨facts.toRankRelevantForRulesFacts⟩))
+
+def RootCopyDispatchCertificate.of_matchCaseRowsRankRelevantForRulesFacts
+    {rules : List (Nat × Tree)} {copyFuel fresh final : Nat}
+    {rootInput rootOutput : Tree}
+    {evidence : RootExpansionEvidence rules (copyFuel + 1) fresh
+      rootInput rootOutput final}
+    (facts : MatchCaseRowsRootRankRelevantForRulesFacts evidence) :
+    RootCopyDispatchCertificate evidence :=
+  .matchRows (Or.inr (Or.inl ⟨facts⟩))
+
+def RootCopyDispatchCertificate.of_matchCaseRowsShapeFacts
+    {rules : List (Nat × Tree)} {copyFuel fresh final : Nat}
+    {rootInput rootOutput : Tree}
+    {evidence : RootExpansionEvidence rules (copyFuel + 1) fresh
+      rootInput rootOutput final}
+    (facts : MatchCaseRowsRootCopyFacts evidence) :
+    RootCopyDispatchCertificate evidence :=
+  .matchRows (Or.inr (Or.inr (Or.inl ⟨facts⟩)))
+
+def RootCopyDispatchCertificate.of_lambdaFacts
+    {rules : List (Nat × Tree)} {copyFuel fresh final : Nat}
+    {rootInput rootOutput : Tree}
+    {evidence : RootExpansionEvidence rules (copyFuel + 1) fresh
+      rootInput rootOutput final}
+    (facts : LambdaRootCopyFacts evidence) :
+    RootCopyDispatchCertificate evidence :=
+  .binderAware (Or.inr (Or.inl ⟨facts⟩))
+
+def RootCopyDispatchCertificate.of_lambdaRankRelevantFacts
+    {rules : List (Nat × Tree)} {copyFuel fresh final : Nat}
+    {rootInput rootOutput : Tree}
+    {evidence : RootExpansionEvidence rules (copyFuel + 1) fresh
+      rootInput rootOutput final}
+    (facts : LambdaRootRankRelevantFacts evidence) :
+    RootCopyDispatchCertificate evidence :=
+  .binderAware (Or.inl ⟨facts⟩)
+
+def RootCopyDispatchCertificate.of_lambdaRankRelevantBodySafe
+    {rules : List (Nat × Tree)} {copyFuel fresh final : Nat}
+    {rootInput rootOutput : Tree}
+    (graph : CheckedMacroGraph rules)
+    (evidence : RootExpansionEvidence rules (copyFuel + 1) fresh
+      rootInput rootOutput final)
+    (head : Atom) (parameters : List Tree) (resultExpr body : Tree)
+    (templateShape : evidence.template =
+      .list [.atom head, .list parameters, resultExpr, body])
+    (lambdaForm : head.name = "lambda")
+    (notMacro : (macroNames rules).contains head.name = false)
+    (noLambdaCandidates : targetsOfSignature head.name 3 0 rules = [])
+    (parameterNamesMatch : parameterNames parameters = some originalNames)
+    (parametersDistinct : Lexical.distinctNames originalNames = true)
+    (bodySafe : OrdinaryOrMacroCopySafeTree (macroNames rules) evidence.holes body)
+    (parsed : MacroTermination.parameters evidence.rule =
+      some (evidence.holes.map Prod.fst, evidence.template)) :
+    RootCopyDispatchCertificate evidence :=
+  RootCopyDispatchCertificate.of_lambdaRankRelevantFacts
+    (LambdaRootRankRelevantFacts.of_ordinaryOrMacroBody_of_checkedHead graph evidence head
+      parameters resultExpr body originalNames templateShape lambdaForm notMacro
+      noLambdaCandidates parameterNamesMatch parametersDistinct bodySafe parsed)
+
+def RootCopyDispatchCertificate.of_lambdaRankRelevantRecursiveBodySafe
+    {rules : List (Nat × Tree)} {copyFuel fresh final : Nat}
+    {rootInput rootOutput : Tree}
+    (graph : CheckedMacroGraph rules)
+    (evidence : RootExpansionEvidence rules (copyFuel + 1) fresh
+      rootInput rootOutput final)
+    (head : Atom) (parameters : List Tree) (resultExpr body : Tree)
+    (originalNames : List String)
+    (templateShape : evidence.template =
+      .list [.atom head, .list parameters, resultExpr, body])
+    (lambdaForm : head.name = "lambda")
+    (notMacro : (macroNames rules).contains head.name = false)
+    (noLambdaCandidates : targetsOfSignature head.name 3 0 rules = [])
+    (parameterNamesMatch : parameterNames parameters = some originalNames)
+    (parametersDistinct : Lexical.distinctNames originalNames = true)
+    (bodySafe : OrdinaryOrLambdaRankSafeTree rules evidence.holes body)
+    (parsed : MacroTermination.parameters evidence.rule =
+      some (evidence.holes.map Prod.fst, evidence.template)) :
+    RootCopyDispatchCertificate evidence :=
+  RootCopyDispatchCertificate.of_lambdaRankRelevantFacts
+    (LambdaRootRankRelevantFacts.of_ordinaryOrLambdaRankSafeBody_of_checkedHead graph evidence
+      head parameters resultExpr body originalNames templateShape lambdaForm notMacro
+      noLambdaCandidates parameterNamesMatch parametersDistinct bodySafe parsed)
+
+def RootCopyDispatchCertificate.of_letRankFacts
+    {rules : List (Nat × Tree)} {copyFuel fresh final : Nat}
+    {rootInput rootOutput : Tree}
+    {evidence : RootExpansionEvidence rules (copyFuel + 1) fresh
+      rootInput rootOutput final}
+    (facts : LetRootRankRelevantFacts evidence) :
+    RootCopyDispatchCertificate evidence :=
+  .binderAware (Or.inr (Or.inr (Or.inl ⟨facts⟩)))
+
+def RootCopyDispatchCertificate.of_letShapeFacts
+    {rules : List (Nat × Tree)} {copyFuel fresh final : Nat}
+    {rootInput rootOutput : Tree}
+    {evidence : RootExpansionEvidence rules (copyFuel + 1) fresh
+      rootInput rootOutput final}
+    (facts : LetRootCopyFacts evidence) :
+    RootCopyDispatchCertificate evidence :=
+  .binderAware (Or.inr (Or.inr (Or.inr ⟨facts⟩)))
+
+def RootCopyDispatchCertificate.of_emptyMatchFacts
+    {rules : List (Nat × Tree)} {copyFuel fresh final : Nat}
+    {rootInput rootOutput : Tree}
+    {evidence : RootExpansionEvidence rules (copyFuel + 1) fresh
+      rootInput rootOutput final}
+    (facts : EmptyMatchRootCopyFacts evidence) :
+    RootCopyDispatchCertificate evidence :=
+  .positional (Or.inr (Or.inl ⟨facts⟩))
+
+def RootCopyDispatchCertificate.of_macroCallFacts
+    {rules : List (Nat × Tree)} {copyFuel fresh final : Nat}
+    {rootInput rootOutput : Tree}
+    {evidence : RootExpansionEvidence rules (copyFuel + 1) fresh
+      rootInput rootOutput final}
+    (facts : MacroCallRootCopyFacts evidence) :
+    RootCopyDispatchCertificate evidence :=
+  .positional (Or.inr (Or.inr (Or.inl ⟨facts⟩)))
+
+def RootCopyDispatchCertificate.of_macroCallShapeFacts
+    {rules : List (Nat × Tree)} {copyFuel fresh final : Nat}
+    {rootInput rootOutput : Tree}
+    {evidence : RootExpansionEvidence rules (copyFuel + 1) fresh
+      rootInput rootOutput final}
+    (facts : MacroCallRootShapeCopyFacts evidence) :
+    RootCopyDispatchCertificate evidence :=
+  .positional (Or.inr (Or.inr (Or.inr (Or.inl ⟨facts⟩))))
+
+def RootCopyDispatchCertificate.of_defaultMatchFacts
+    {rules : List (Nat × Tree)} {copyFuel fresh final : Nat}
+    {rootInput rootOutput : Tree}
+    {evidence : RootExpansionEvidence rules (copyFuel + 1) fresh
+      rootInput rootOutput final}
+    (facts : MatchDefaultRootCopyFacts evidence) :
+    RootCopyDispatchCertificate evidence :=
+  .positional (Or.inr (Or.inr (Or.inr (Or.inr (Or.inl ⟨facts⟩)))))
+
+def RootCopyDispatchCertificate.of_defaultMatchCasesFacts
+    {rules : List (Nat × Tree)} {copyFuel fresh final : Nat}
+    {rootInput rootOutput : Tree}
+    {evidence : RootExpansionEvidence rules (copyFuel + 1) fresh
+      rootInput rootOutput final}
+    (facts : MatchDefaultCasesRootCopyFacts evidence) :
+    RootCopyDispatchCertificate evidence :=
+  .positional (Or.inr (Or.inr (Or.inr (Or.inr (Or.inr ⟨facts⟩)))))
+
+def RootCopyDispatchCertificate.of_matchSingleCaseFacts
+    {rules : List (Nat × Tree)} {copyFuel fresh final : Nat}
+    {rootInput rootOutput : Tree}
+    {evidence : RootExpansionEvidence rules (copyFuel + 1) fresh
+      rootInput rootOutput final}
+    (facts : MatchSingleCaseRootCopyFacts evidence) :
+    RootCopyDispatchCertificate evidence :=
+  .matchRows (Or.inr (Or.inr (Or.inr ⟨facts⟩)))
 
 /-- The ordinary recursive-copy branch of the dispatcher is covered by the
     counter-neutrality condition itself. In particular, once the selected
@@ -5787,8 +9629,20 @@ theorem RootCopyBlockRoute.of_counterNeutralTemplate
     RootCopyBlockRoute evidence := by
   apply RootCopyBlockRoute.shapePreserving
   exact (copyWithMacros_counterNeutralTree_copies_any_fuel
-    (macroNames rules) evidence.template neutral copyFuel evidence.origin fresh
+    (macroNames rules) evidence.template neutral (copyFuel + 1) evidence.origin fresh
     evidence.holes [] rootOutput final evidence.copied).toShapePreserving
+
+theorem RootCopyDispatchCertificate.of_counterNeutralTemplate
+    {rules : List (Nat × Tree)} {copyFuel fresh final : Nat}
+    {rootInput rootOutput : Tree}
+    {evidence : RootExpansionEvidence rules (copyFuel + 1) fresh
+      rootInput rootOutput final}
+    (neutral : CounterNeutralTree (macroNames rules) evidence.template) :
+    RootCopyDispatchCertificate evidence := by
+  apply RootCopyDispatchCertificate.positional
+  exact Or.inl ((copyWithMacros_counterNeutralTree_copies_any_fuel
+    (macroNames rules) evidence.template neutral (copyFuel + 1) evidence.origin fresh
+    evidence.holes [] rootOutput final evidence.copied).toShapePreserving)
 
 /-- Every supported route produces the common checked root-reduction facts. -/
 theorem RootCopyBlockRoute.toRootCopyReductionFacts
@@ -5807,6 +9661,9 @@ theorem RootCopyBlockRoute.toRootCopyReductionFacts
   cases route with
   | rankRelevant rankFacts =>
       exact evidence.root_copy_reduction_facts_of_rankRelevant graph generatedAvoid
+        beforeRows afterRows split rankFacts
+  | rankRelevantForRules rankFacts =>
+      exact evidence.root_copy_reduction_facts_of_rankRelevantForRules graph generatedAvoid
         beforeRows afterRows split rankFacts
   | shapePreserving shape =>
       exact evidence.root_copy_reduction_facts_of_shapePreserving graph
@@ -5834,6 +9691,8 @@ theorem RootCopyBlockRoute.toRootCopyReductionFacts
           facts.bindingsDistinct facts.bindingsShapeAll facts.bodyShapeAll
           facts.generatedNamesAvoid beforeRows afterRows split facts.parsed
   | matchCaseRows matchFacts =>
+      exact matchFacts.toRootCopyReductionFacts graph beforeRows afterRows split
+  | matchCaseRowsForRules matchFacts =>
       exact matchFacts.toRootCopyReductionFacts graph beforeRows afterRows split
   | matchCaseRowsShape facts =>
       have accepted := evidence.copied
@@ -5874,7 +9733,9 @@ theorem RootCopyBlockRoute.toRootCopyReductionFacts
           facts.parameters facts.resultExpr facts.lambdaBody facts.templateShape facts.lambdaForm
           facts.notMacro facts.notHole facts.noLambdaCandidates facts.originalNames
           facts.parameterNamesMatch facts.parametersDistinct facts.bodyShapeAll
-          facts.generatedNamesAvoid beforeRows afterRows split facts.parsed
+          generatedAvoid beforeRows afterRows split facts.parsed
+  | lambdaRankRelevant facts =>
+      exact facts.toRootCopyReductionFacts graph generatedAvoid beforeRows afterRows split
   | emptyMatch facts =>
       have wholeShape := evidence.empty_match_shapePreserving_copy facts.head
         facts.scrutinee facts.templateShape facts.matchForm facts.notMacro facts.notHole
@@ -5978,6 +9839,148 @@ theorem CStep.frontier_block_of_root_copy_routes
   exact RootCopyBlockRoute.toRootCopyReductionFacts graph generatedAvoid route
     beforeRows afterRows split
 
+/-- A `CStep` obtains the same frontier block when each selected template has
+    one of the four syntax-aware certificates, without callers constructing
+    the lower-level route constructors themselves. -/
+theorem CStep.frontier_block_of_dispatch_copy_certificates
+    {rules : List (Nat × Tree)} {source target : ExpansionState}
+    (step : CStep rules source target) (graph : CheckedMacroGraph rules)
+    (generatedAvoid : GeneratedBinderNamesAvoidRules rules)
+    (certificates : ∀ {rootInput rootOutput : Tree}
+      (evidenceNonempty : Nonempty (RootExpansionEvidence rules (target.fuel + 1)
+        source.fresh rootInput rootOutput target.fresh))
+      (selected : RootExpansionEvidence rules (target.fuel + 1)
+        source.fresh rootInput rootOutput target.fresh)
+      (beforeRows afterRows : List (Nat × Tree)),
+      (rules = beforeRows ++ (selected.origin, selected.rule) :: afterRows ∧
+        (∀ prior, prior ∈ beforeRows →
+          (matchRule prior.2 rootInput).isNone = true)) →
+      RootCopyDispatchCertificate selected) :
+    FrontierExpansionBlock graph.edges
+      (callsFrontier rules source.tree) (callsFrontier rules target.tree) := by
+  apply step.frontier_block_of_root_copy_routes graph generatedAvoid
+  intro rootInput rootOutput evidenceNonempty selected beforeRows afterRows splitAndFirst
+  exact RootCopyDispatchCertificate.toRootCopyBlockRoute
+    (certificates evidenceNonempty selected beforeRows afterRows splitAndFirst)
+
+/-- Any successful root copy whose direct children satisfy the recursive
+    syntax-safety predicate is assigned one of the four block-route families.
+    Atom roots and all list-copy branches are covered by the dispatcher. -/
+theorem RootExpansionEvidence.copy_route_of_checked_syntax
+    {rules : List (Nat × Tree)} (graph : CheckedMacroGraph rules)
+    {copyFuel fresh final : Nat} {rootInput rootOutput : Tree}
+    (evidence : RootExpansionEvidence rules (copyFuel + 1) fresh
+      rootInput rootOutput final)
+    (childrenSafe : ∀ child, child ∈ (match evidence.template with
+      | .atom _ => []
+      | .list items => items) →
+      OrdinaryOrLambdaRankSafeTree rules evidence.holes child) :
+    RootCopyBlockRoute evidence := by
+  exact (RootCopyDispatchCertificate.of_checkedRootSyntax graph evidence
+    evidence.template rfl childrenSafe).toRootCopyBlockRoute
+
+/-- A runtime step has a ranked frontier block when every selected rule
+    expansion carries the local syntax-safety fields consumed by the
+    exhaustive root dispatcher. -/
+theorem CStep.frontier_block_of_checked_root_syntax
+    {rules : List (Nat × Tree)} {source target : ExpansionState}
+    (step : CStep rules source target) (program : CheckedMacroProgram rules)
+    (syntaxSafety : ∀ {rootInput rootOutput : Tree}
+      (selected : RootExpansionEvidence rules (target.fuel + 1)
+        source.fresh rootInput rootOutput target.fresh),
+      CheckedRootSyntaxSafety selected) :
+    FrontierExpansionBlock program.graph.edges
+      (callsFrontier rules source.tree) (callsFrontier rules target.tree) := by
+  apply step.frontier_block_of_root_copy_routes program.graph
+    program.generatedBinderNamesAvoidRules
+  intro rootInput rootOutput evidenceNonempty selected beforeRows afterRows splitAndFirst
+  exact selected.copy_route_of_checked_syntax program.graph
+    (syntaxSafety selected).childrenSafe
+
+/-- When recursive syntax safety is certified once for every rule template,
+    every selected root of an arbitrary runtime step receives a four-family
+    dispatch certificate automatically. -/
+theorem CStep.frontier_block_of_root_syntax_checked_program
+    {rules : List (Nat × Tree)} {source target : ExpansionState}
+    (step : CStep rules source target)
+    (program : RootSyntaxCheckedMacroProgram rules) :
+    FrontierExpansionBlock program.toCheckedMacroProgram.graph.edges
+      (callsFrontier rules source.tree) (callsFrontier rules target.tree) := by
+  have generatedAvoid : GeneratedBinderNamesAvoidRules rules :=
+    generatedBinderNamesAvoidRules_of_sourceRulesValid rules program.sourceRulesValid
+  apply step.frontier_block_of_dispatch_copy_certificates program.graph generatedAvoid
+  intro rootInput rootOutput evidenceNonempty selected beforeRows afterRows splitAndFirst
+  exact RootCopyDispatchCertificate.of_ordinaryOrLambdaRankSafe
+    (selected.rankSafe_of_rootSyntaxCheckedProgram program)
+
+/-- Ordinary recursive-copy syntax with nested literal macro calls is a
+    directly usable sufficient condition for every selected root of a CStep. -/
+theorem CStep.frontier_block_of_ordinaryOrMacro_copy_safe_templates
+    {rules : List (Nat × Tree)} {source target : ExpansionState}
+    (step : CStep rules source target) (graph : CheckedMacroGraph rules)
+    (generatedAvoid : GeneratedBinderNamesAvoidRules rules)
+    (safe : ∀ {rootInput rootOutput : Tree}
+      (evidenceNonempty : Nonempty (RootExpansionEvidence rules (target.fuel + 1)
+        source.fresh rootInput rootOutput target.fresh))
+      (selected : RootExpansionEvidence rules (target.fuel + 1)
+        source.fresh rootInput rootOutput target.fresh)
+      (beforeRows afterRows : List (Nat × Tree)),
+      (rules = beforeRows ++ (selected.origin, selected.rule) :: afterRows ∧
+        (∀ prior, prior ∈ beforeRows →
+          (matchRule prior.2 rootInput).isNone = true)) →
+      OrdinaryOrMacroCopySafeTree (macroNames rules) selected.holes selected.template) :
+    FrontierExpansionBlock graph.edges
+      (callsFrontier rules source.tree) (callsFrontier rules target.tree) := by
+  apply step.frontier_block_of_dispatch_copy_certificates graph generatedAvoid
+  intro rootInput rootOutput evidenceNonempty selected beforeRows afterRows splitAndFirst
+  exact RootCopyDispatchCertificate.of_ordinaryOrMacroSafe
+    (safe evidenceNonempty selected beforeRows afterRows splitAndFirst)
+
+/-- Recursive rank-safe templates, including parameterized lambdas, lets, and
+    rank-safe match rows, directly supply the generic-rank dispatch family. -/
+theorem CStep.frontier_block_of_ordinaryOrLambda_rank_safe_templates
+    {rules : List (Nat × Tree)} {source target : ExpansionState}
+    (step : CStep rules source target) (graph : CheckedMacroGraph rules)
+    (generatedAvoid : GeneratedBinderNamesAvoidRules rules)
+    (safe : ∀ {rootInput rootOutput : Tree}
+      (evidenceNonempty : Nonempty (RootExpansionEvidence rules (target.fuel + 1)
+        source.fresh rootInput rootOutput target.fresh))
+      (selected : RootExpansionEvidence rules (target.fuel + 1)
+        source.fresh rootInput rootOutput target.fresh)
+      (beforeRows afterRows : List (Nat × Tree)),
+      (rules = beforeRows ++ (selected.origin, selected.rule) :: afterRows ∧
+        (∀ prior, prior ∈ beforeRows →
+          (matchRule prior.2 rootInput).isNone = true)) →
+      OrdinaryOrLambdaRankSafeTree rules selected.holes selected.template) :
+    FrontierExpansionBlock graph.edges
+      (callsFrontier rules source.tree) (callsFrontier rules target.tree) := by
+  apply step.frontier_block_of_dispatch_copy_certificates graph generatedAvoid
+  intro rootInput rootOutput evidenceNonempty selected beforeRows afterRows splitAndFirst
+  exact RootCopyDispatchCertificate.of_ordinaryOrLambdaRankSafe
+    (safe evidenceNonempty selected beforeRows afterRows splitAndFirst)
+
+theorem CStep.rank_profile_decreases_of_ordinaryOrLambda_rank_safe_templates
+    {rules : List (Nat × Tree)} {source target : ExpansionState}
+    (step : CStep rules source target) (graph : CheckedMacroGraph rules)
+    (generatedAvoid : GeneratedBinderNamesAvoidRules rules)
+    (safe : ∀ {rootInput rootOutput : Tree}
+      (evidenceNonempty : Nonempty (RootExpansionEvidence rules (target.fuel + 1)
+        source.fresh rootInput rootOutput target.fresh))
+      (selected : RootExpansionEvidence rules (target.fuel + 1)
+        source.fresh rootInput rootOutput target.fresh)
+      (beforeRows afterRows : List (Nat × Tree)),
+      (rules = beforeRows ++ (selected.origin, selected.rule) :: afterRows ∧
+        (∀ prior, prior ∈ beforeRows →
+          (matchRule prior.2 rootInput).isNone = true)) →
+      OrdinaryOrLambdaRankSafeTree rules selected.holes selected.template) :
+    RankLex
+      (rankProfile (rankListBound graph.ranks) graph.ranks
+        (callsFrontier rules target.tree))
+      (rankProfile (rankListBound graph.ranks) graph.ranks
+        (callsFrontier rules source.tree)) := by
+  exact (step.frontier_block_of_ordinaryOrLambda_rank_safe_templates
+    graph generatedAvoid safe).toRankFrontierBlock graph.ranksAccepted |>.profile_decreases
+
 /-- The root-route bridge gives strict rank descent for every step of the
     actual C expansion relation. -/
 theorem CStep.rank_profile_decreases_of_root_copy_routes
@@ -6001,6 +10004,32 @@ theorem CStep.rank_profile_decreases_of_root_copy_routes
         (callsFrontier rules source.tree)) := by
   exact (step.frontier_block_of_root_copy_routes graph generatedAvoid routes)
     |>.toRankFrontierBlock graph.ranksAccepted |>.profile_decreases
+
+/-- Rank descent can be invoked directly with the four-family dispatcher
+    certificates and their syntax-specific safety premises. -/
+theorem CStep.rank_profile_decreases_of_dispatch_certificates
+    {rules : List (Nat × Tree)} {source target : ExpansionState}
+    (step : CStep rules source target) (graph : CheckedMacroGraph rules)
+    (generatedAvoid : GeneratedBinderNamesAvoidRules rules)
+    (certificates : ∀ {rootInput rootOutput : Tree}
+      (evidenceNonempty : Nonempty (RootExpansionEvidence rules (target.fuel + 1)
+        source.fresh rootInput rootOutput target.fresh))
+      (selected : RootExpansionEvidence rules (target.fuel + 1)
+        source.fresh rootInput rootOutput target.fresh)
+      (beforeRows afterRows : List (Nat × Tree)),
+      (rules = beforeRows ++ (selected.origin, selected.rule) :: afterRows ∧
+        (∀ prior, prior ∈ beforeRows →
+          (matchRule prior.2 rootInput).isNone = true)) →
+      RootCopyDispatchCertificate selected) :
+    RankLex
+      (rankProfile (rankListBound graph.ranks) graph.ranks
+        (callsFrontier rules target.tree))
+      (rankProfile (rankListBound graph.ranks) graph.ranks
+        (callsFrontier rules source.tree)) := by
+  exact step.rank_profile_decreases_of_root_copy_routes graph generatedAvoid
+    (fun evidenceNonempty selected beforeRows afterRows splitAndFirst =>
+      RootCopyDispatchCertificate.toRootCopyBlockRoute
+        (certificates evidenceNonempty selected beforeRows afterRows splitAndFirst))
 
 /-- A checked program has no infinite runtime chain when every selected root
     can be discharged by one of the supported copy-proof routes. -/
@@ -6028,6 +10057,91 @@ theorem CheckedMacroProgram.no_infinite_chain_of_root_copy_routes
       intro source target step
       exact step.frontier_block_of_root_copy_routes program.graph
         program.generatedBinderNamesAvoidRules (routes step))
+
+/-- The four-family dispatcher certificate is sufficient to connect the
+    actual-step rank argument to the checked-program no-infinite-chain result.
+    All remaining assumptions are visible in the certificate callback. -/
+theorem CheckedMacroProgram.no_infinite_chain_of_dispatch_certificates
+    {rules : List (Nat × Tree)} (program : CheckedMacroProgram rules)
+    (chain : Nat → ExpansionState)
+    (steps : ∀ index, CStep rules (chain index) (chain (index + 1)))
+    (certificates : ∀ {source target : ExpansionState}
+      (step : CStep rules source target)
+      {rootInput rootOutput : Tree}
+      (evidenceNonempty : Nonempty (RootExpansionEvidence rules (target.fuel + 1)
+        source.fresh rootInput rootOutput target.fresh))
+      (selected : RootExpansionEvidence rules (target.fuel + 1)
+        source.fresh rootInput rootOutput target.fresh)
+      (beforeRows afterRows : List (Nat × Tree)),
+      (rules = beforeRows ++ (selected.origin, selected.rule) :: afterRows ∧
+        (∀ prior, prior ∈ beforeRows →
+          (matchRule prior.2 rootInput).isNone = true)) →
+      RootCopyDispatchCertificate selected) :
+    False := by
+  exact program.no_infinite_chain_of_root_copy_routes chain steps
+    (fun {source target} step {rootInput rootOutput} evidenceNonempty selected beforeRows afterRows
+        splitAndFirst =>
+      RootCopyDispatchCertificate.toRootCopyBlockRoute
+        (certificates step evidenceNonempty selected beforeRows afterRows splitAndFirst))
+
+/-- A source-validated, rank-checked program has no infinite runtime chain
+    when each selected root's recursive children satisfy the explicit syntax
+    safety invariant consumed by the exhaustive root dispatcher. -/
+theorem CheckedMacroProgram.no_infinite_chain_of_checked_root_syntax
+    {rules : List (Nat × Tree)} (program : CheckedMacroProgram rules)
+    (chain : Nat → ExpansionState)
+    (steps : ∀ index, CStep rules (chain index) (chain (index + 1)))
+    (syntaxSafety : ∀ {source target : ExpansionState}
+      (step : CStep rules source target)
+      {rootInput rootOutput : Tree}
+      (selected : RootExpansionEvidence rules (target.fuel + 1)
+        source.fresh rootInput rootOutput target.fresh),
+      CheckedRootSyntaxSafety selected) :
+    False := by
+  apply program.no_infinite_chain_of_dispatch_certificates chain steps
+  intro source target step rootInput rootOutput evidenceNonempty selected beforeRows afterRows
+    splitAndFirst
+  exact RootCopyDispatchCertificate.of_checkedRootSyntax program.graph selected
+    selected.template rfl (syntaxSafety step selected).childrenSafe
+
+/-- The program-level rule-template certificate supplies the root dispatcher
+    premise for every step in an execution chain, yielding termination without
+    a per-step certificate callback. -/
+theorem RootSyntaxCheckedMacroProgram.no_infinite_chain
+    {rules : List (Nat × Tree)} (program : RootSyntaxCheckedMacroProgram rules)
+    (chain : Nat → ExpansionState)
+    (steps : ∀ index, CStep rules (chain index) (chain (index + 1))) :
+    False := by
+  apply program.toCheckedMacroProgram.no_infinite_chain_of_dispatch_certificates chain steps
+  intro source target step rootInput rootOutput evidenceNonempty selected beforeRows afterRows
+    splitAndFirst
+  exact RootCopyDispatchCertificate.of_ordinaryOrLambdaRankSafe
+    (selected.rankSafe_of_rootSyntaxCheckedProgram program)
+
+/-- Rank-safe recursive templates, including rank-safe pattern-match rows,
+    provide a direct end-to-end termination argument for checked programs. -/
+theorem CheckedMacroProgram.no_infinite_chain_of_ordinaryOrLambda_rank_safe_templates
+    {rules : List (Nat × Tree)} (program : CheckedMacroProgram rules)
+    (chain : Nat → ExpansionState)
+    (steps : ∀ index, CStep rules (chain index) (chain (index + 1)))
+    (safe : ∀ {source target : ExpansionState}
+      (step : CStep rules source target)
+      {rootInput rootOutput : Tree}
+      (evidenceNonempty : Nonempty (RootExpansionEvidence rules (target.fuel + 1)
+        source.fresh rootInput rootOutput target.fresh))
+      (selected : RootExpansionEvidence rules (target.fuel + 1)
+        source.fresh rootInput rootOutput target.fresh)
+      (beforeRows afterRows : List (Nat × Tree)),
+      (rules = beforeRows ++ (selected.origin, selected.rule) :: afterRows ∧
+        (∀ prior, prior ∈ beforeRows →
+          (matchRule prior.2 rootInput).isNone = true)) →
+      OrdinaryOrLambdaRankSafeTree rules selected.holes selected.template) :
+    False := by
+  apply program.no_infinite_chain_of_dispatch_certificates chain steps
+  intro source target step rootInput rootOutput evidenceNonempty selected beforeRows afterRows
+    splitAndFirst
+  exact RootCopyDispatchCertificate.of_ordinaryOrLambdaRankSafe
+    (safe step evidenceNonempty selected beforeRows afterRows splitAndFirst)
 
 /-- The copy-shape invariant gives an explicit strict rank-profile decrease
     for every arbitrary runtime `CStep`. -/
